@@ -20,11 +20,15 @@ export interface LongDialogTurnSpec {
   hadImage?: boolean;
   /** 可选：距离上一轮经过的毫秒数（用于验证 15 分钟超时话题隔离） */
   elapsedMs?: number;
+  /** 固定历史回放使用已核准的上一轮文本。 */
+  prior?: {question:string; answer:string; clarification:boolean};
   /** 若本轮需检查断言 */
   expect?: {
     action: ExpectedEvalAction | ExpectedEvalAction[];
     /** 回复或转人工原因中必须匹配的内容 */
     required?: RegExp;
+    workflow?: string;
+    expiryMedia?: boolean;
     /** 回复中绝对禁止出现的内容（防复读、防幻觉、防旧话题串线） */
     blocked?: RegExp;
     /** 归属评测维度 */

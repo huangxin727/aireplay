@@ -76,6 +76,7 @@ export class QiyuWorkbenchRpa {
       carry: boolean;
       rawImageUrls: string[];
       workflowIds?: string[];
+      sources?: string[];
       pendingTopics?: PendingTopic[];
     }
   >();
@@ -1281,6 +1282,7 @@ export class QiyuWorkbenchRpa {
           carry,
           rawImageUrls,
           workflowIds: decision.workflowIds,
+          sources:decision.hits.map(h=>h.item.source),
           pendingTopics: decision.pendingTopics,
         });
       }
@@ -1311,6 +1313,7 @@ export class QiyuWorkbenchRpa {
       decision.source,
       diagnosisText,
       decision.replyImages?.length ?? 0, imageCount,
+      decision.workflowIds,decision.hits.map(h=>h.item.source),
     );
     return true;
   }
@@ -2375,6 +2378,7 @@ export class QiyuWorkbenchRpa {
         draft ? `${draft.source} · 人工确认发送` : '控制台手动发送',
         draft?.diagnosis ?? session.diagnosis,
         draft.replyImages?.length ?? 0, imageCount,
+        draft?.text===finalText?meta?.workflowIds:[],draft?.text===finalText?meta?.sources:[],
       );
       this.deps.runtime.addLog(
         'info',

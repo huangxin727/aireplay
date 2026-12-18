@@ -95,16 +95,37 @@ function extraBodyForModel(baseUrl: string, model: string): Record<string, unkno
   return {};
 }
 
+export interface ModelMeter {
+  signal: AbortSignal;
+  start(stage:string):void;
+  end(tokens?:number):void;
+  error(reason:string):void;
+}
+
 export class AiReplyGenerator implements ReplyGenerator {
   private readonly openai?: OpenAI;
 
-  constructor(private readonly config: AppConfig['ai']) {
+  constructor(private readonly config: AppConfig['ai'], private readonly meter?: ModelMeter) {
     if (config.mode === 'llm' && config.apiKey) {
       this.openai = new OpenAI({
         apiKey: config.apiKey,
         baseURL: config.baseUrl,
         timeout: config.timeoutMs,
+        ...(meter ? {maxRetries:0} : {}),
       });
+    }
+  }
+
+  private async complete(stage:string, body:OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming, options?:{maxRetries:number}){
+    this.meter?.start(stage);
+    try{
+      const result=await this.openai!.chat.completions.create(body,this.meter?{...options,signal:this.meter.signal}:options);
+      this.meter?.end(result.usage?.total_tokens);
+      if(!result.choices[0]?.message?.content?.trim())this.meter?.error('空响应');
+      return result;
+    } catch(e){
+      this.meter?.error(e instanceof OpenAI.APIError && e.status ? 'HTTP '+e.status : '网络或超时');
+      throw e;
     }
   }
 
@@ -157,7 +178,7 @@ export class AiReplyGenerator implements ReplyGenerator {
       { role: 'user', content: input.userText },
     ];
 
-    const completion = await this.openai.chat.completions.create({
+    const completion = await this.complete('生成',{
       model: this.config.model,
       messages,
       temperature: 0,
@@ -215,7 +236,7 @@ export class AiReplyGenerator implements ReplyGenerator {
       { role: 'user', content: input.userText },
     ];
 
-    const completion = await this.openai.chat.completions.create({
+    const completion = await this.complete('生成与复核',{
       model: this.config.model,
       messages,
       temperature: 0,
@@ -232,7 +253,7 @@ export class AiReplyGenerator implements ReplyGenerator {
   async verifyReply(input: ReviewInput): Promise<ReviewResult> {
     if (!this.openai) return {ok:false,reason:'复核模型不可用'};
     const verifyModel = this.verifyModelName;
-    const result=await this.openai.chat.completions.create({
+    const result=await this.complete('复核',{
       model:verifyModel,temperature:0,max_tokens:180,
       ...extraBodyForModel(this.config.baseUrl, verifyModel),
       messages:[
@@ -252,7 +273,7 @@ export class AiReplyGenerator implements ReplyGenerator {
     if (!this.openai) return;
     try {
       const routerModel = this.verifyModelName;
-      const result = await this.openai.chat.completions.create({
+      const result = await this.complete('规划',{
         model: routerModel,
         temperature: 0,
         max_tokens: input.businessOptions?.length ? 320 : 200,
@@ -277,7 +298,9 @@ export class AiReplyGenerator implements ReplyGenerator {
           }) },
         ],
       });
-      return parseSearchPlan(result.choices[0]?.message?.content ?? '');
+      const plan=parseSearchPlan(result.choices[0]?.message?.content ?? '');
+      if(!plan)this.meter?.error('规划格式无效');
+      return plan;
     } catch {
       return undefined;
     }
@@ -308,7 +331,7 @@ export class AiReplyGenerator implements ReplyGenerator {
 
     try {
       const rewriteModel = this.verifyModelName;
-      const completion = await this.openai.chat.completions.create({
+      const completion = await this.complete('改写',{
         model: rewriteModel,
         messages: [{ role: 'user', content: prompt }],
         temperature: 0,

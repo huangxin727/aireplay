@@ -1,3 +1,5 @@
+import {configurePhrases} from '../learning/phrases.js';
+import {loadCorrections} from '../kb/corrections.js';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -17,7 +19,12 @@ import { AlertNotifier, isValidAlertWebhookUrl, type AlertSeverity } from './ale
 export type RpaRunMode = 'auto' | 'dry_run' | 'paused';
 export type AgentOnlineState = 'online' | 'offline' | 'unknown';
 
+export interface ReplyEvidence {
+  workflows:string[];sources:string[];expectedImages:number;sentImages:number;
+  hasVideo:boolean;source:string;
+}
 export interface SessionMessageEntry {
+  evidence?:ReplyEvidence;
   role: 'visitor' | 'ai' | 'staff' | 'system';
   text: string;
   time: number;
@@ -741,6 +748,7 @@ export class RpaRuntimeController {
     const items = await loadKnowledgeDirectory(kbDir);
     const nextRetriever = new KnowledgeBaseRetriever(items);
     const count = await initializePlaybooks(kbDir);
+    await configurePhrases(this.config,nextRetriever,await loadCorrections(kbDir));
     this.kbRetriever = nextRetriever;
     this.addLog(
       'info',
@@ -1022,6 +1030,8 @@ export class RpaRuntimeController {
     diagnosis?: string,
     expectedImages=0,
     sentImages=0,
+    workflows:string[]=[],
+    sources:string[]=[],
   ): void {
     this.recordDelivery(sessionId,source,expectedImages,sentImages);
     this.totalReplies += 1;
@@ -1052,6 +1062,8 @@ export class RpaRuntimeController {
     this.appendSessionMessage(sessionId, title, {
       role: 'ai',
       text: replyText,
+      evidence:{workflows,sources:sources.slice(0,4),expectedImages,sentImages,source,
+        hasVideo:/https:\/\/weixin\.qq\.com\/sph\//.test(replyText)},
       meta: `来源: ${source}${diagnosis ? ` | ${diagnosis}` : ''}`,
     });
   }

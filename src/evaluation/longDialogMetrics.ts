@@ -1,4 +1,5 @@
 import { performance } from 'node:perf_hooks';
+import {stockEditGuide, workflowHit, getAllWorkflows} from '../domain/workflows.js';
 import type { AppConfig } from '../config/env.js';
 import type { ReplyGenerator } from '../ai/llm.js';
 import type { VisionAnalysis, VisionAnalyzer } from '../ai/vision.js';
@@ -25,6 +26,12 @@ export interface LongEvalTurnTrace {
   ms: number;
   passed?: boolean;
   failReason?: string;
+  workflowIds?:string[];
+  ranked?:string[];
+  media?: {expectedImages:number;presentImages:number;expectedVideo:boolean;presentVideo:boolean};
+  calls?:string[];
+  serviceError?:string;
+  aliasUsed?:boolean;
   blockedByHandoff?: number;
   failureType?: '人工接管后静默' | '模型或视觉服务异常' | '资料不足' | '答复复核' | '动作或内容不符';
   dimensions?: LongEvalDimension[];
@@ -113,6 +120,9 @@ export async function runLongDialogEvaluation(deps: {
   scenarios: LongDialogScenario[];
   offline?: boolean;
   prevReport?: LongEvalReport;
+  routePhrase?:(question:string,session:string)=>string|undefined;
+  onTurn?:()=>void;
+  afterTurn?:(trace:LongEvalTurnTrace)=>void;
 }): Promise<LongEvalReport> {
   const { config, kbRetriever, replyGenerator, scenarios, offline = false, prevReport } = deps;
   const allLatencies: number[] = [];
@@ -138,7 +148,12 @@ export async function runLongDialogEvaluation(deps: {
       },
     };
 
+    const ranked=new Set<string>();
+    let aliasUsed=false;
     const orchestrator = new ReplyOrchestrator({
+      routePhrase:deps.routePhrase,
+      onPhrase:()=>{aliasUsed=true},
+      onBusinessRanked:id=>ranked.add(id),
       config: {
         ...config,
         vision: { ...config.vision, enabled: true },
@@ -162,6 +177,10 @@ export async function runLongDialogEvaluation(deps: {
         store.shiftSessionTimestampsForTest(sessionId, -turn.elapsedMs);
       }
 
+      deps.onTurn?.();
+      ranked.clear();
+      aliasUsed=false;
+      if(turn.prior)orchestrator.recordExchange(sessionId,turn.prior.question,turn.prior.answer,undefined,false,undefined,{clarification:turn.prior.clarification});
       currentMockVision = turn.mockVision;
       const hadImage = Boolean(turn.hadImage ?? turn.mockVision);
       const images = hadImage ? [DUMMY_PNG] : undefined;
@@ -212,6 +231,8 @@ export async function runLongDialogEvaluation(deps: {
       const diag = store.getDiagnosisState(sessionId);
       const trace: LongEvalTurnTrace = {
         turnIndex: i + 1,
+        workflowIds:decision.action==='reply'?decision.workflowIds:[],
+        ranked:[...ranked],aliasUsed,
         userText: turn.userText,
         hadImage,
         elapsedMs: turn.elapsedMs,
@@ -236,6 +257,7 @@ export async function runLongDialogEvaluation(deps: {
         ms,
       };
 
+      deps.afterTurn?.(trace);
       if (turn.expect) {
         checkedTurns += 1;
         totalCheckpoints += 1;
@@ -247,6 +269,23 @@ export async function runLongDialogEvaluation(deps: {
         trace.note = turn.expect.note;
 
         const reasons: string[] = [];
+        if(trace.serviceError)reasons.push('模型服务异常');
+        if(turn.expect.workflow && !trace.workflowIds?.includes(turn.expect.workflow))
+          reasons.push('操作不符，预期'+turn.expect.workflow);
+        if(turn.expect.expiryMedia){
+          const rule=getAllWorkflows().find(w=>w.id==='采购入库纠错');
+          const hit=rule&&kbRetriever&&workflowHit(kbRetriever,rule,config.kb.minScore);
+          const guide=rule&&hit&&kbRetriever&&stockEditGuide(kbRetriever,rule,hit);
+          if(!guide)reasons.push('缺少正式修改章节');
+          else{
+            const images=decision.action==='reply'?decision.replyImages??[]:[];
+            const presentImages=guide.images.filter(file=>images.includes(file)).length;
+            const presentVideo=!!guide.url && decision.action==='reply' && decision.replyText.includes(guide.url);
+            trace.media={expectedImages:guide.images.length,presentImages,expectedVideo:!!guide.url,presentVideo};
+            if(guide.images.length!==presentImages || images.length!==presentImages || guide.url&&!presentVideo)
+              reasons.push('首轮附件与正式资料不符');
+          }
+        }
         if (!expectedList.includes(actualAction)) {
           reasons.push(`动作不符：期望 ${expectedList.join('/')}，实际 ${actualAction}`);
         }
@@ -276,7 +315,7 @@ export async function runLongDialogEvaluation(deps: {
             blockedCheckpoints++;
           } else {
             const reason=decision.action==='handoff' ? decision.reason : '';
-            trace.failureType = /大模型生成回复异常|视觉分析失败/.test(reason) ? '模型或视觉服务异常'
+            trace.failureType = trace.serviceError || /大模型生成回复异常|视觉分析失败/.test(reason) ? '模型或视觉服务异常'
               : /知识库|未找到已核对|缺少.*资料/.test(reason) ? '资料不足'
               : /复核未通过/.test(reason) ? '答复复核' : '动作或内容不符';
           }

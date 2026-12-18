@@ -148,6 +148,14 @@ article button{padding:4px 10px;font-size:12.5px}
   .ver-badge,.user-chip span{display:none}
   .app-header{padding:0 12px}
 }
+.labBox{border:1px solid var(--line);border-radius:12px;background:var(--surface-2);padding:16px;margin:12px 0;overflow-wrap:anywhere}
+.labStats{display:grid;grid-template-columns:repeat(auto-fit,minmax(154px,1fr));gap:12px;margin:12px 0}
+.labStats>div{border:1px solid var(--line);background:var(--surface);padding:12px;border-radius:10px}
+.labStats strong{display:block;font-size:22px;margin:4px 0}
+.labBox .row{align-items:center;flex-wrap:wrap;gap:8px}
+.labBox select,.labBox input{max-width:100%;width:auto}
+.labBox progress{width:100%;accent-color:var(--primary)}
+.labBox p,article .labText{white-space:pre-line;overflow-wrap:anywhere}
 </style></head><body>
 <header class="app-header">
   <div class="header-left">
@@ -318,7 +326,16 @@ $('edit').onclick=()=>{
 };
 let showOffline=false;
 function currentReport(){return (showOffline && data.offlineEval) || data.longEval}
+let lab={},labTimer,labId='',budget=56,onlyFailures=false;
+const labTabs=['云端评测','错误分析','口语学习','学习版本'];
 function rows(t){
+ if(t==='待复测')return data.corrections.filter(x=>x.enabled&&x.status!=='复测通过');
+ if(t==='口语学习')return data.evaluation?.groups||[];
+ if(t==='学习版本')return data.evaluation?.history||[];
+ if(t==='云端评测'||t==='错误分析'){
+  const all=lab.run?.result.rows||[];
+  return t==='错误分析'||onlyFailures?all.filter(x=>x.base.passed===false||x.next?.passed===false):all;
+ }
  if(t==='长对话评测')return currentReport()?.scenarios||[];
  if(t==='业务剧本')return data.correctionVersion>=3?data.playbooks||[]:[];
  if(t==='图文手册')return data.manual||[];
@@ -383,11 +400,156 @@ function drawManual(card,v){
  };
  if(focusStep?.id===v.id)box.open=true;
 }
+async function readLab(){
+ clearTimeout(labTimer);
+ try{
+  lab=await api('lab'+(labId?'?id='+encodeURIComponent(labId):''));
+  if(lab.running)labTimer=setTimeout(readLab,2500);
+  if(labTabs.includes(tab))render();
+ }catch(e){$('msg').textContent=e.message}
+}
+async function labUpdate(body){
+ try{
+  await api('lab',body);
+  if(body.action==='run'){labId='';tab='云端评测';$('filter').value='';onlyFailures=false}
+  if(body.action==='release')await refresh();
+  await readLab();
+ }catch(e){alert(e.message)}
+}
+function startLab(kind,group){
+ const cap=kind==='history'?150:budget;
+ if(!confirm('将使用当前配置的模型和知识库，最多调用 '+cap+' 次，可能产生费用。'+(kind==='history'?'仅提交摘要匹配的 50 条已脱敏历史问法。':'')+'评测不会向七鱼发送消息。继续运行吗？'))return;
+ labUpdate({action:'run',kind,group,limit:cap,confirmed:true});
+}
+function releaseGroup(g,percent){
+ if(!confirm(percent?'已逐条核对原问、候选及反例，并确认将本批应用于 '+percent+'% 的会话？':'确认撤回本批口语匹配？原纠正和正式资料不受影响。'))return;
+ labUpdate({action:'release',id:lab.run?.id,group:g.id,percent,confirmed:true});
+}
+function drawLab(){
+ const box=add($('list'),'div','','labBox'),e=data.evaluation,run=lab.run,r=run?.result,j=lab.job;
+ const tools=add(box,'div','','row');
+ if(tab==='云端评测'){
+  add(tools,'button','15 组长对话').onclick=()=>startLab('smoke');
+  add(tools,'button','50 条历史问法').onclick=()=>startLab('history');
+  add(tools,'button','试点对照').onclick=()=>{tab='口语学习';$('filter').value='';render()};
+  add(box,'small','评测使用独立词法索引，不发送七鱼消息。截图识别为模拟结果。历史问法需要本机历史导出，最多 150 次模型调用。','muted');
+ }
+ if(['口语学习','云端评测'].includes(tab)){
+  const row=add(box,'div','','row');
+  add(row,'span','长对话及试点调用上限');
+  const input=add(row,'input','');input.type='number';input.min=1;input.max=180;input.value=budget;
+  input.onchange=()=>{budget=Math.max(1,Math.min(180,Math.round(Number(input.value)||56)));input.value=budget};
+ }
+ if(j){
+  add(box,'p',j.status+' · '+j.turns+' / '+(j.total||'准备样本')+' 轮 · 调用 '+j.calls+' / '+j.limit);
+  if(lab.running){
+   const p=add(box,'progress','');p.max=j.total||1;p.value=j.turns;
+   add(box,'button','停止评测').onclick=()=>labUpdate({action:'stop'});
+  }
+ }
+ if(tab==='口语学习'){
+  add(box,'p','候选默认关闭，只补充独立问法。A 组使用当前规则，B 组只在评测中启用本批。对照通过后仍需人工确认。');
+  return;
+ }
+ if(tab==='学习版本'){
+  add(box,'p','展示最近 25 次变更。撤回后停止使用该批口语，保留人工纠正和正式资料。');return;
+ }
+ if(tab==='云端评测'&&e.benchmark){
+  const m=e.benchmark,info=add(box,'details','');
+  info.open=!run;
+  add(info,'summary','首次实测参考 · '+m.model+' · '+new Date(m.createdAt).toLocaleDateString('zh-CN'));
+  add(info,'small','独立评测使用 415 条正式资料，未加载人工纠正或案例。下列是首次测量值，不参与当前节点的发布判定。','muted');
+  const cards=add(info,'div','','labStats');
+  for(const [title,t] of [['长对话检查点',m.smoke],['历史问法',m.history],['有效期 · 原版',m.a],['有效期 · 候选',m.b]]){
+   const tile=add(cards,'div','');
+   add(tile,'span',title);add(tile,'strong',t.passed+' / '+t.total);add(tile,'small','调用模型 '+t.modelTurns+' 轮 · P95 '+t.p95+' ms');
+  }
+  add(info,'p',m.byDomain.map(d=>d.domain+' '+d.passed+'/'+d.total).join('　'));
+  add(info,'p','历史留出组 '+m.history.heldPass+' / '+m.history.held+'。试点改对 '+m.improved+' 项，改错 '+m.regressed+' 项。候选版通过不代表已经启用。');
+ }
+ if(!run){add(box,'p','当前节点还没有独立运行报告。');return}
+ const selector=add(tools,'select','');selector.setAttribute('aria-label','选择历史报告');
+ lab.ids.forEach((id,i)=>selector.add(new Option('第 '+(lab.ids.length-i)+' 份 · '+id.slice(0,8),id)));
+ selector.value=run.id;selector.onchange=()=>{labId=selector.value;readLab()};
+ add(box,'p',({pilot:'口语对照',history:'历史问法',smoke:'长对话'})[run.kind]+' · '+new Date(run.at).toLocaleString('zh-CN')+' · '+run.model+' · '+(run.env===e.env?'当前配置':'旧配置')+' · 样本 '+run.sample.slice(0,8));
+ const grid=add(box,'div','','labStats');
+ for(const [label,arm] of [['A 现有流程',r.a],['B 候选流程',r.b]]){
+  if(!arm)continue;
+  const tile=add(grid,'div','');
+  add(tile,'span',label+' · 检查点通过');
+  add(tile,'strong',arm.passed+' / '+arm.total);
+  add(tile,'p','实际调用模型 '+arm.modelTurns+' 轮，其中检查点通过 '+arm.modelPass+' / '+arm.modelChecked+'\n调用 '+arm.calls+' 次 · 异常 '+arm.serviceErrors+' 轮\nP95 '+arm.p95+' ms · '+(arm.calls===arm.metered?arm.tokens+' Token':'用量未完整返回'));
+  if(arm.held)add(tile,'p','留出组 '+arm.heldPass+' / '+arm.held);
+ }
+ if(r.b){
+  add(box,'p','改对 '+r.improved+' · 改错 '+r.regressed+' · 双方均调用模型的检查点 '+r.common.total+' 个，A 通过 '+r.common.a+' 个，B 通过 '+r.common.b+' 个');
+  add(box,'p',r.eligible?'自动对照通过，待人工复核':'暂不满足发布条件。核对候选命中、改错、服务异常和耗时。'+r.warnings.join('、'),r.eligible?'muted':'error');
+  add(box,'button','查看口语候选').onclick=()=>{tab='口语学习';$('filter').value='';render()};
+ }
+ if(tab==='错误分析'){
+  const counts={};
+  for(const x of rows(tab)){
+   const t=x.next?.passed===false?x.next:x.base;
+   const cause=lab.changes[t.key]||t.cause;
+   counts[cause]=(counts[cause]||0)+1;
+  }
+  add(box,'p',Object.entries(counts).map(([k,v])=>k+' '+v).join(' · ')||'没有未通过的检查点');
+  add(box,'small','归因仅供核对。人工修改不会改变原始得分和发布条件。实际上传异常另见“发送异常”。','muted');
+ }else add(box,'button',onlyFailures?'查看全部轮次':'仅看未通过').onclick=()=>{onlyFailures=!onlyFailures;render()};
+}
+function labCard(card,v){
+ const run=lab.run;
+ if(tab==='口语学习'){
+  add(card,'span',v.percent?'已启用 '+v.percent+'%':'未启用','chip');
+  add(card,'strong',v.workflow+' · '+v.name);
+  add(card,'p',v.origin+'　'+v.original);
+  add(card,'p',v.aliases.map(x=>'• '+x).join('\n'),'labText');
+  add(card,'small','匹配操作　'+v.canonical);
+  const bar=add(card,'div','','row');
+  if(!v.percent)add(bar,'button','运行 A/B 对照').onclick=()=>startLab('pilot',v.id);
+  if(run?.group===v.id){
+   add(bar,'button','逐条核对').onclick=()=>{tab='云端评测';$('filter').value='';render()};
+   if(run.result.eligible&&run.env===data.evaluation.env&&v.percent<100){
+    const percent=v.percent===10?100:10;
+    add(bar,'button','审核并启用 '+percent+'%').onclick=()=>releaseGroup(v,percent);
+   }
+  }
+  if(v.percent)add(bar,'button','撤回本批').onclick=()=>releaseGroup(v,0);
+  return;
+ }
+ if(tab==='学习版本'){
+  add(card,'strong',v.name+' · '+(v.percent?'启用 '+v.percent+'%':'已撤回'));
+  add(card,'p',new Date(v.at).toLocaleString('zh-CN')+' · 版本 '+v.id.slice(0,8));
+  if(lab.ids?.includes(v.run))add(card,'button','查看对照').onclick=()=>{tab='云端评测';labId=v.run;readLab()};return;
+ }
+ const t=v.next?.passed===false?v.next:v.base;
+ add(card,'span',v.delta,'chip');
+ add(card,'strong',t.title+' · 第 '+t.turn+' 轮');
+ add(card,'p',t.question||'（模拟图片）');
+ for(const [side,d] of [['A',v.base],['B',v.next]]){
+  if(!d)continue;
+  add(card,'strong',side+' · '+ACTION_NAME[d.action]+' · '+(d.passed===undefined?'上下文':d.passed?'通过':'未通过')+(d.alias?' · 命中候选':''));
+  add(card,'p',d.reply,'labText');
+  add(card,'small',[...(d.workflow||[]),...(d.ranked||[]),d.calls?.join('/')||'未调用模型',d.ms+' ms'].join(' · '),'muted');
+  if(d.media)add(card,'p','正确截图 '+d.media.presentImages+'/'+d.media.expectedImages+' · 关联视频 '+(d.media.expectedVideo?(d.media.presentVideo?'已附':'缺失'):'无可用视频'));
+  if(d.fail)add(card,'p',(d.first?'首次失败 · ':'')+d.cause+' · '+d.fail+(d.error?' · '+d.error:''),'error');
+  if(d.sources?.length)add(card,'small',d.sources.join(' / '),'muted');
+ }
+ if(t.passed===false){
+  const bar=add(card,'div','','row'),sel=add(bar,'select','');
+  for(const cause of data.evaluation.reasons)sel.add(new Option(cause,cause));
+  sel.value=lab.changes[t.key]||t.cause;if(!sel.value)sel.value='待核实';
+  add(bar,'button','保存归因').onclick=()=>labUpdate({action:'review',id:run.id,key:t.key,reason:sel.value});
+  if(t.turn===1&&t.question&&!t.title.includes('留出'))add(bar,'button','去纠正').onclick=()=>edit(t.question,'');
+  if(lab.changes[t.key])add(card,'small','人工核对 · '+lab.changes[t.key]);
+ }
+}
 function render(){
  $('tabs').replaceChildren();$('list').replaceChildren();
- for(const t of ['待处理','转人工聚类','人工回复','AI 回复','回放复核','长对话评测','学习复测','图文手册','业务理解','业务规则','业务剧本','已审核']){
+ for(const t of ['待处理','转人工聚类','人工回复','AI 回复','回放复核','云端评测','错误分析','口语学习','学习版本','待复测','现场核对','发送异常','长对话评测','学习复测','图文手册','业务理解','业务规则','业务剧本','已审核']){
+  if(labTabs.includes(t)&&!data.evaluation)continue;
   if(t==='图文手册'&&!data.manual)continue;
-  add($('tabs'),'button',t+' '+rows(t).length,t===tab?'on':'').onclick=()=>{focusStep=null;tab=t;$('filter').value='';render()}
+  add($('tabs'),'button',t+' '+rows(t).length,t===tab?'on':'').onclick=()=>{focusStep=null;tab=t;$('filter').value='';render();if(labTabs.includes(t))readLab()}
  }
  if(tab==='回放复核'&&data.replay){
   const failedTotal=data.replay.failed?data.replay.failed.length:(data.replay.total-data.replay.pass);
@@ -431,13 +593,17 @@ function render(){
  if(tab==='业务剧本'&&data.correctionVersion>=3)add($('list'),'button','新建业务剧本').onclick=()=>showBook({});
  if(tab==='图文手册')add($('list'),'p','按原文顺序分组，点击章节展开。截图可能含示例信息，仅限本机核对，请勿直接转发。','muted');
  if(tab==='图文手册'&&focusStep)add($('list'),'button','返回全部章节').onclick=()=>{focusStep=null;render()};
+ if(labTabs.includes(tab))drawLab();
  const query=$('filter').value.trim();
  const items=rows(tab).filter(v=>tab==='图文手册'?
   (!focusStep||focusStep.id===v.id)&&query.toLowerCase().split(/\s+/).every(k=>[v.module,v.title,...v.steps.map(x=>x.text)].join(' ').toLowerCase().includes(k)):
   JSON.stringify(v).includes(query));
- if(!items.length)add($('list'),'p','当前没有匹配记录。','muted');
+ if(!items.length&&!labTabs.includes(tab))add($('list'),'p','当前没有匹配记录。','muted');
  for(const v of items){
   const card=add($('list'),'article','');
+  if(labTabs.includes(tab)){labCard(card,v);continue}
+  if((tab==='现场核对'||tab==='AI 回复')&&v.sources?.length)add(card,'small','来源　'+v.sources.join(' / '),'muted');
+  if(tab==='发送异常'){add(card,'strong',v.reason);add(card,'p',v.question);add(card,'small',v.answer);continue}
   if(tab==='图文手册'){drawManual(card,v);continue}
   if(tab==='长对话评测'){
    const tags=add(card,'div','','row');
@@ -513,12 +679,12 @@ function render(){
    add(actions,'button','去纠正').onclick=()=>v.second&&!v.context?restore(v):edit(v.question,'',v.context);
    continue;
   }
-  if(tab==='已审核')add(card,'span',v.enabled?'已启用 · '+(v.status||'待复测'):'已停用','chip');
+  if(['已审核','待复测'].includes(tab))add(card,'span',v.enabled?'已启用 · '+(v.status||'待复测'):'已停用','chip');
   if(v.context)add(card,'p','上文 · '+v.context.previous+' → '+v.context.prior,'muted');
   add(card,'strong',v.question);add(card,'p',[v.summary||v.reason,v.answer].filter(Boolean).join('\n'));
   const actions=add(card,'div','','row');add(actions,'button','带入测试').onclick=()=>restore(v);
   add(actions,'button',tab==='人工回复'?'审核采纳':'纠正').onclick=()=>v.second&&!v.context?restore(v):edit(v.question,v.answer,v.context);
-  if(tab==='已审核'&&v.enabled)add(actions,'button','复测').onclick=async()=>{restore(v);await $('test').onclick();await refresh()};
+  if(['已审核','待复测'].includes(tab)&&v.enabled)add(actions,'button','复测').onclick=async()=>{restore(v);await $('test').onclick();await refresh()};
   if(tab==='已审核'&&v.enabled)add(actions,'button','停用').onclick=async()=>{try{await api('correct',{...v,enabled:false});await refresh()}catch(e){alert(e.message)}};
  }
 }

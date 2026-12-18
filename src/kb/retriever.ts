@@ -112,9 +112,18 @@ export class KnowledgeBaseRetriever {
     return this.caseIndex.searchAsync(query, limit, Math.max(0.68, minScore));
   }
 
+  // 评测使用独立的词法索引，不触发生产向量服务或改变线上索引。
+  private readonly evaluationItems:KnowledgeItem[];
+  evaluationCopy(){
+    const copy=new KnowledgeBaseRetriever(this.evaluationItems);
+    copy.routePhrase=this.routePhrase;
+    return copy;
+  }
+  routePhrase?: (question:string,sessionId:string)=>string|undefined;
   readonly manual:ManualSection[];
   readonly guides:ReturnType<typeof reviewResources>;
   constructor(items: KnowledgeItem[]) {
+    this.evaluationItems=items;
     this.manual=manualChapters(items);
     this.guides=reviewResources(items);
     const correctionItems: KnowledgeItem[] = [];

@@ -1,3 +1,7 @@
+import {benchmark} from '../evaluation/benchmark.js';
+import {conflicts} from '../learning/conflicts.js';
+import {EvaluationLab,recordCheck,autoCheck,correctionStatus,reasons,type LabCommand} from '../evaluation/lab.js';
+import {environment} from '../learning/phrases.js';
 import {caseDeskService} from '../learning/deskService.js';
 import {screenRoutes} from './screenRoutes.js';
 import type {FastifyInstance} from 'fastify';
@@ -155,8 +159,14 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     const page=await fs.readFile('drafts/光谱云诊案例复核.html','utf8').catch(()=>null);
     return page?reply.header('Content-Security-Policy',"sandbox allow-scripts allow-downloads; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'").type('text/html; charset=utf-8').send(page):reply.code(404).send('请先运行 npm run cases:extract');
   });
-  // 复测状态只对应本进程、当前知识库和当前纠正版本。
-  const checksByQuestion=new WeakMap<object,Map<string,{answer:string;passed:boolean}>>();
+  const lab=new EvaluationLab(config,()=>runtime.getKbRetriever());
+  app.addHook('onClose',async()=>lab.stop());
+  app.get<{Querystring:{id?:string}}>('/quality/lab',async req=>lab.view(req.query.id));
+  app.post<{Body:LabCommand}>('/quality/lab',async(req,reply)=>{
+    if(!req.body||typeof req.body!=='object'||updating)return reply.code(409).send({error:'请等待配置更新后重试'});
+    try{await lab.command(req.body);return {ok:true}}
+    catch(e){return reply.code(400).send({error:e instanceof Error&&!('code' in e)?e.message:'请检查评测数据及存储状态'})}
+  });
   app.get('/quality/data',async()=>{
     const index=runtime.getKbRetriever();
     const {sessions,quality}=runtime.getSnapshot();
@@ -171,8 +181,21 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       }
       for(const m of s.messages) {
         if(m.role==='visitor')question=m.text;
+        if(m.role==='ai'){
+          const info=m.evidence;
+          if(info&&info.sentImages<info.expectedImages)
+            queue.push({question:question||'待核对发送记录',answer:m.text,group:'发送异常',reason:'截图上传确认不足，请查看七鱼记录，避免重复发送'});
+          if(info&&question&&info.source!=='clarify'){
+            const issue=classifyBusiness(question);
+            const flags=conflicts(question,m.text);
+            if(issue&&info.workflows.length===1&&!info.workflows.includes(issue.id))
+              flags.push('操作可能不符，客户问法指向'+issue.id+'，实际采用'+info.workflows[0]);
+            if(flags.length)queue.push({question,answer:m.text,group:'现场核对',reason:flags.join(' '),sources:info.sources});
+          }
+        }
         if(question && (m.role==='staff'||m.role==='ai')){
-          queue.push({question,answer:m.text,reason:m.role==='staff'?'需要核对上下文及个人信息':'可复测或纠正',group:m.role==='staff'?'人工回复':'AI 回复'});
+          queue.push({question,answer:m.text,sources:m.evidence?.sources,summary:m.evidence?
+            [m.evidence.workflows.join('、'),m.evidence.hasVideo?'含视频':'',m.evidence.expectedImages?'截图上传 '+m.evidence.sentImages+'/'+m.evidence.expectedImages:''].filter(Boolean).join(' · '):undefined,reason:m.role==='staff'?'需要核对上下文及个人信息':'可复测或纠正',group:m.role==='staff'?'人工回复':'AI 回复'});
         }
       }
     }
@@ -255,11 +278,11 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     const lockedIds=new Set(workflows.map(w=>w.id));
     const playbooks=await loadPlaybooks(config.kb.dir,lockedIds);
     const rules=getAllWorkflows().map(w=>({id:w.id,boundary:w.boundary,title:w.title,origin:lockedIds.has(w.id)?'内置':'外置SOP',ready:!!index&&!!workflowHit(index,w,config.kb.minScore)}));
-    const corrections=(await loadCorrections(config.kb.dir)).map(c=>{
-      const check=index&&checksByQuestion.get(index)?.get(reviewKey(c.question,c.context));
-      const status=check&&check.answer===c.answer?(check.passed?'复测通过':'复测需核对'):'待复测';
-      return {...c,status};
-    });
+    const env=index?environment(config,index):'';
+    const loaded=await loadCorrections(config.kb.dir);
+    const corrections=await Promise.all(loaded.map(async c=>({...c,status:index&&c.enabled?
+      await correctionStatus(config.kb.dir,c,env).catch(()=>'待复测'):'待复测'})));
+    const evaluation=index?{...await lab.settings(index,loaded,env),reasons,benchmark}:undefined;
     const pending=pendingReview(queue,corrections);
     if(replay){
       const enabledKeys=new Set(corrections.filter(c=>c.enabled).map(c=>reviewKey(c.question,c.context)));
@@ -283,7 +306,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       const rule=rules.find(r=>r.id===node.id);
       return {...node,title:rule?.title,ready:!!rule?.ready,examples:examples.filter(id=>id===node.id).length};
     });
-    return {correctionVersion:3,business,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,rules,playbooks,corrections};
+    return {correctionVersion:3,business,evaluation,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,rules,playbooks,corrections};
   });
   type SimulationTurn = {
     question: string;
@@ -341,9 +364,11 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     const index=runtime.getKbRetriever();
     const effectiveVision = mockVision ? { async analyze() { return mockVision; } } : vision;
     const effectiveImages = images.length ? images : mockVision ? ['data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0ioAAAAASUVORK5CYII='] : [];
+    let phraseMatched=false;
     const ranked=new Set<string>();
     const bot=new ReplyOrchestrator({
       onBusinessRanked:id=>ranked.add(id),
+      onPhrase:()=>{phraseMatched=true},
       config: mockVision ? { ...config, vision: { ...config.vision, enabled: true } } : config,
       store,
       replyGenerator:generator,
@@ -363,9 +388,8 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       const key=reviewKey(text,context);
       const entry=context?index.exchangeFor(key):index.correctionFor(text);
       if(entry?.answer){
-        const checks=checksByQuestion.get(index)??new Map();
-        checks.set(key,{answer:entry.answer,passed:d.action==='reply'&&d.source!=='clarify'&&d.replyText===entry.answer});
-        checksByQuestion.set(index,checks);
+        const row=(await loadCorrections(config.kb.dir)).find(c=>c.enabled&&reviewKey(c.question,c.context)===key&&c.answer===entry.answer);
+        if(row)await recordCheck(config,index,row,d);
       }
     }
     if(d.action==='silent')return {action:'静默',text:d.reason};
@@ -384,7 +408,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     return {
       manual,
       business:businessNodes([...new Set([...(d.action==='reply'?d.workflowIds??[]:[]),...ranked])])
-        .map(n=>({id:n.id,domain:n.domain,distinguish:n.distinguish,via:ranked.has(n.id)?'模型辅助检索':'业务规则'})),
+        .map(n=>({id:n.id,domain:n.domain,distinguish:n.distinguish,via:ranked.has(n.id)?'模型辅助检索':phraseMatched?'已审核口语':'业务规则'})),
       replyPreviews,
       recordedWorkflows:d.action==='reply'?d.workflowIds:undefined,
       pendingTopics:d.action==='reply'?d.pendingTopics:undefined,
@@ -416,8 +440,10 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     if(updating)return reply.code(409).send({error:'正在更新，请稍后重试'});
     updating=true;
     try{
-      await saveCorrection(config.kb.dir,req.body);
+      const row=await saveCorrection(config.kb.dir,req.body);
       await runtime.reloadKnowledgeBase();
+      const index=runtime.getKbRetriever();
+      if(index&&row.enabled)await autoCheck(config,index,row).catch(()=>runtime.addLog('warn','本次纠正自动复测未完成，可在已审核页重新复测'));
       return {ok:true};
     }catch(e){return reply.code(400).send({error:e instanceof Error?e.message:'保存失败'});}
     finally{updating=false;}

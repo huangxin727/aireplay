@@ -1,3 +1,5 @@
+import {configurePhrases} from './learning/phrases.js';
+import {loadCorrections} from './kb/corrections.js';
 import path from 'node:path';
 import Fastify from 'fastify';
 import { AiReplyGenerator } from './ai/llm.js';
@@ -24,6 +26,7 @@ export async function buildServer() {
     await initializePlaybooks(config.kb.dir);
     const items = await loadKnowledgeDirectory(kbDir);
     kbRetriever = new KnowledgeBaseRetriever(items);
+    await configurePhrases(config,kbRetriever,await loadCorrections(kbDir));
     lookupTools = await loadLocalLookupTools(kbDir);
     app.log.info({ kbDir, items: kbRetriever.size, lookupTools: lookupTools.length }, '本地知识库已加载');
     if (config.kb.vectorEnabled) {

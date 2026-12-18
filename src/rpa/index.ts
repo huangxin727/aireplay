@@ -1,3 +1,5 @@
+import {configurePhrases} from '../learning/phrases.js';
+import {loadCorrections} from '../kb/corrections.js';
 import path from 'node:path';
 import { AiReplyGenerator } from '../ai/llm.js';
 import { ReplyOrchestrator } from '../ai/orchestrator.js';
@@ -23,6 +25,7 @@ async function main() {
     await initializePlaybooks(config.kb.dir);
     const items = await loadKnowledgeDirectory(kbDir);
     kbRetriever = new KnowledgeBaseRetriever(items);
+    await configurePhrases(config,kbRetriever,await loadCorrections(kbDir));
     lookupTools = await loadLocalLookupTools(kbDir);
   }
 

@@ -52,6 +52,8 @@ export interface OrchestratorDeps {
   getKbRetriever?: () => KnowledgeBaseRetriever | undefined;
   visionAnalyzer?: VisionAnalyzer;
   /** 本地回放仅记录实际进入模型上下文的案例编号。 */
+  routePhrase?:(question:string,sessionId:string)=>string|undefined;
+  onPhrase?:()=>void;
   onBusinessRanked?: (id:string)=>void;
   onCaseIncluded?: (id:string)=>void;
   /** 可选：只读业务查询工具（如查账号有效期、医保支持地区、工单进度等，严格只读） */
@@ -493,7 +495,7 @@ export class ReplyOrchestrator {
           .filter(Boolean)
           .join(' ')
       : '';
-    const routingText = quantityCorrection?'采购入库单数量填错 '+userText:
+    let routingText = quantityCorrection?'采购入库单数量填错 '+userText:
       stockFollowUp ? previous.content+' '+(knownFile?'已有药品档案':userText) :
       visual?.routingText ??
       (visualCarryTerms ? `${visualCarryTerms} ${userText}`.trim() : undefined) ??
@@ -611,8 +613,33 @@ export class ReplyOrchestrator {
     if(localCoverage && !this.deps.lookupTools?.some(tool=>tool.matches(routingText))) {
       return handoff('医保接入范围需要核实当地支持情况');
     }
-    const workflow = planWorkflow(routingText, followUp ? input.userText : undefined);
+    let workflow = planWorkflow(routingText, followUp ? input.userText : undefined);
+    // 口语只能补齐无明确匹配的独立问法。风险、截图、追问、人工精确纠正及内置规则优先。
+    let phraseMatched=false;
+    if (!vision && !hasImages && !followUp && !answerFollowUp && !workflow.rules.length &&
+        !workflow.question && !workflow.handoff && routingText===input.userText &&
+        kbRetriever && config.kb.enabled && !kbRetriever.correctionFor(input.userText)) {
+      const canonical=this.deps.routePhrase
+        ?this.deps.routePhrase(input.userText,sessionId)
+        :kbRetriever.routePhrase?.(input.userText,sessionId);
+      if(canonical){
+        const mapped=planWorkflow(canonical);
+        if(!mapped.question && !mapped.handoff && mapped.rules.length===1 &&
+           workflowHit(kbRetriever,mapped.rules[0],config.kb.minScore)){
+          workflow=mapped;
+          routingText=canonical;
+          phraseMatched=true;
+          this.deps.onPhrase?.();
+        }
+      }
+    }
     if (workflow.handoff) return handoff(workflow.handoff);
+    if(phraseMatched && workflow.rules[0]?.id===printerHardware.id && kbRetriever){
+      const hit=workflowHit(kbRetriever,printerHardware,config.kb.minScore);
+      if(!hit)return handoff('打印机硬件故障缺少正式服务范围依据');
+      if(!input.deferState)store.resetClarificationCount?.(sessionId);
+      return {action:'reply',source:'kb_faq_direct',replyText:printerFaultReply,hits:[hit],workflowIds:[printerHardware.id]};
+    }
     const guided = workflow.rules.length > 0;
     const lockedStock = workflow.rules.some(r => r.id === '新到货入库');
     const editRule=workflow.rules.find(r=>r.id==='采购入库纠错');
@@ -915,7 +942,7 @@ export class ReplyOrchestrator {
       ? kbRetriever?.correctionFor(userText)?.answer : undefined;
     const confirmedOrder=followUp&&workflow.rules[0]?.id==='采购入库纠错'&&
       /^(?:是|在|就是|已找到)?(?:采购)?入库单(?:上|里|上的)?$/.test(short);
-    const draftInput=quantityCorrection||confirmedOrder||correctedOrder(userText)?routingText.replace(/\n/g,' '):userText;
+    const draftInput=phraseMatched||quantityCorrection||confirmedOrder||correctedOrder(userText)?routingText.replace(/\n/g,' '):userText;
     const scanFollowUp = visualFollowUpQuery && prevVisual?.page==='零售收费' &&
       prevVisual.visibleActions?.includes('扫码') && /缺少.{0,6}追溯码/.test(prevVisual.errorText ?? '') &&
       /^(?:那|请问)?(?:我|这里)?(?:点哪[里个]?|怎么点|下一步|怎么操作)(?:继续操作)?[呢啊？?。]*$/.test(input.userText.trim()) &&
