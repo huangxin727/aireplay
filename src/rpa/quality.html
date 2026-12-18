@@ -431,12 +431,13 @@ function drawLab(){
  if(tab==='云端评测'){
   add(tools,'button','15 组长对话').onclick=()=>startLab('smoke');
   add(tools,'button','50 条历史问法').onclick=()=>startLab('history');
+  add(tools,'button','9 组追问跟进').onclick=()=>startLab('followups');
   add(tools,'button','试点对照').onclick=()=>{tab='口语学习';$('filter').value='';render()};
   add(box,'small','评测使用独立词法索引，不发送七鱼消息。截图识别为模拟结果。历史问法需要本机历史导出，最多 150 次模型调用。','muted');
  }
  if(['口语学习','云端评测'].includes(tab)){
   const row=add(box,'div','','row');
-  add(row,'span','长对话及试点调用上限');
+  add(row,'span','长对话、追问与试点调用上限');
   const input=add(row,'input','');input.type='number';input.min=1;input.max=180;input.value=budget;
   input.onchange=()=>{budget=Math.max(1,Math.min(180,Math.round(Number(input.value)||56)));input.value=budget};
  }
@@ -458,6 +459,12 @@ function drawLab(){
   const m=e.benchmark,info=add(box,'details','');
   info.open=!run;
   add(info,'summary','首次实测参考 · '+m.model+' · '+new Date(m.createdAt).toLocaleDateString('zh-CN'));
+  if(m.recheck){
+   const c=m.recheck;
+   add(info,'strong','同题回归 · '+new Date(c.createdAt).toLocaleDateString('zh-CN'));
+   add(info,'p','历史问法 '+m.history.passed+' → '+c.history.passed+' / '+c.history.total+'，提及截图的追问从 '+c.screenshotAsksBefore+' 条降至 '+c.screenshotAsksAfter+' 条。新编两轮场景通过 '+c.followups.passed+' / '+c.followups.total+' 个检查点。');
+   add(info,'small','历史样本已用于排错，只衡量回归结果，不能推算新客户的解决率。','muted');
+  }
   add(info,'small','独立评测使用 415 条正式资料，未加载人工纠正或案例。下列是首次测量值，不参与当前节点的发布判定。','muted');
   const cards=add(info,'div','','labStats');
   for(const [title,t] of [['长对话检查点',m.smoke],['历史问法',m.history],['有效期 · 原版',m.a],['有效期 · 候选',m.b]]){
@@ -471,7 +478,7 @@ function drawLab(){
  const selector=add(tools,'select','');selector.setAttribute('aria-label','选择历史报告');
  lab.ids.forEach((id,i)=>selector.add(new Option('第 '+(lab.ids.length-i)+' 份 · '+id.slice(0,8),id)));
  selector.value=run.id;selector.onchange=()=>{labId=selector.value;readLab()};
- add(box,'p',({pilot:'口语对照',history:'历史问法',smoke:'长对话'})[run.kind]+' · '+new Date(run.at).toLocaleString('zh-CN')+' · '+run.model+' · '+(run.env===e.env?'当前配置':'旧配置')+' · 样本 '+run.sample.slice(0,8));
+ add(box,'p',({pilot:'口语对照',history:'历史问法回归',smoke:'长对话',followups:'追问跟进'})[run.kind]+' · '+new Date(run.at).toLocaleString('zh-CN')+' · '+run.model+' · '+(run.env===e.env?'当前配置':'旧配置')+' · 样本 '+run.sample.slice(0,8));
  const grid=add(box,'div','','labStats');
  for(const [label,arm] of [['A 现有流程',r.a],['B 候选流程',r.b]]){
   if(!arm)continue;
@@ -479,7 +486,7 @@ function drawLab(){
   add(tile,'span',label+' · 检查点通过');
   add(tile,'strong',arm.passed+' / '+arm.total);
   add(tile,'p','实际调用模型 '+arm.modelTurns+' 轮，其中检查点通过 '+arm.modelPass+' / '+arm.modelChecked+'\n调用 '+arm.calls+' 次 · 异常 '+arm.serviceErrors+' 轮\nP95 '+arm.p95+' ms · '+(arm.calls===arm.metered?arm.tokens+' Token':'用量未完整返回'));
-  if(arm.held)add(tile,'p','留出组 '+arm.heldPass+' / '+arm.held);
+  if(arm.held)add(tile,'p','原留出组 '+arm.heldPass+' / '+arm.held+'（已用于排错）');
  }
  if(r.b){
   add(box,'p','改对 '+r.improved+' · 改错 '+r.regressed+' · 双方均调用模型的检查点 '+r.common.total+' 个，A 通过 '+r.common.a+' 个，B 通过 '+r.common.b+' 个');

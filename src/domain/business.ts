@@ -31,6 +31,9 @@ const families: Family[] = [
       收费与药房:/退药|退费|退款|退钱|钱退|退了钱/,
       收费后库存未变化:/库存.{0,8}(?:没|未|不变|不减)|没扣库存/,
       重新收费:/重收|重新收|再收一遍/,
+      零售选择接诊人:/接诊人/,
+      收费扫码识别药品:/扫码识别|扫条形码|扫条码/,
+      有库存提示库存不足:/库存不足/,
     },
   },
   {
@@ -43,6 +46,7 @@ const families: Family[] = [
       开处方搜不到药:/搜不|找不|查不|选不到|检索不到/,
       处方模板设置:/模板|常用方/,
       复诊未生成新记录:/复诊/,
+      补录历史处方:/补录|补登|接诊时间|接诊日期/,
     },
   },
   {
@@ -112,6 +116,7 @@ export function supportedChoice(text:string, choice?:BusinessChoice):Workflow|un
   const plan=planWorkflow(text);
   if(plan.question||plan.handoff||plan.rules.some(w=>w.id!==id))return;
   // 高风险歧义不能仅靠模型选项放宽原判定。
+  if(['补录历史处方','零售选择接诊人','收费扫码识别药品','有库存提示库存不足'].includes(id)&&!rule.matches(text))return;
   if(id==='打印机硬件故障' && !printerFault(text))return;
   if(family.domain==='库存管理' && !rule.matches(text))return;
   if(id==='部分退费' && (!/部分|其中|只退.{0,4}(?:一|1)|单独退/.test(text)||/退货|不能|不了|失败|报错|无法|整单|全部退/.test(text)))return;

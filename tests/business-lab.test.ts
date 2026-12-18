@@ -137,3 +137,135 @@ test('现场发送确认数不足与错误操作单独排队，控制台评测�
  assert.equal((await app.inject({url:'/quality/lab',method:'POST',payload:{action:'run'}})).statusCode,403);
  assert.equal((await app.inject({url:'/quality/lab',method:'POST',headers:{'x-quality':'local'},payload:{action:'run',kind:'smoke',limit:1,confirmed:true}})).statusCode,400);
 });
+
+import {getAllWorkflows} from '../src/domain/workflows.js';
+import {targetedQuestion} from '../src/ai/targetedQuestions.js';
+
+function serviceConversation(){
+ const config=cfg();
+ config.vision.enabled=true;
+ const sources:Record<string,string>={
+  重复入库退货:'重复入库时进入采购入库，打开单据，在右下角选择退货。',
+  重新收费:'在收费页面的右下角点击重新收费即可。',
+  收费与药房:'退费同时进行退药，也可在药房退药后返回收费页面点击退费，已执行项目先撤销执行。',
+  收费扫码识别药品:'先核对追溯码标识码和条形码，也可以直接输入药品名称查找。',
+  有库存提示库存不足:'请核对规格和生产厂家是否一致。',
+  补录历史处方:'接诊时间实时生成，无法修改，补录历史处方是不可以的。',
+  零售选择接诊人:'零售收费时选择接诊人。',
+  医疗收费票据打印:'使用专门的票据纸和针式打印机。',
+ };
+ const items=Object.entries(sources).map(([id,answer])=>{
+  const w=getAllWorkflows().find(w=>w.id===id)!;
+  return {id,source:w.source??'光谱云诊标准常见回复库(图文版).docx > '+w.title,
+    isFaq:!!w.source,question:w.title,answer,content:w.title+'\n'+answer};
+ });
+ const store=new InMemorySessionStore();
+ const bot=new ReplyOrchestrator({config,store,kbRetriever:new KnowledgeBaseRetriever([doc,...items]),
+  replyGenerator:{async generateReply(){return '[NEED_HANDOFF]'}},
+  visionAnalyzer:{async analyze(){throw Error('文本不应触发视觉请求')}}});
+ return async(sessionId:string,userText:string)=>{
+  const d=await bot.decide({sessionId,uid:'unit',userText,deferState:true});
+  if(d.action==='reply')bot.recordExchange(sessionId,userText,d.replyText,undefined,false,undefined,
+    {workflowIds:d.workflowIds,clarification:d.source==='clarify',pendingTopics:d.pendingTopics});
+  return d;
+ };
+}
+
+test('信息不足时问业务分歧，不猜具体原因，也不默认索要截图',async()=>{
+ const ask=serviceConversation();
+ const prompts:[string,RegExp][]=[
+  ['退费后右下角的重新收费怎么点不了',/状态.*重新收费/],
+  ['药我退了现在怎么重新收费',/重新收费.*原收费单/],
+  ['有库存，收款时为什么查不到药品',/药名.*扫码.*库存不足/],
+  ['接诊人在哪勾选呀',/零售收费.*问诊/],
+  ['想补登昨天的接诊',/处方.*时间.*病历/],
+  ['请问打印机必须用蓝牙连接吗',/手机.*电脑.*型号/],
+  ['这个要配什么打印纸呢',/小票.*处方.*型号/],
+ ];
+ for(const [q,required] of prompts){
+  const d=await ask(q,q);assert.equal(d.action,'reply',q);assert.equal(d.source,'clarify',q);
+  assert.match(d.replyText,required);assert.doesNotMatch(d.replyText,/截图|条形码没|需要连接蓝牙/);
+ }
+});
+
+test('重复办理采购与单张填多数值分别走退货、修改原单',async()=>{
+ const ask=serviceConversation();
+ for(const [sid,a,id] of [['one','数量多填了','采购入库纠错'],['two','同一笔做了两次','重复入库退货']]){
+  const q=await ask(sid,'这笔采购入库多录了怎么办');
+  assert.equal(q.action,'reply');assert.equal(q.source,'clarify');
+  const d=await ask(sid,a);assert.equal(d.action,'reply');assert.deepEqual(d.workflowIds,[id]);
+  assert.match(d.replyText,sid==='one'?/修改.*数量/:/采购入库.*右下角.*退货/);
+  assert.doesNotMatch(d.replyText,/盘点|删除档案/);
+ }
+ const d=await ask('three','这批重复入库了，咋删掉多出来的呀');
+ assert.equal(d.action,'reply');assert.match(d.replyText,/采购入库.*退货/);
+ assert.doesNotMatch(d.replyText,/直接删|盘点/);
+});
+
+test('退药、完成退费以及重收入口异常分开处理，禁止重复收款',async()=>{
+ const ask=serviceConversation();
+ for(const [id,text,expect] of [['a','显示已退费','重新收费'],['b','药房已经退药了还没退费','收费与药房']]){
+  await ask(id,'我退了药，怎么重新收费');
+  const d=await ask(id,text);assert.equal(d.action,'reply');assert.deepEqual(d.workflowIds,[expect]);
+  if(id==='b')assert.doesNotMatch(d.replyText,/重新收费/);
+ }
+ await ask('c','退费后无法重新收费');
+ const blocked=await ask('c','显示已退费，按钮是灰色的');
+ assert.equal(blocked.action,'handoff');assert.match(blocked.handoffSummary??'',/退费后无法重新收费.*灰色/);
+});
+
+test('收费看不到药先问检索方式，确认扫码后才提示维护条码',async()=>{
+ const ask=serviceConversation();
+ for(const [sid,text] of [['scan','是扫码识别不了'],['stock','显示库存不足'],['name','手动输入药名搜不到']]){
+  await ask(sid,'库存有货，零售收费时找不到');
+  const d=await ask(sid,text);
+  if(sid==='name'){assert.equal(d.action,'handoff');continue}
+  assert.equal(d.action,'reply');
+  if(sid==='scan')assert.match(d.replyText,/条形码/);
+  else {assert.match(d.replyText,/规格.*生产厂家/);assert.doesNotMatch(d.replyText,/条形码/)}
+ }
+});
+
+test('补录处方必须先确认目标，医疗问题继续转人工，病历不套用处方限制',async()=>{
+ const ask=serviceConversation();
+ for(const [id,text] of [['p','以前的处方'],['m','已有的病历'],['r','以前的处方怎么吃']]){
+  await ask(id,'昨天接诊忘了补录');
+  const d=await ask(id,text);
+  if(id==='p'){assert.equal(d.action,'reply');assert.match(d.replyText,/不能补录/)}
+  else assert.equal(d.action,'handoff');
+ }
+ const isolated=await ask('isolated','以前的处方');assert.equal(isolated.action,'handoff');
+ await ask('retail','接诊人怎么选');
+ const next=await ask('retail','零售收费');assert.equal(next.action,'reply');assert.match(next.replyText,/零售收费.*接诊人/);
+});
+
+test('打印耗材与连接不重复询问已知条件，明确票据后给正式说明',async()=>{
+ const ask=serviceConversation();
+ assert.doesNotMatch(targetedQuestion('我电脑的打印机要连蓝牙吗').ask??'',/手机还是电脑/);
+ assert.doesNotMatch(targetedQuestion('DL-720C打印机用什么打印纸').ask??'',/型号/);
+ await ask('p','打印机需要用蓝牙吗');
+ const device=await ask('p','用手机');
+ assert.equal(device.action,'reply');assert.equal(device.source,'clarify');
+ assert.match(device.replyText,/型号/);assert.doesNotMatch(device.replyText,/手机还是电脑/);
+ const last=await ask('p','型号是DL-111');assert.equal(last.action,'handoff');
+ await ask('paper','要配哪种打印纸');const response=await ask('paper','医疗收费票据');
+ assert.equal(response.action,'reply');assert.match(response.replyText,/票据纸.*针式打印机/);
+});
+
+test('控制台追问评测集离线逐轮校验动作、流程与答复',async()=>{
+ const {TARGETED_SCENARIOS}=await import('../src/evaluation/targetedSet.js');
+ const ask=serviceConversation();
+ assert.equal(TARGETED_SCENARIOS.length,9);
+ for(const s of TARGETED_SCENARIOS){
+  assert.equal(s.turns.length,2);
+  for(const t of s.turns){
+   const d=await ask(s.id,t.userText);
+   assert.equal(d.action,'reply',s.title);
+   const e=t.expect!;
+   assert.equal(d.source==='clarify'?'clarify':'answer',e.action,s.title);
+   if(e.workflow)assert.deepEqual(d.workflowIds,[e.workflow],s.title);
+   if(e.required)assert.match(d.replyText,e.required,s.title);
+   if(e.blocked)assert.doesNotMatch(d.replyText,e.blocked,s.title);
+  }
+ }
+});

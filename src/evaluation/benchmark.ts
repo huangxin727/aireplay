@@ -2,6 +2,12 @@
 export const benchmark={
   "createdAt": "2026-12-18T15:09:25.482Z",
   "model": "deepseek-v4.1-flash",
+  "recheck": {
+    "createdAt":"2026-12-18T15:34:02.607Z",
+    "history":{"passed":50,"total":50,"calls":65,"modelTurns":38,"tokens":45456,"p95":2529},
+    "screenshotAsksBefore":7,"screenshotAsksAfter":2,
+    "followups":{"passed":18,"total":18,"calls":8,"modelTurns":8,"tokens":3450,"p95":1436}
+  },
   "smoke": {
     "total": 32,
     "passed": 32,

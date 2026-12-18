@@ -8,6 +8,7 @@ import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQue
 import { InMemorySessionStore, mergeDiagnosis, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
 import { interpretScreenshot, screenshotData } from './screenshot.js';
 import { exactQuestion, rankCandidates } from '../kb/rerank.js';
+import {afterTargetedQuestion,confirmsOldPrescription,isTargetedQuestion,targetedQuestion} from './targetedQuestions.js';
 import {confirmedVisitRemoval,missingDetail,wasDetailQuestion} from './operationFollowUp.js';
 import {checkOperationContext} from './clinicIntent.js';
 import {reviewKey} from '../kb/corrections.js';
@@ -100,9 +101,8 @@ function canBenefitFromScreenshot(text: string): boolean {
       clean,
     );
   if (directHumanOnly) return false;
-  return /报错|错误|提示|失败|异常|打不开|登不上|进不去|没反应|不显示|找不到|看不到|没有|改不了|点不了|不动|卡顿|很慢|空白|乱码|同步|上传|打印|入库|出库|库存|收费|退费|退药|处方|病历|扫码|追溯码|医保|对码|盘点|报损|药师帮|码上放心|挂号|排班|药房|模板|权限|设置|单据|按钮|页面|界面/.test(
-    clean,
-  );
+  // 仅在能通过画面核实的异常或入口定位问题上索图，不能因出现业务名就要求截图。
+  return /报错|错误|提示|失败|异常|打不开|登不上|进不去|没反应|不显示|找不到|看不到|没有.{0,8}(?:按钮|选项|入口)|改不了|点不了|点不动|卡顿|很慢|空白|乱码|不弹出|闪退|灰色|变灰|偏移|错位|重叠|页面.{0,4}(?:不对|不一样)|这个界面|这里怎么/.test(clean);
 }
 
 /**
@@ -192,6 +192,9 @@ export class ReplyOrchestrator {
       if (matchedHits.length > 0) {
         parts.push(`【已检参考】${matchedHits.slice(0, 2).map(h => h.item.question || h.item.source).join('；')}`);
       }
+      if(followUp&&isTargetedQuestion(history.at(-1)!.content)){
+        parts.push('【之前的问题】'+followUpBase.slice(0,120),'【已追问】'+history.at(-1)!.content);
+      }
       if(detailReply)parts.push('【已追问】'+history.at(-1)!.content);
       const latest = input.userText.replace(/\s+/g, ' ').trim();
       const snippet = detailReply ? userText.trim().slice(-180) :
@@ -234,8 +237,11 @@ export class ReplyOrchestrator {
       confirmedVisitRemoval(previous!.content,history.at(-1)!.content,input.userText);
     // 1. 敏感词 / 转人工前置拦截
     if (userText) {
+      // 仅为明确回应历史处方补录的短答补上操作名，完整保留客户原话进行风险检查。
+      const confirmedHistory=followUp&&!images?.length&&!input.expectedImages&&
+        confirmsOldPrescription(history.at(-1)!.content,input.userText);
       const guard = evaluateMessageGuard(confirmedRemoval
-        ? userText.replace(/病历和处方已写了[，,]已保存/,'病历已保存') : userText);
+        ? userText.replace(/病历和处方已写了[，,]已保存/,'病历已保存') : confirmedHistory ? '补录以前的处方记录 '+userText : userText);
       if (guard.shouldHandoff) {
         return handoff(guard.reason ?? '命中转人工规则');
       }
@@ -495,6 +501,7 @@ export class ReplyOrchestrator {
           .filter(Boolean)
           .join(' ')
       : '';
+    let confirmedScene=false;
     let routingText = quantityCorrection?'采购入库单数量填错 '+userText:
       stockFollowUp ? previous.content+' '+(knownFile?'已有药品档案':userText) :
       visual?.routingText ??
@@ -599,6 +606,18 @@ export class ReplyOrchestrator {
           return {action:'reply',source:'clarify',replyText:detail,hits:[]};
         }
       }
+      if(followUp&&!hasImages){
+        const next=afterTargetedQuestion(history.at(-1)!.content,input.userText);
+        if(next.reason)return handoff(next.reason);
+        if(next.ask){
+          if(!input.deferState)store.incrementClarificationCount?.(sessionId);
+          return {action:'reply',source:'clarify',replyText:next.ask,hits:[]};
+        }
+        if(next.route){
+          routingText=next.route;
+          confirmedScene=true;
+        }
+      }
       const context=checkOperationContext(routingText);
       if(context.reason)return handoff(context.reason);
       if(context.ask){
@@ -680,7 +699,10 @@ export class ReplyOrchestrator {
       return handoff('业务问题缺少可核对的资料或涉及过多模块');
     }
     const intent = analyzeClinicTurn(routingText, followUp);
-    const question = workflow.question ?? (guided ? undefined : intent.question);
+    const targeted=!vision&&!hasImages&&!confirmedScene&&!workflow.question?targetedQuestion(routingText,
+      previous&&Date.now()-previous.timestamp<15*60_000?previous.content:''):{};
+    if(targeted.reason)return handoff(targeted.reason);
+    const question = workflow.question ?? targeted.ask ?? (guided ? undefined : intent.question);
     if (guided || !vision || (question && !isVagueUserQuery(routingText))) {
       if (!vision && asked && (isVagueUserQuery(input.userText) || /^(有的?|是的?|嗯+|不知道|不清楚|没有|对|还是不行|仍然不行|还是没用|依然不行)[啊呀。！!]*$/.test(input.userText.trim()))) {
         return handoff('追问后仍缺少排查信息');
@@ -942,14 +964,14 @@ export class ReplyOrchestrator {
       ? kbRetriever?.correctionFor(userText)?.answer : undefined;
     const confirmedOrder=followUp&&workflow.rules[0]?.id==='采购入库纠错'&&
       /^(?:是|在|就是|已找到)?(?:采购)?入库单(?:上|里|上的)?$/.test(short);
-    const draftInput=phraseMatched||quantityCorrection||confirmedOrder||correctedOrder(userText)?routingText.replace(/\n/g,' '):userText;
+    const draftInput=confirmedScene||phraseMatched||quantityCorrection||confirmedOrder||correctedOrder(userText)?routingText.replace(/\n/g,' '):userText;
     const scanFollowUp = visualFollowUpQuery && prevVisual?.page==='零售收费' &&
       prevVisual.visibleActions?.includes('扫码') && /缺少.{0,6}追溯码/.test(prevVisual.errorText ?? '') &&
       /^(?:那|请问)?(?:我|这里)?(?:点哪[里个]?|怎么点|下一步|怎么操作)(?:继续操作)?[呢啊？?。]*$/.test(input.userText.trim()) &&
       ruleIds.length===1 && ruleIds[0]==='零售扫码' && sources.some(s=>/零售收费.*扫.*追溯码/.test(s))
         ? '老师您好，上一张截图里【零售收费】页面有“扫码”入口，请在这里扫描这盒药的追溯码。如果已经扫过仍有提示，麻烦告诉我扫码后显示的内容。'
         : undefined;
-    const rawDraft = scoped?.answer ?? approvedDraft ?? scanFollowUp ?? (!vision && workflow.rules.length===1 && userText.length<=70 && !/另外|还有一个|顺便/.test(userText)
+    const rawDraft = scoped?.answer ?? approvedDraft ?? scanFollowUp ?? (!vision && workflow.rules.length===1 && (confirmedScene||userText.length<=70) && !/另外|还有一个|顺便/.test(userText)
       ? workflow.rules[0].draft?.(draftInput) : undefined);
     // 防机械复读：若草稿与上一轮客服回复归一化后完全一致，在 LLM 模式下交由模型针对客户新疑虑差异化作答
     const wouldRepeatDraft = Boolean(

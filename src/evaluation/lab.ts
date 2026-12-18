@@ -10,6 +10,7 @@ import {activeLevels,configurePhrases,digest,environment,groupsFor,phraseRouter,
   revision,stateFile,trialSet,writeState,type Release} from '../learning/phrases.js';
 import {LONG_DIALOG_SCENARIOS} from './longDialogSet.js';
 import type {LongEvalTurnTrace} from './longDialogMetrics.js';
+import {TARGETED_SCENARIOS} from './targetedSet.js';
 import {historyPilot} from './historyPilot.js';
 import {Budget,runArm,type Arm} from './cloudRun.js';
 
@@ -107,7 +108,7 @@ export async function autoCheck(config:AppConfig,index:KnowledgeBaseRetriever,ro
   if(!needsModel)await recordCheck(config,index,row,d);
 }
 
-type Kind='smoke'|'pilot'|'history';
+type Kind='smoke'|'pilot'|'history'|'followups';
 type Run={id:string;kind:Kind;group?:string;env:string;sample:string;at:number;model:string;result:ReturnType<typeof compareArms>};
 type Job={id:string;status:string;turns:number;limit:number;calls:number;total:number;kind:Kind};
 export type LabCommand={action:string;kind?:Kind;group?:string;limit?:number;id?:string;percent?:number;confirmed?:boolean;key?:string;reason?:string};
@@ -168,7 +169,7 @@ export class EvaluationLab{
         await configurePhrases(this.config,index,await loadCorrections(dir));
         return;
       }
-      if(cmd.action!=='run'||cmd.confirmed!==true||!cmd.kind||!['smoke','pilot','history'].includes(cmd.kind)||
+      if(cmd.action!=='run'||cmd.confirmed!==true||!cmd.kind||!['smoke','pilot','history','followups'].includes(cmd.kind)||
         !Number.isInteger(cmd.limit)||(cmd.limit??0)<1||(cmd.limit??0)>180)throw Error('请选择评测类型并确认调用预算（1 至 180 次）');
       if(this.config.ai.mode!=='llm'||!this.config.ai.apiKey)throw Error('请配置模型与密钥');
       if(cmd.kind==='pilot'&&!g)throw Error('候选已变更，请刷新');
@@ -176,7 +177,7 @@ export class EvaluationLab{
       const job:Job=this.job={id:randomUUID(),status:'运行中',turns:0,limit:cmd.limit!,calls:0,total:0,kind:cmd.kind};
       const task=async()=>{
         const scenarios=job.kind==='history'?await historyPilot('sessions_data',c.signal):
-          job.kind==='pilot'?trialSet(g!):LONG_DIALOG_SCENARIOS;
+          job.kind==='pilot'?trialSet(g!):job.kind==='followups'?TARGETED_SCENARIOS:LONG_DIALOG_SCENARIOS;
         job.total=scenarios.reduce((sum,s)=>sum+s.turns.length,0)*(job.kind==='pilot'?2:1);
         const progress=()=>{job.turns++;job.calls=meter.calls};
         const snapshot=index.evaluationCopy();
