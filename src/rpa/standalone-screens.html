@@ -1,0 +1,112 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src file: 'self';style-src 'unsafe-inline';script-src 'unsafe-inline'">
+<title>光谱云诊 · 截图定位演示</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f6f6;color:#183743;font:15px/1.65 'Microsoft Yahei',sans-serif}
+header{background:#113e41;color:#fff;padding:22px 5%}h1,h2,p{margin:0}h1{font-size:22px}h2{font-size:18px}header p{color:#bfe0dc;font-size:13px}
+main{width:min(1300px,94%);margin:20px auto}section,aside{padding:20px;background:white;border:1px solid #dbe6e5;border-radius:14px}
+article{display:grid;grid-template-columns:310px 1fr;gap:16px}aside{max-height:82vh;overflow:auto}button,input,select{width:100%;padding:10px;border:1px solid #cbdcdd;border-radius:7px;font:inherit;color:inherit;background:white;margin-bottom:8px}
+button{cursor:pointer;text-align:left}button:hover,.on{color:#08665e;background:#e3f5ef;border-color:#69bba9}small{display:block;color:#587078}img{display:block;width:100%;max-height:48vh;object-fit:contain;margin:16px 0;background:#f5f7f7}strong{display:block;margin-top:14px}footer{margin-top:10px;color:#587078;font-size:13px}
+summary{cursor:pointer;color:#17645b}.trace{padding:12px;background:#edf8f4;border-left:3px solid #31a38d;white-space:pre-wrap}span{display:inline-block;padding:4px 10px;margin:3px 4px 3px 0;border-radius:6px;background:#f1f5f8;font-size:13px}
+@media(max-width:760px){article{display:block}aside{max-height:32vh;margin-bottom:12px}}
+</style>
+<header><h1>光谱云诊 · 截图定位演示</h1><p id="meta"></p></header>
+<main><section id="latest" hidden></section>
+<section style="margin-bottom:16px">
+<h2>多轮对话演练</h2>
+<small>从下方选一张原图，输入客户问题。可以换图继续，也可以只补一句话。上下文 10 分钟有效。</small>
+<button id="example" style="width:auto;color:#08665e">演练示例　新到货 → 药师帮 → 商品匹配</button>
+<input id="ask" maxlength="2000" placeholder="例如，店里新到货，怎么增加库存？" aria-label="客户问题">
+<div style="display:flex;gap:8px"><button id="turnImage" class="on">用选中图提问</button><button id="turnText" disabled>仅补充文字</button><button id="resetTurn">新对话</button></div>
+<div id="conversation" role="status" style="max-height:240px;overflow:auto"></div>
+</section>
+<article><aside><select id="mode"><option value="pilot">首批试点</option><option value="all">全部截图</option><option value="uncertain">试点中需要确认</option></select>
+<input id="query" placeholder="搜索章节或界面词"><small id="count"></small><div id="list"></div></aside>
+<section id="detail"></section></article>
+<footer>本地只读演示。手册示例可能含业务数据，请勿转发。原图演练只验证索引。请保留项目中的 .kb-images 目录。</footer></main>
+<script>
+__TURN__
+const {preview,version,result}=__DATA__;
+const el=id=>document.getElementById(id);
+const add=(root,tag,text)=>{const node=document.createElement(tag);node.textContent=text;root.append(node);return node};
+el('meta').textContent='手册 '+version.slice(0,8)+'　共 '+preview.length+' 张　·　首批试点 '+preview.filter(s=>s.task).length+' 张　·　仅供坐席核对';
+if(result){
+ el('latest').hidden=false;add(el('latest'),'h2','本次本机识别 · '+result.kind);
+ add(el('latest'),'p',[result.title,result.task,result.message].filter(Boolean).join('　'));
+}
+let selected=preview.find(s=>s.task==='核对商品匹配');
+if(result?.ref)selected=preview.find(s=>s.section===result.ref.id&&s.step===result.ref.step&&s.image===result.ref.image)||selected;
+if(!selected.task)el('mode').value='all';
+let context;
+const conversation=el('conversation');
+function turn(withImage,answer){
+ const text=answer||el('ask').value.trim();
+ if(withImage?!selected:!text){el('ask').focus();return}
+ const {result:r,context:next}=dialogue.screenTurn(preview,withImage?[selected.marks]:[],text,context);
+ context=next;
+ el('turnText').disabled=!context;
+ el('ask').value='';
+ conversation.querySelectorAll('button').forEach(b=>b.remove());
+ const card=add(conversation,'div','');card.className='trace';
+ add(card,'small',(withImage?'原图 · ':'补充 · ')+(text||'仅截图'));
+ add(card,'p',[r.transition,[r.kind,r.title,r.task].filter(Boolean).join(' · '),r.message].filter(Boolean).join('\n'));
+ if(r.draft)add(card,'strong','回复草稿　'+r.draft);
+ for(const o of r.options||[])add(card,'button',o.label).onclick=()=>turn(false,o.question);
+ const target=r.ref&&preview.find(t=>t.section===r.ref.id&&t.step===r.ref.step&&t.image===r.ref.image);
+ if(target)add(card,'button','对照候选原图').onclick=()=>{
+   selected=target;el('mode').value='all';el('query').value='';render();el('detail').scrollIntoView();
+ };
+ while(conversation.children.length>6)conversation.firstChild.remove();
+ conversation.scrollTop=conversation.scrollHeight;
+}
+el('turnImage').onclick=()=>turn(true);
+el('turnText').onclick=()=>turn(false);
+el('resetTurn').onclick=()=>{context=undefined;conversation.replaceChildren();el('ask').value='';el('turnText').disabled=true};
+el('example').onclick=()=>{
+ const entry=preview.find(t=>t.task==='药师帮订单入口');
+ const match=preview.find(t=>t.task==='核对商品匹配');
+ if(!entry||!match)return;
+ el('resetTurn').click();
+ el('query').value='';el('mode').value='pilot';selected=entry;
+ turn(true,'店里新到货，怎么增加库存？');turn(false,'药师帮');
+ selected=match;render();turn(true,'然后呢？');
+};
+function show(s){
+ el('turnImage').disabled=!s;
+ el('turnImage').textContent=s?'用选中图提问 · '+(s.task||s.title.split('（')[0]):'请先选图';
+ const d=el('detail');d.replaceChildren();if(!s)return;
+ add(d,'small',s.module+' / '+s.title+' / 第 '+(s.step+1)+' 组图 '+(s.image+1));
+ add(d,'h2',s.task||s.title);
+ const link=add(d,'a','');link.href=s.path;link.target='_blank';link.rel='noopener';
+ const img=add(link,'img','');img.src=s.path;img.alt=s.title;
+ const r=s.observation;
+ add(d,'p','原图演练 · '+r.kind+'　'+[r.title,r.task].filter(Boolean).join(' / ')+'\n'+r.message).className='trace';
+ for(const choice of s.choices){
+  const ref=choice.ref;
+  const target=ref&&preview.find(t=>t.section===ref.id&&t.step===ref.step&&t.image===ref.image);
+  if(!target)continue;
+  const b=add(d,'button',choice.label);
+  b.onclick=()=>{
+   selected=target;el('query').value='';el('mode').value='pilot';render();
+   d.querySelector('.trace').textContent=choice.kind+' · '+choice.label+'　'+choice.message;
+  };
+ }
+ add(d,'strong','识别到的界面词');for(const m of s.marks)add(d,'span',m.label+' · '+m.area);
+ if(!s.marks.length)add(d,'small','暂无可靠界面词');
+ add(d,'strong','手册原文');add(d,'p',s.text);
+ add(d,'small','仅用于核对。文字区域按行首估算，点击截图可放大。');
+}
+function render(){
+ const mode=el('mode').value,q=el('query').value.trim();
+ const rows=preview.filter(s=>(mode==='all'||s.task&&(mode!=='uncertain'||!s.observation.ref))&&[s.title,s.task,s.text,...s.marks.map(m=>m.label)].join(' ').includes(q));
+ el('count').textContent=rows.length+' 张';const list=el('list');list.replaceChildren();
+ if(!rows.includes(selected))selected=rows[0];
+ for(const s of rows){
+  const b=add(list,'button',s.task||s.title.split('（')[0]);add(b,'small',s.title.split('（')[0]+' · '+(s.step+1)+'-'+(s.image+1));
+  if(s===selected)b.className='on';
+  b.onclick=()=>{selected=s;list.querySelector('.on')?.classList.remove('on');b.className='on';show(s)};
+ }
+ show(selected);
+}
+el('mode').onchange=el('query').oninput=render;render();
+</script></html>

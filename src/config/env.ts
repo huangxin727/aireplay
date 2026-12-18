@@ -1,0 +1,254 @@
+import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface AppConfig {
+  port: number;
+  host: string;
+  logLevel: string;
+  qiyu: {
+    baseUrl: string;
+    appKey: string;
+    appSecret: string;
+    msgSecret: string;
+    checksumAlgorithm: 0 | 1;
+    aiStaffId: string;
+    debugWebhook: boolean;
+    skipWebhookVerify: boolean;
+  };
+  ai: {
+    mode: 'echo' | 'llm';
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+    /** 可选：独立质检复核与分流改写模型（实现异构双模型交叉质检；留空则复用 model） */
+    verifyModel?: string;
+    timeoutMs: number;
+    systemPrompt: string;
+    /** 是否启用单次结构化生成+引证（默认关闭，仅建议对更强云端模型开启；本机 7B 走独立 verifyReply 更稳） */
+    inlineVerify?: boolean;
+  };
+  vision: {
+    enabled: boolean;
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+    /** 可选：独立质检复核与分流改写模型（实现异构双模型交叉质检；留空则复用 model） */
+    verifyModel?: string;
+    timeoutMs: number;
+  };
+  kb: {
+    enabled: boolean;
+    dir: string;
+    topK: number;
+    minScore: number;
+    directFaqThreshold: number;
+    strictMode: boolean;
+    maxReplyImages: number;
+    vectorEnabled: boolean;
+    embeddingBaseUrl: string;
+    embeddingApiKey: string;
+    embeddingModel: string;
+  };
+  rpa: {
+    workbenchUrl: string;
+    userDataDir: string;
+    browserChannel: string;
+    headless: boolean;
+    viewportWidth: number;
+    viewportHeight: number;
+    lowMemory: boolean;
+    pollIntervalMs: number;
+    dryRun: boolean;
+    sendHandoffMessage: boolean;
+    autoTransfer: boolean;
+    transferTarget: string;
+    autoLogin: boolean;
+    loginUsername: string;
+    loginPassword: string;
+    autoOnline: boolean;
+  };
+  console: {
+    authUsername: string;
+    authPassword: string;
+    allowRemote: boolean;
+    stateFile: string;
+    runtimeConfigFile: string;
+    enableCaseDesk: boolean;
+    alertWebhookUrl: string;
+    alertCooldownMs: number;
+  };
+  session: {
+    debounceMs: number;
+    maxHistoryMessages: number;
+    handoffReplyText: string;
+    fallbackReplyText: string;
+  };
+}
+
+function parseBool(value: string | undefined, defaultValue: boolean): boolean {
+  if (value === undefined || value === '') return defaultValue;
+  return value.toLowerCase() === 'true' || value === '1';
+}
+
+function parseIntSafe(value: string | undefined, defaultValue: number): number {
+  const parsed = Number.parseInt(value ?? '', 10);
+  return Number.isFinite(parsed) ? parsed : defaultValue;
+}
+
+function parseFloatSafe(value: string | undefined, defaultValue: number): number {
+  const parsed = Number.parseFloat(value ?? '');
+  return Number.isFinite(parsed) ? parsed : defaultValue;
+}
+
+const RUNTIME_CONFIG_KEYS = new Set([
+  'LLM_MODEL',
+  'LLM_VERIFY_MODEL',
+  'VISION_MODEL',
+  'LLM_SYSTEM_PROMPT',
+  'KB_TOP_K',
+  'KB_MIN_SCORE',
+  'KB_DIRECT_FAQ_THRESHOLD',
+  'KB_STRICT_MODE',
+  'KB_MAX_REPLY_IMAGES',
+  'RPA_SEND_HANDOFF_MESSAGE',
+  'RPA_AUTO_TRANSFER',
+  'RPA_TRANSFER_TARGET',
+  'RPA_AUTO_LOGIN',
+  'DEBOUNCE_MS',
+  'HANDOFF_REPLY_TEXT',
+  'FALLBACK_REPLY_TEXT',
+  'ALERT_WEBHOOK_URL',
+]);
+
+function readRuntimeConfigOverlay(filePath: string): Record<string, string> {
+  if (!filePath) return {};
+  try {
+    const resolved = path.resolve(process.cwd(), filePath);
+    if (!fs.existsSync(resolved)) return {};
+    const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8')) as Record<string, unknown>;
+    const overlay: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (RUNTIME_CONFIG_KEYS.has(k) && typeof v === 'string') {
+        overlay[k] = v;
+      }
+    }
+    return overlay;
+  } catch {
+    return {};
+  }
+}
+
+export function loadConfig(): AppConfig {
+  const runtimeConfigFile = (process.env.RUNTIME_CONFIG_PATH ?? '').trim();
+  const overlay = readRuntimeConfigOverlay(runtimeConfigFile);
+  const env = (key: string): string | undefined =>
+    overlay[key] !== undefined ? overlay[key] : process.env[key];
+
+  const appSecret = env('QIYU_APP_SECRET') ?? '';
+  const msgSecret = env('QIYU_MSG_SECRET') || appSecret;
+  const checksumAlg = env('QIYU_CHECKSUM_ALGORITHM') === '1' ? 1 : 0;
+  const aiMode = env('AI_MODE') === 'llm' ? 'llm' : 'echo';
+
+  const embeddingBaseUrl =
+    env('KB_EMBEDDING_BASE_URL') ||
+    env('LLM_BASE_URL') ||
+    'http://127.0.0.1:11434';
+  const isLocalOllamaEmbedding = /^https?:\/\/(?:127\.0\.0\.1|localhost|ollama)(?::11434)?(?:\/|$)/i.test(
+    embeddingBaseUrl,
+  );
+  const consoleAuthPassword = (env('CONSOLE_AUTH_PASSWORD') ?? '').trim();
+
+  return {
+    port: parseIntSafe(env('PORT'), 3000),
+    host: env('HOST') || '0.0.0.0',
+    logLevel: env('LOG_LEVEL') || 'info',
+    qiyu: {
+      baseUrl: (env('QIYU_BASE_URL') || 'https://qiyukf.com').replace(/\/+$/, ''),
+      appKey: env('QIYU_APP_KEY') ?? '',
+      appSecret,
+      msgSecret,
+      checksumAlgorithm: checksumAlg,
+      aiStaffId: (env('QIYU_AI_STAFF_ID') ?? '').trim(),
+      debugWebhook: parseBool(env('QIYU_DEBUG_WEBHOOK'), true),
+      skipWebhookVerify: parseBool(env('QIYU_SKIP_WEBHOOK_VERIFY'), false),
+    },
+    ai: {
+      mode: aiMode,
+      baseUrl: env('LLM_BASE_URL') || 'https://api.deepseek.com/v1',
+      apiKey: env('LLM_API_KEY') ?? '',
+      model: env('LLM_MODEL') || 'deepseek-chat',
+      verifyModel: (env('LLM_VERIFY_MODEL') ?? '').trim() || undefined,
+      timeoutMs: parseIntSafe(env('LLM_TIMEOUT_MS'), 15000),
+      systemPrompt:
+        env('LLM_SYSTEM_PROMPT') ||
+        '你是一位专业、温和、有人情味的光谱云诊资深在线客服。请严格依据提供的企业知识库资料，用亲切自然的口吻简洁准确地解答老师的问题；严禁编造药品用法用量、医疗诊断、价格或库存承诺；如果参考资料中找不到确切答案，请只回复 [NEED_HANDOFF]。',
+      inlineVerify: parseBool(env('LLM_INLINE_VERIFY'), false),
+    },
+    vision: {
+      enabled: parseBool(env('VISION_ENABLED'), true),
+      baseUrl: env('VISION_BASE_URL') || env('LLM_BASE_URL') || 'http://127.0.0.1:11434/v1',
+      apiKey: env('VISION_API_KEY') || env('LLM_API_KEY') || 'ollama',
+      model: env('VISION_MODEL') || 'qwen2.5vl:7b',
+      timeoutMs: parseIntSafe(env('VISION_TIMEOUT_MS'), 45000),
+    },
+    kb: {
+      enabled: parseBool(env('KB_ENABLED'), true),
+      dir: env('KB_DIR') || './knowledge',
+      topK: parseIntSafe(env('KB_TOP_K'), 4),
+      minScore: parseFloatSafe(env('KB_MIN_SCORE'), 0.28),
+      directFaqThreshold: parseFloatSafe(env('KB_DIRECT_FAQ_THRESHOLD'), 0.85),
+      strictMode: parseBool(env('KB_STRICT_MODE'), true),
+      maxReplyImages: parseIntSafe(env('KB_MAX_REPLY_IMAGES'), 3),
+      vectorEnabled: parseBool(env('KB_VECTOR_ENABLED'), true),
+      embeddingBaseUrl,
+      embeddingApiKey:
+        (env('KB_EMBEDDING_API_KEY') ?? '').trim() ||
+        (isLocalOllamaEmbedding ? '' : (env('LLM_API_KEY') ?? '').trim()),
+      embeddingModel: env('KB_EMBEDDING_MODEL') || 'bge-m3',
+    },
+    rpa: {
+      workbenchUrl: env('RPA_WORKBENCH_URL') || 'https://qiyukf.com/',
+      userDataDir: env('RPA_USER_DATA_DIR') || './.rpa-profile',
+      browserChannel:
+        env('RPA_BROWSER_CHANNEL') !== undefined
+          ? (env('RPA_BROWSER_CHANNEL') ?? '').trim()
+          : process.platform === 'linux'
+            ? ''
+            : 'msedge',
+      headless: parseBool(env('RPA_HEADLESS'), false),
+      viewportWidth: parseIntSafe(env('RPA_VIEWPORT_WIDTH'), 1440),
+      viewportHeight: parseIntSafe(env('RPA_VIEWPORT_HEIGHT'), 900),
+      lowMemory: parseBool(env('RPA_LOW_MEMORY'), process.platform === 'linux'),
+      pollIntervalMs: parseIntSafe(env('RPA_POLL_INTERVAL_MS'), 1500),
+      dryRun: parseBool(env('RPA_DRY_RUN'), true),
+      sendHandoffMessage: parseBool(env('RPA_SEND_HANDOFF_MESSAGE'), false),
+      autoTransfer: parseBool(env('RPA_AUTO_TRANSFER'), true),
+      transferTarget: (env('RPA_TRANSFER_TARGET') || '光谱云诊/客服组').trim(),
+      autoLogin: parseBool(env('RPA_AUTO_LOGIN'), true),
+      loginUsername: (env('RPA_LOGIN_USERNAME') ?? '').trim(),
+      loginPassword: env('RPA_LOGIN_PASSWORD') ?? '',
+      autoOnline: parseBool(env('RPA_AUTO_ONLINE'), true),
+    },
+    console: {
+      authUsername: (env('CONSOLE_AUTH_USER') || 'admin').trim(),
+      authPassword: consoleAuthPassword,
+      allowRemote: parseBool(env('CONSOLE_ALLOW_REMOTE'), Boolean(consoleAuthPassword)),
+      stateFile: (env('STATE_FILE_PATH') ?? '').trim(),
+      runtimeConfigFile,
+      enableCaseDesk: parseBool(env('ENABLE_CASE_DESK'), true),
+      alertWebhookUrl: (env('ALERT_WEBHOOK_URL') ?? '').trim(),
+      alertCooldownMs: parseIntSafe(env('ALERT_COOLDOWN_MS'), 10 * 60 * 1000),
+    },
+    session: {
+      debounceMs: parseIntSafe(env('DEBOUNCE_MS'), 2500),
+      maxHistoryMessages: parseIntSafe(env('MAX_HISTORY_MESSAGES'), 12),
+      handoffReplyText:
+        env('HANDOFF_REPLY_TEXT') ||
+        '老师您好，您的问题我已经记下来啦，为了帮您更稳妥地处理，这边马上为您转接专属人工客服跟进，麻烦稍等一下哦~（如果方便，也可以先把完整的页面或报错截图发过来，人工老师接入后能更快帮您看）',
+      fallbackReplyText:
+        env('FALLBACK_REPLY_TEXT') ||
+        '老师抱歉久等了，当前咨询的老师比较多，这边暂时没能及时回复，马上安排人工客服为您跟进处理哦~',
+    },
+  };
+}

@@ -1,0 +1,73 @@
+import type { KnowledgeHit } from '../kb/retriever.js';
+
+export interface ReviewInput {
+  question:string;
+  answer:string;
+  sources:string[];
+  constraints:string[];
+  titles?:string[];
+}
+export type ReviewResult = {ok:true; source:number} | {ok:false; reason:string};
+
+export function sourceText(hit:KnowledgeHit) {
+  if (hit.item.answer?.trim()) return hit.item.answer.trim();
+  const content=hit.item.content.trim();
+  const title=hit.item.question?.trim();
+  return title && content.startsWith(title+'\n') ? content.slice(title.length).trim() : content;
+}
+
+export function reviewResponse(raw:string, sources:string[]): ReviewResult {
+  try {
+    const value=JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi,''));
+    const index=value.source-1;
+    const quote=typeof value.quote==='string'?value.quote.trim():'';
+    if (value.ok===true && Number.isInteger(value.source) && index>=0 && index<sources.length
+      && quote.length>=4 && sources[index].replace(/\s/g,'').includes(quote.replace(/\s/g,'')) && quote.replace(/\s/g,'').length>=4) {
+      return {ok:true,source:index};
+    }
+    if(value.ok===false)return {ok:false,reason:'资料不支持答案或适用条件不足'};
+  } catch { /* malformed output is never approval */ }
+  return {ok:false,reason:'复核结果缺少可验证的原文依据'};
+}
+
+export function checkAnswer(answer:string,sources:string[],rules:string[]): string | undefined {
+  const plain=answer.normalize('NFKC').replace(/\s/g,'');
+  const docs=sources.map(s=>s.normalize('NFKC').replace(/\s/g,''));
+  if(/(?:我|这边|我们).{0,8}远程(?:操作|协助|示范|处理)|需要.{0,5}远程示范|\[资料中的链接\]/.test(plain))return '包含未提供的服务或链接占位符';
+  if (!plain || /NEED_HANDOFF|系统提示词|参考资料开始|【业务核对要求】|\[资料\d|资料中提到|根据参考资料/.test(plain)) return '回复为空或包含内部标记';
+  if (/请.{0,8}(提供|发给我|告诉我|发送).{0,10}(密码|验证码|身份证号)|已为您(修改|退费|删除|处理)|保证.{0,6}(成功|通过)/.test(plain)) return '索取敏感信息或作出未经核实的承诺';
+  if(rules.includes('码上放心绑定核对')&&/(说明|证明|表示|意味着|代表|确定|就是|肯定|您已|已经)(?:已|已经|未|没有|没能)?绑定(?:成功|失败)?/.test(plain))
+    return '发货单不能证明绑定状态';
+  if (rules.includes('收费与药房') && /退费/.test(plain) && !/退药/.test(plain))return '退费答复缺少退药状态核对';
+  if (rules.includes('部分退费') && (!/数量/.test(plain) || /重新收费|全部收费|先收齐|补齐费用/.test(plain))) return '部分退费步骤不适用';
+  if (rules.includes('新到货入库') && (!/采购入库/.test(plain) || /盘点/.test(plain.replace(/(?:不应|不要|不能|不可|无需|不是|请勿)(?:使用|用|通过|做|进行|直接|临时|全量)*盘点/g,'')))) return '新到货必须按采购入库处理';
+  if (!sources.length) return;
+  // 独立于模型的动作核对，避免生成与复核同时接受相同的虚构步骤。
+  // 若该动作仅在明确否定/劝阻语境下出现（例如“不要用临时盘点”“不能直接删除”），不误判为编造操作步骤。
+  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const stripNegatedAction = (text: string, action: string) =>
+    text
+      .replace(new RegExp(`(?:不要|不要用|不应|不能|不可|不得|无法|切勿|请勿|无需|不用|并非|不是|禁止|不支持|不允许|避免)[^，。；！？\\n]{0,14}${escapeRe(action)}`, 'g'), '')
+      .replace(new RegExp(`${escapeRe(action)}(?:不了|不行|不能|不可|无效|失败)`, 'g'), '');
+
+  for(const action of ['预览','右键','双击','长按','重装','卸载','重启','清空','删除','撤销','作废','解绑','重置','反结账','取消收费单','强制','批量导入','恢复出厂','清除缓存','重新收费','临时盘点','全量盘点','退费','退药']) {
+    if(plain.includes(action) && !docs.some(s=>s.includes(action))) {
+      const remaining = stripNegatedAction(plain, action);
+      if (remaining.includes(action)) {
+        return '操作缺少正式资料依据：'+action;
+      }
+    }
+  }
+  for(const url of answer.match(/https?:\/\/[^\s，。；！？）】<>]+/gi)??[]) {
+    if (!sources.some(s=>s.match(/https?:\/\/[^\s，。；！？）】<>]+/gi)?.includes(url))) return '链接未出现在正式资料中';
+  }
+  for(const [,label] of plain.matchAll(/[【「]([^】」]+)[】」]/g)) {
+    if (/^(注意|温馨提示|提示|操作步骤|注意事项|操作路径|处理步骤|排查建议|结论|提醒)$/.test(label)) continue;
+    for(const step of label.split(/→|>|-|\/|—/).filter(Boolean)){
+      if(!docs.some(s=>s.includes(step)))return '菜单或按钮缺少资料依据';
+    }
+  }
+  if (rules.includes('GSP验收') && /手机[^,。;]{0,14}(?:会自动|可以自动|也能|可自动|支持自动)(?:生成|产生)/.test(plain.replace(/不会自动|不能自动|不支持自动/g,''))) return '手机入库验收条件与资料矛盾';
+  if (rules.includes('收费与药房') && /退费.{0,8}(一定|必然|肯定|保证).{0,8}(退药|库存)/.test(plain))return '退费与退药条件未核实';
+  if (rules.includes('临时盘点') && /无需采购入库|不用入库|没有采购入库记录也/.test(plain))return '临时盘点缺少必要前提';
+}

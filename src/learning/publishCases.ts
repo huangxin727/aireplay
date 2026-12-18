@@ -1,0 +1,10 @@
+import 'dotenv/config';
+import fs from 'node:fs/promises';
+import {checkedPublish} from './checkedPublish.js';
+const input=process.argv[2];
+if(!input)throw Error('请指定复核页面导出的 cases-approved.json 文件路径');
+const rows=JSON.parse(await fs.readFile(input,'utf8'));
+const {cases}=JSON.parse(await fs.readFile('drafts/case-candidates.json','utf8'));
+const result=await checkedPublish(process.env.KB_DIR||'knowledge',cases,rows);
+if(result.batch)console.log('发布批次 '+result.batch,'发布前后检索复测通过',result.checks);
+console.log('新增 '+result.added+' 个案例，已有 '+(rows.length-result.added)+' 个。重新加载知识库后生效。');

@@ -1,0 +1,1367 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import ExcelJS from 'exceljs';
+import type { AppConfig } from '../config/env.js';
+import { initializePlaybooks } from '../domain/sopPlaybooks.js';
+
+import { createEmbeddingProvider } from '../kb/embeddings.js';
+import { loadKnowledgeDirectory } from '../kb/loader.js';
+import { rankCandidates } from '../kb/rerank.js';
+import { KnowledgeBaseRetriever, type KnowledgeHit } from '../kb/retriever.js';
+import { createHash } from 'node:crypto';
+import { taskTtlMs, type SessionStore, type SessionDiagnosisState } from '../store/memoryStore.js';
+import { customerFacts, switchesTask } from '../ai/conversation.js';
+import { AlertNotifier, isValidAlertWebhookUrl, type AlertSeverity } from './alertNotifier.js';
+
+export type RpaRunMode = 'auto' | 'dry_run' | 'paused';
+export type AgentOnlineState = 'online' | 'offline' | 'unknown';
+
+export interface SessionMessageEntry {
+  role: 'visitor' | 'ai' | 'staff' | 'system';
+  text: string;
+  time: number;
+  meta?: string;
+  images?: string[];
+}
+
+export type AiProcessingStage =
+  | 'idle'
+  | 'debouncing'
+  | 'vision'
+  | 'thinking'
+  | 'draft_ready'
+  | 'replied'
+  | 'handoff'
+  | 'skipped'
+  | 'error';
+
+export interface AiActivityBanner {
+  sessionId?: string;
+  sessionTitle?: string;
+  stage: AiProcessingStage;
+  detail: string;
+  updatedAt: number;
+}
+
+export interface PendingDraft {
+  text: string;
+  source: string;
+  visitorText: string;
+  rawVisitorText: string;
+  diagnosis?: string;
+  replyImages?: string[];
+  createdAt: number;
+}
+
+export interface SessionSummary {
+  sessionId: string;
+  title: string;
+  status: 'ai' | 'human' | 'transferred';
+  lastVisitorText?: string;
+  lastReplyText?: string;
+  lastSource?: string;
+  handoffReason?: string;
+  handoffSummary?: string;
+  transferredTo?: string;
+  transferredAt?: number;
+  diagnosis?: string;
+  pendingDraft?: PendingDraft;
+  aiStage?: AiProcessingStage;
+  aiStageDetail?: string;
+  aiStageAt?: number;
+  replyCount: number;
+  updatedAt: number;
+  messages: SessionMessageEntry[];
+}
+
+export interface ConsoleLogEntry {
+  id: number;
+  time: number;
+  level: 'info' | 'warn' | 'error';
+  sessionId?: string;
+  message: string;
+}
+
+export type HealthCheckLevel = 'ok' | 'warn' | 'error' | 'unknown';
+
+export interface HealthIssue {
+  code: string;
+  level: 'warn' | 'error';
+  message: string;
+}
+
+export interface HealthReport {
+  status: 'ok' | 'degraded' | 'down';
+  ready: boolean;
+  issues: HealthIssue[];
+  checks: {
+    browser: { ok: boolean; status: HealthCheckLevel; detail: string };
+    qiyuLogin: { ok: boolean; status: HealthCheckLevel; detail: string; captchaBlocked: boolean };
+    agentOnline: { ok: boolean; status: HealthCheckLevel; detail: string };
+    llm: { ok: boolean; status: HealthCheckLevel; detail: string };
+    polling: {
+      ok: boolean;
+      status: HealthCheckLevel;
+      detail: string;
+      staleSec: number | null;
+      pendingDrafts: number;
+      humanTakeover: number;
+    };
+    knowledgeBase: { ok: boolean; status: HealthCheckLevel; detail: string; count: number };
+  };
+  mode: RpaRunMode;
+  agentStatus: AgentOnlineState;
+  llmAlive: boolean | null;
+  kbItems: number;
+  uptimeSec: number;
+  alerts: ReturnType<AlertNotifier['getStats']>;
+}
+
+/**
+ * RPA 与 Web 控制台共享的运行时状态控制器：
+ * 支持在线切换运行模式（全自动 / 仅填草稿 / 暂停）、人工接管开关、知识库热重载与实时日志。
+ */
+export class RpaRuntimeController {
+  private mode: RpaRunMode;
+  private desiredAgentOnline: boolean;
+  private agentStatus: AgentOnlineState = 'unknown';
+  private agentStatusText = '未检测';
+  private agentStatusCheckedAt = 0;
+  private browserAlive: boolean | null = null;
+  private browserDetail = '尚未启动';
+  private qiyuLoggedIn: boolean | null = null;
+  private qiyuLoginDetail = '尚未检测';
+  private qiyuCaptchaBlocked = false;
+  private kbLoadAttempted = false;
+  private llmAlive: boolean | null = null;
+  private llmStatusText = '检测中...';
+  private llmCheckedAt = 0;
+  private readonly alertNotifier: AlertNotifier;
+  private kbRetriever?: KnowledgeBaseRetriever;
+  private totalReplies = 0;
+  private readonly quality = {answer:0,clarify:0,handoff:0,totalMs:0};
+  recordDecision(kind:'answer'|'clarify'|'handoff',ms:number){
+    this.quality[kind]++;
+    this.quality.totalMs+=Math.max(0,ms);
+  }
+  getSettings(){return this.config;}
+  private logSeq = 1;
+  private readonly startedAt = Date.now();
+  private readonly sessions = new Map<string, SessionSummary>();
+  // DOM 初次同步可能全是旧记录。仅保留接管期间，稳定末尾之后新出现的客户反馈。
+  private readonly manualProgress = new Map<string, {
+    anchor?: string; at: number; facts?: SessionDiagnosisState;
+  }>();
+  private readonly logs: ConsoleLogEntry[] = [];
+  private currentActivity: AiActivityBanner = {
+    stage: 'idle',
+    detail: '等待新访客消息进入...',
+    updatedAt: Date.now(),
+  };
+
+  constructor(
+    private readonly config: AppConfig,
+    private readonly store: SessionStore,
+    initialKb?: KnowledgeBaseRetriever,
+  ) {
+    // 若配置了 RPA_DRY_RUN=true，默认直接进入「仅填草稿（演练）」监听，绝不自动发送，同时避免重启后漏抓已在线的进线客户；
+    // 若配置了非演练模式且 RPA_AUTO_ONLINE=false，则启动后保持暂停待命，等手动点「一键上线」再开启自动发送。
+    this.desiredAgentOnline = config.rpa.autoOnline;
+    this.mode = config.rpa.dryRun ? 'dry_run' : !config.rpa.autoOnline ? 'paused' : 'auto';
+    this.kbRetriever = initialKb;
+    this.kbLoadAttempted = Boolean(initialKb);
+    this.alertNotifier = new AlertNotifier(
+      () => this.config.console.alertWebhookUrl,
+      () => this.config.console.alertCooldownMs,
+    );
+  }
+
+  updateBrowserStatus(alive: boolean, detail: string): void {
+    const prev = this.browserAlive;
+    this.browserAlive = alive;
+    this.browserDetail = detail;
+    if (prev !== false && !alive) {
+      void this.emitAlert({
+        code: 'browser_down',
+        severity: 'error',
+        title: '浏览器实例异常/已断开',
+        detail,
+      });
+    }
+  }
+
+  updateQiyuLoginStatus(loggedIn: boolean, detail: string, captchaBlocked = false): void {
+    const prevLoggedIn = this.qiyuLoggedIn;
+    const prevCaptcha = this.qiyuCaptchaBlocked;
+    this.qiyuLoggedIn = loggedIn;
+    this.qiyuLoginDetail = detail;
+    this.qiyuCaptchaBlocked = captchaBlocked;
+    if (captchaBlocked && !prevCaptcha) {
+      void this.emitAlert({
+        code: 'qiyu_captcha',
+        severity: 'error',
+        title: '七鱼登录触发图形/滑块验证码，需人工介入',
+        detail,
+      });
+    } else if (prevLoggedIn === true && !loggedIn && !captchaBlocked) {
+      void this.emitAlert({
+        code: 'qiyu_logged_out',
+        severity: 'error',
+        title: '七鱼坐席已掉线/被挤出登录页',
+        detail,
+      });
+    }
+  }
+
+  async emitAlert(
+    input: { code: string; severity: AlertSeverity; title: string; detail: string },
+    bypassCooldown = false,
+  ) {
+    const res = await this.alertNotifier.notify(input, { bypassCooldown });
+    if (res.sent) {
+      this.addLog('info', `已推送异常告警通知：${input.title}`);
+    } else if (res.error) {
+      this.addLog('warn', `告警 Webhook 发送失败 (${input.title}): ${res.error}`);
+    }
+    return res;
+  }
+
+  async sendTestAlert() {
+    return this.emitAlert(
+      {
+        code: 'manual_test',
+        severity: 'info',
+        title: '光谱云诊 AI 客服告警通道测试成功',
+        detail: `当前模式=${this.mode}，模型=${this.config.ai.model}，知识库=${this.kbRetriever?.size ?? 0} 条`,
+      },
+      true,
+    );
+  }
+
+  getHealthReport(now = Date.now()): HealthReport {
+    const sessions = Array.from(this.sessions.values());
+    const pendingDrafts = sessions.filter((s) => Boolean(s.pendingDraft)).length;
+    const humanTakeover = sessions.filter((s) => s.status === 'human').length;
+    const issues: HealthIssue[] = [];
+
+    // 1. 浏览器存活
+    const browserCheck: HealthReport['checks']['browser'] =
+      this.browserAlive === false
+        ? { ok: false, status: 'error', detail: this.browserDetail || '浏览器未运行' }
+        : this.browserAlive === true
+          ? { ok: true, status: 'ok', detail: this.browserDetail || '运行正常' }
+          : { ok: true, status: 'unknown', detail: this.browserDetail || '尚未启动' };
+    if (!browserCheck.ok) {
+      issues.push({ code: 'browser_down', level: 'error', message: `浏览器异常：${browserCheck.detail}` });
+    }
+
+    // 2. 七鱼登录状态
+    const qiyuLoginCheck: HealthReport['checks']['qiyuLogin'] = this.qiyuCaptchaBlocked
+      ? { ok: false, status: 'error', detail: this.qiyuLoginDetail || '触发验证码，需人工登录', captchaBlocked: true }
+      : this.qiyuLoggedIn === false
+        ? { ok: false, status: 'error', detail: this.qiyuLoginDetail || '未登录/已掉线', captchaBlocked: false }
+        : this.qiyuLoggedIn === true
+          ? { ok: true, status: 'ok', detail: this.qiyuLoginDetail || '已登录会话页', captchaBlocked: false }
+          : { ok: true, status: 'unknown', detail: this.qiyuLoginDetail || '尚未检测', captchaBlocked: false };
+    if (!qiyuLoginCheck.ok) {
+      issues.push({
+        code: this.qiyuCaptchaBlocked ? 'qiyu_captcha' : 'qiyu_logged_out',
+        level: 'error',
+        message: `七鱼登录异常：${qiyuLoginCheck.detail}`,
+      });
+    }
+
+    // 3. 坐席在线状态
+    const expectOnline = this.mode === 'auto' || this.desiredAgentOnline;
+    const agentCheck: HealthReport['checks']['agentOnline'] =
+      this.agentStatus === 'online'
+        ? { ok: true, status: 'ok', detail: this.agentStatusText || '在线' }
+        : this.agentStatus === 'offline'
+          ? expectOnline
+            ? { ok: false, status: 'error', detail: `${this.agentStatusText || '离线'}（期望在线）` }
+            : { ok: true, status: 'warn', detail: `${this.agentStatusText || '离线'}（当前为${this.mode === 'paused' ? '暂停' : '演练'}态）` }
+          : { ok: true, status: 'unknown', detail: this.agentStatusText || '未检测' };
+    if (!agentCheck.ok) {
+      issues.push({ code: 'agent_offline', level: 'error', message: `七鱼坐席离线：${agentCheck.detail}` });
+    }
+
+    // 4. AI 模型可用性
+    const llmCheck: HealthReport['checks']['llm'] =
+      this.llmAlive === false
+        ? { ok: false, status: 'error', detail: this.llmStatusText || '模型不可用' }
+        : this.llmAlive === true
+          ? { ok: true, status: 'ok', detail: this.llmStatusText || '云端/本地模型正常' }
+          : { ok: true, status: 'unknown', detail: this.llmStatusText || '检测中' };
+    if (!llmCheck.ok) {
+      issues.push({ code: 'llm_down', level: 'error', message: `大模型不可用：${llmCheck.detail}` });
+    }
+
+    // 5. 巡检心跳与消息积压
+    const staleThresholdMs = Math.max(30_000, this.config.rpa.pollIntervalMs * 10);
+    const staleSec = this.lastPollAt > 0 ? Math.max(0, Math.floor((now - this.lastPollAt) / 1000)) : null;
+    let pollingCheck: HealthReport['checks']['polling'];
+    if (this.mode === 'paused') {
+      pollingCheck = {
+        ok: true,
+        status: 'ok',
+        detail: '已暂停监听',
+        staleSec,
+        pendingDrafts,
+        humanTakeover,
+      };
+    } else if (this.lastPollAt > 0 && now - this.lastPollAt > staleThresholdMs) {
+      pollingCheck = {
+        ok: false,
+        status: 'error',
+        detail: `巡检停摆已达 ${staleSec} 秒`,
+        staleSec,
+        pendingDrafts,
+        humanTakeover,
+      };
+      issues.push({ code: 'poll_stalled', level: 'error', message: `RPA 巡检心跳停摆 ${staleSec} 秒` });
+    } else if (pendingDrafts >= 5 || humanTakeover >= 5) {
+      pollingCheck = {
+        ok: true,
+        status: 'warn',
+        detail: `存在积压（待确认草稿 ${pendingDrafts} / 待人工 ${humanTakeover}）`,
+        staleSec,
+        pendingDrafts,
+        humanTakeover,
+      };
+      issues.push({
+        code: 'queue_backlog',
+        level: 'warn',
+        message: `消息存在积压：待确认草稿 ${pendingDrafts} 条，待人工接管 ${humanTakeover} 条`,
+      });
+    } else {
+      pollingCheck = {
+        ok: true,
+        status: this.lastPollAt > 0 ? 'ok' : 'unknown',
+        detail: this.lastPollAt > 0 ? `正常（${staleSec}s 前巡检，累计 ${this.pollCount} 次）` : '等待首次巡检',
+        staleSec,
+        pendingDrafts,
+        humanTakeover,
+      };
+    }
+
+    // 6. 知识库加载状态
+    const kbCount = this.kbRetriever?.size ?? 0;
+    let kbCheck: HealthReport['checks']['knowledgeBase'];
+    if (!this.config.kb.enabled) {
+      kbCheck = { ok: true, status: 'ok', detail: '已关闭知识库检索', count: kbCount };
+    } else if (!this.kbLoadAttempted && kbCount === 0) {
+      kbCheck = { ok: true, status: 'unknown', detail: '等待加载知识库', count: 0 };
+    } else if (kbCount === 0 && this.config.kb.strictMode) {
+      kbCheck = { ok: false, status: 'error', detail: '严格模式下知识库为空（0 条）', count: 0 };
+      issues.push({ code: 'kb_empty', level: 'error', message: '严格模式下知识库为 0 条，AI 将全部转人工' });
+    } else if (kbCount === 0) {
+      kbCheck = { ok: true, status: 'warn', detail: '知识库为 0 条', count: 0 };
+    } else {
+      kbCheck = { ok: true, status: 'ok', detail: `已加载 ${kbCount} 条`, count: kbCount };
+    }
+
+    const hasHardDown = !browserCheck.ok || !llmCheck.ok || !kbCheck.ok || !pollingCheck.ok;
+    const hasDegraded = !qiyuLoginCheck.ok || !agentCheck.ok || issues.some((i) => i.level === 'warn');
+    const status: HealthReport['status'] = hasHardDown ? 'down' : hasDegraded ? 'degraded' : 'ok';
+    const ready = !hasHardDown && qiyuLoginCheck.ok && agentCheck.ok;
+
+    return {
+      status,
+      ready,
+      issues,
+      checks: {
+        browser: browserCheck,
+        qiyuLogin: qiyuLoginCheck,
+        agentOnline: agentCheck,
+        llm: llmCheck,
+        polling: pollingCheck,
+        knowledgeBase: kbCheck,
+      },
+      mode: this.mode,
+      agentStatus: this.agentStatus,
+      llmAlive: this.llmAlive,
+      kbItems: kbCount,
+      uptimeSec: Math.floor((now - this.startedAt) / 1000),
+      alerts: this.alertNotifier.getStats(),
+    };
+  }
+
+  getMode(): RpaRunMode {
+    return this.mode;
+  }
+
+  setMode(mode: RpaRunMode): void {
+    this.mode = mode;
+    const labels: Record<RpaRunMode, string> = {
+      auto: '全自动发送',
+      dry_run: '仅填草稿（演练）',
+      paused: '已暂停监听',
+    };
+    this.addLog('info', `运行模式已切换为：${labels[mode]}`);
+  }
+
+  getDesiredAgentOnline(): boolean {
+    return this.desiredAgentOnline;
+  }
+
+  setDesiredAgentOnline(online: boolean): void {
+    this.desiredAgentOnline = online;
+  }
+
+  getAutoLogin(): boolean {
+    return this.config.rpa.autoLogin;
+  }
+
+  setAutoLogin(enabled: boolean): void {
+    this.config.rpa.autoLogin = enabled;
+    this.addLog(
+      enabled ? 'info' : 'warn',
+      enabled
+        ? '已开启七鱼「自动登录」：坐席掉线到登录页时将尝试自动重登'
+        : '已关闭七鱼「自动登录」：现在可在自己电脑安全挤号登录，云端不会抢号',
+    );
+  }
+
+  updateAgentStatus(status: AgentOnlineState, rawText?: string): void {
+    this.agentStatus = status;
+    this.agentStatusCheckedAt = Date.now();
+    if (rawText) {
+      this.agentStatusText = rawText;
+    } else if (status === 'online') {
+      this.agentStatusText = '在线';
+    } else if (status === 'offline') {
+      this.agentStatusText = '已下线/挂起';
+    }
+  }
+
+  isLlmAlive(): boolean {
+    return this.llmAlive === true;
+  }
+
+  updateLlmStatus(alive: boolean, detail: string): void {
+    const prev = this.llmAlive;
+    this.llmAlive = alive;
+    this.llmStatusText = detail;
+    this.llmCheckedAt = Date.now();
+    if (prev !== alive) {
+      this.addLog(
+        alive ? 'info' : 'error',
+        alive ? `大模型服务状态恢复正常: ${detail}` : `大模型服务未启动/不可用: ${detail}`,
+      );
+      if (!alive) {
+        void this.emitAlert({
+          code: 'llm_down',
+          severity: 'error',
+          title: 'AI 大模型接口连续异常/不可用',
+          detail,
+        });
+      }
+    }
+  }
+
+  getKbRetriever(): KnowledgeBaseRetriever | undefined {
+    return this.kbRetriever;
+  }
+
+  async warmUpVectorIndex(retriever?: KnowledgeBaseRetriever): Promise<void> {
+    const target = retriever ?? this.kbRetriever;
+    if (!target || !this.config.kb.vectorEnabled || target.size === 0) return;
+
+    const embedder = createEmbeddingProvider({
+      baseUrl: this.config.kb.embeddingBaseUrl,
+      model: this.config.kb.embeddingModel,
+      apiKey: this.config.kb.embeddingApiKey,
+    });
+    try {
+      const stat = await target.buildVectorIndex(embedder);
+      this.addLog(
+        'info',
+        `语义向量索引就绪 (${embedder.model}): 共 ${stat.total} 条（命中缓存 ${stat.cached} 条，新计算 ${stat.computed} 条）`,
+      );
+    } catch (err) {
+      this.addLog(
+        'warn',
+        `语义向量索引初始化失败（已自动回退为 BM25 关键词检索）: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  async reloadKnowledgeBase(): Promise<{ count: number; dir: string }> {
+    this.kbLoadAttempted = true;
+    const kbDir = path.resolve(process.cwd(), this.config.kb.dir);
+    const items = await loadKnowledgeDirectory(kbDir);
+    const nextRetriever = new KnowledgeBaseRetriever(items);
+    const count = await initializePlaybooks(kbDir);
+    this.kbRetriever = nextRetriever;
+    this.addLog(
+      'info',
+      `知识库热重载完成，共加载 ${nextRetriever.size} 条记录，外置 SOP 剧本 ${count} 条 (${kbDir})`,
+    );
+    await this.warmUpVectorIndex(nextRetriever);
+    return { count: nextRetriever.size, dir: kbDir };
+  }
+
+  async testKnowledgeQuery(query: string): Promise<KnowledgeHit[]> {
+    if (!this.kbRetriever) return [];
+    const poolSize = Math.max(20, this.config.kb.topK);
+    const pool = await this.kbRetriever.searchAsync(query, poolSize, this.config.kb.minScore);
+    return rankCandidates(query, pool, this.config.kb.topK);
+  }
+
+  /**
+   * 控制台「一键采纳人工回复入库」：
+   * 追加写入 `knowledge/人工现场补充知识库.xlsx`，并立即热重载知识库与增量计算 bge-m3 向量。
+   */
+  async addManualKnowledgeEntry(input: {
+    module: string;
+    question: string;
+    answer: string;
+    keywords?: string;
+  }): Promise<{ ok: boolean; count: number; file: string }> {
+    const mod = (input.module || '其他').trim();
+    const question = (input.question || '').trim();
+    const answer = (input.answer || '').trim();
+    const keywords = (input.keywords || `${mod} ${question}`).trim();
+    if (!question || !answer) {
+      throw new Error('问题和标准回复不能为空');
+    }
+
+    const kbDir = path.resolve(process.cwd(), this.config.kb.dir);
+    await fs.mkdir(kbDir, { recursive: true });
+    const filePath = path.join(kbDir, '人工现场补充知识库.xlsx');
+
+    const wb = new ExcelJS.Workbook();
+    let ws: ExcelJS.Worksheet;
+    try {
+      await fs.access(filePath);
+      await wb.xlsx.readFile(filePath);
+      ws = wb.worksheets[0] ?? wb.addWorksheet('人工现场补充');
+    } catch {
+      ws = wb.addWorksheet('人工现场补充');
+      ws.columns = [
+        { header: '所属模块', key: 'module', width: 18 },
+        { header: '常见现象/报错特征', key: 'question', width: 42 },
+        { header: '标准回复话术', key: 'answer', width: 68 },
+        { header: '关键词', key: 'keywords', width: 28 },
+        { header: '录入时间', key: 'createdAt', width: 22 },
+      ];
+      ws.getRow(1).font = { bold: true };
+    }
+
+    const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
+    const row = ws.addRow([mod, question, answer, keywords, nowStr]);
+    row.alignment = { vertical: 'top', wrapText: true };
+    await wb.xlsx.writeFile(filePath);
+
+    const reloaded = await this.reloadKnowledgeBase();
+    this.addLog('info', `已采纳人工回复入库并热重载: [${mod}] ${question}`);
+    return { ok: true, count: reloaded.count, file: filePath };
+  }
+
+  upsertSession(
+    sessionId: string,
+    patch: Partial<Omit<SessionSummary, 'sessionId'>>,
+  ): SessionSummary {
+    const existing = this.sessions.get(sessionId);
+    const isHuman = this.store.isHumanTakeover(sessionId);
+    const updated: SessionSummary = {
+      sessionId,
+      title: patch.title ?? existing?.title ?? sessionId,
+      status:
+        patch.status ??
+        (existing?.status === 'transferred'
+          ? 'transferred'
+          : isHuman
+            ? 'human'
+            : existing?.status ?? 'ai'),
+      lastVisitorText: patch.lastVisitorText ?? existing?.lastVisitorText,
+      lastReplyText: patch.lastReplyText ?? existing?.lastReplyText,
+      lastSource: patch.lastSource ?? existing?.lastSource,
+      handoffReason: 'handoffReason' in patch ? patch.handoffReason : existing?.handoffReason,
+      handoffSummary: 'handoffSummary' in patch ? patch.handoffSummary : existing?.handoffSummary,
+      transferredTo: 'transferredTo' in patch ? patch.transferredTo : existing?.transferredTo,
+      transferredAt: 'transferredAt' in patch ? patch.transferredAt : existing?.transferredAt,
+      diagnosis: patch.diagnosis ?? existing?.diagnosis,
+      pendingDraft: 'pendingDraft' in patch ? patch.pendingDraft : existing?.pendingDraft,
+      aiStage: 'aiStage' in patch ? patch.aiStage : existing?.aiStage,
+      aiStageDetail: 'aiStageDetail' in patch ? patch.aiStageDetail : existing?.aiStageDetail,
+      aiStageAt: 'aiStageAt' in patch ? patch.aiStageAt : existing?.aiStageAt,
+      replyCount: patch.replyCount ?? existing?.replyCount ?? 0,
+      updatedAt: Date.now(),
+      messages: patch.messages ?? existing?.messages ?? [],
+    };
+    this.sessions.set(sessionId, updated);
+    return updated;
+  }
+
+  /**
+   * 用七鱼聊天区 DOM 当前实际消息气泡同步填充会话上下文（在建立基线或人工持续发言时补齐历史气泡，不丢失系统事件）。
+   */
+  private observeStaffTurn(sessionId:string, messages: Pick<SessionMessageEntry,'role'|'text'>[]) {
+    const snapshot = this.manualProgress.get(sessionId);
+    if (!snapshot || !this.store.isHumanTakeover(sessionId)) return;
+    const now = Date.now();
+    const tail = messages.filter(m=>m.role !== 'system').slice(-30);
+    if (!tail.length) return;
+    const keys = tail.map(m=>createHash('sha256').update(m.role+'|'+m.text).digest('hex'));
+    const i = snapshot.anchor ? keys.indexOf(snapshot.anchor) : -1;
+    if (i < 0 || keys.lastIndexOf(snapshot.anchor!) !== i || now-snapshot.at >= taskTtlMs) {
+      snapshot.facts = undefined;
+    } else {
+      for (const message of tail.slice(i+1)) {
+        if (message.role === 'staff') continue;
+        snapshot.facts = undefined;
+        if (message.role !== 'visitor' || switchesTask(message.text)) continue;
+        const facts = customerFacts(message.text);
+        if (facts.preview || (facts.orderOpened && facts.editButton)) {
+          snapshot.facts = {
+            ...facts, fromStaff:true, updatedAt:now,
+            goal:facts.preview ? '打印预览' : '采购入库单修改',
+          };
+        }
+      }
+    }
+    snapshot.at = now;
+    snapshot.anchor = keys.at(-1);
+  }
+
+  syncDomTimeline(
+    sessionId: string,
+    title: string,
+    domMessages: Array<{ role: 'visitor' | 'ai' | 'staff' | 'system'; text: string; meta?: string; images?: string[] }>,
+  ): void {
+    const existing = this.upsertSession(sessionId, { title });
+    this.observeStaffTurn(sessionId,domMessages);
+    // 如果会话尚无任何上下文，直接导入最近 30 条真实聊天气泡
+    if (existing.messages.length === 0) {
+      const now = Date.now();
+      const slice = domMessages.slice(-30);
+      existing.messages = slice.map((m, idx) => ({
+        ...m,
+        time: now - (slice.length - idx) * 1000,
+      }));
+      existing.updatedAt = now;
+      return;
+    }
+
+    // 已有上下文时，仅追加末尾尚未记录的新气泡（防止重复，同时补齐已有气泡缺失的图片）
+    const existingByKey = new Map<string, SessionMessageEntry>();
+    for (const m of existing.messages.slice(-30)) {
+      existingByKey.set(`${m.role}:${m.text.replace(/\s+/g, '')}`, m);
+    }
+    const tail = domMessages.slice(-12);
+    let added = false;
+    for (const m of tail) {
+      const key = `${m.role}:${m.text.replace(/\s+/g, '')}`;
+      const prev = existingByKey.get(key);
+      if (prev) {
+        if ((!prev.images || prev.images.length === 0) && m.images && m.images.length > 0) {
+          prev.images = m.images;
+          added = true;
+        }
+        continue;
+      }
+      const entry: SessionMessageEntry = { ...m, time: Date.now() };
+      existing.messages.push(entry);
+      existingByKey.set(key, entry);
+      added = true;
+    }
+    if (added) {
+      if (existing.messages.length > 80) {
+        existing.messages.splice(0, existing.messages.length - 80);
+      }
+      existing.updatedAt = Date.now();
+    }
+  }
+
+  appendSessionMessage(
+    sessionId: string,
+    title: string,
+    entry: Omit<SessionMessageEntry, 'time'>,
+  ): void {
+    const existing = this.upsertSession(sessionId, { title });
+    existing.messages.push({ ...entry, time: Date.now() });
+    if (existing.messages.length > 80) {
+      existing.messages.splice(0, existing.messages.length - 80);
+    }
+    existing.updatedAt = Date.now();
+  }
+
+  private lastPollAt = 0;
+  private pollCount = 0;
+
+  recordPollHeartbeat(): void {
+    this.lastPollAt = Date.now();
+    this.pollCount += 1;
+  }
+
+  setSessionAiStage(
+    sessionId: string,
+    title: string,
+    stage: AiProcessingStage,
+    detail: string,
+    updateBanner = true,
+  ): void {
+    const now = Date.now();
+    this.upsertSession(sessionId, {
+      title,
+      aiStage: stage,
+      aiStageDetail: detail,
+      aiStageAt: now,
+    });
+    if (updateBanner) {
+      this.currentActivity = {
+        sessionId,
+        sessionTitle: title,
+        stage,
+        detail,
+        updatedAt: now,
+      };
+    }
+  }
+
+  setIdleActivity(detail = '实时巡检中，等待客户新消息...'): void {
+    if (
+      this.currentActivity.stage === 'debouncing' ||
+      this.currentActivity.stage === 'vision' ||
+      this.currentActivity.stage === 'thinking'
+    ) {
+      this.currentActivity = {
+        stage: 'idle',
+        detail,
+        updatedAt: Date.now(),
+      };
+    }
+  }
+
+  recordPendingDraft(sessionId: string, title: string, draft: PendingDraft): void {
+    const now = Date.now();
+    this.upsertSession(sessionId, {
+      title,
+      status: 'ai',
+      lastVisitorText: draft.visitorText,
+      lastSource: draft.source,
+      diagnosis: draft.diagnosis,
+      pendingDraft: draft,
+      aiStage: 'draft_ready',
+      aiStageDetail: '草稿已生成，等待人工确认发送',
+      aiStageAt: now,
+    });
+    this.currentActivity = {
+      sessionId,
+      sessionTitle: title,
+      stage: 'draft_ready',
+      detail: '草稿已生成，等待人工确认发送',
+      updatedAt: now,
+    };
+  }
+
+  clearPendingDraft(sessionId: string): boolean {
+    const existing = this.sessions.get(sessionId);
+    if (!existing?.pendingDraft) return false;
+    existing.pendingDraft = undefined;
+    existing.updatedAt = Date.now();
+    return true;
+  }
+
+  recordReply(
+    sessionId: string,
+    title: string,
+    visitorText: string,
+    replyText: string,
+    source: string,
+    diagnosis?: string,
+  ): void {
+    this.totalReplies += 1;
+    const prevCount = this.sessions.get(sessionId)?.replyCount ?? 0;
+    const now = Date.now();
+    this.upsertSession(sessionId, {
+      title,
+      status: 'ai',
+      lastVisitorText: visitorText,
+      lastReplyText: replyText,
+      lastSource: source,
+      handoffReason: undefined,
+      handoffSummary: undefined,
+      pendingDraft: undefined,
+      aiStage: 'replied',
+      aiStageDetail: `已回复（${source}）`,
+      aiStageAt: now,
+      diagnosis,
+      replyCount: prevCount + 1,
+    });
+    this.currentActivity = {
+      sessionId,
+      sessionTitle: title,
+      stage: 'replied',
+      detail: `已回复客户（${source}）`,
+      updatedAt: now,
+    };
+    this.appendSessionMessage(sessionId, title, {
+      role: 'ai',
+      text: replyText,
+      meta: `来源: ${source}${diagnosis ? ` | ${diagnosis}` : ''}`,
+    });
+  }
+
+  setSessionTakeover(sessionId: string, takeover: boolean, reason?: string, handoffSummary?: string): void {
+    const wasHuman = this.store.isHumanTakeover(sessionId);
+    this.store.setHumanTakeover(sessionId, takeover);
+    if (takeover && !wasHuman) {
+      if (this.manualProgress.size >= 200) this.manualProgress.delete(this.manualProgress.keys().next().value!);
+      this.manualProgress.set(sessionId,{at:Date.now()});
+    } else if (!takeover) {
+      const facts = this.manualProgress.get(sessionId)?.facts;
+      this.manualProgress.delete(sessionId);
+      if (wasHuman && facts && Date.now()-facts.updatedAt < taskTtlMs) {
+        this.store.mergeDiagnosisState?.(sessionId,facts,facts.updatedAt);
+      }
+    }
+    const existing = this.sessions.get(sessionId);
+    this.upsertSession(sessionId, {
+      status: takeover ? (existing?.status === 'transferred' ? 'transferred' : 'human') : 'ai',
+      handoffReason: takeover ? reason ?? existing?.handoffReason ?? '人工接管' : undefined,
+      handoffSummary: takeover ? handoffSummary ?? existing?.handoffSummary : undefined,
+      transferredTo: takeover ? existing?.transferredTo : undefined,
+      transferredAt: takeover ? existing?.transferredAt : undefined,
+      pendingDraft: takeover ? undefined : existing?.pendingDraft,
+    });
+    this.addLog(
+      takeover ? 'warn' : 'info',
+      takeover ? `会话 [${sessionId}] 已切为人工接管${reason ? `（${reason}）` : ''}` : `会话 [${sessionId}] 已恢复 AI 托管`,
+      sessionId,
+    );
+  }
+
+  markSessionTransferred(sessionId: string, targetGroup: string, title?: string): void {
+    this.manualProgress.delete(sessionId);
+    this.store.setHumanTakeover(sessionId, true);
+    const existing = this.sessions.get(sessionId);
+    const now = Date.now();
+    this.upsertSession(sessionId, {
+      title: title ?? existing?.title ?? sessionId,
+      status: 'transferred',
+      transferredTo: targetGroup,
+      transferredAt: now,
+      handoffReason: existing?.handoffReason ?? '已转接至人工客服组',
+      pendingDraft: undefined,
+    });
+    this.appendSessionMessage(sessionId, title ?? existing?.title ?? sessionId, {
+      role: 'system',
+      text: `已成功转接至人工客服组：${targetGroup}`,
+    });
+  }
+
+  isSessionOrTitleHandedOff(sessionIdOrTitle: string): boolean {
+    if (this.store.isHumanTakeover(sessionIdOrTitle)) return true;
+    for (const s of this.sessions.values()) {
+      if (s.status === 'human' && (s.sessionId === sessionIdOrTitle || s.title === sessionIdOrTitle)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  addLog(level: ConsoleLogEntry['level'], message: string, sessionId?: string): void {
+    const entry: ConsoleLogEntry = {
+      id: this.logSeq++,
+      time: Date.now(),
+      level,
+      sessionId,
+      message,
+    };
+    this.logs.unshift(entry);
+    if (this.logs.length > 120) {
+      this.logs.length = 120;
+    }
+    const prefix = level === 'error' ? '[ERROR]' : level === 'warn' ? '[WARN]' : '[RPA]';
+    console.log(`${prefix} ${message}`);
+  }
+
+  clearLogs(): void {
+    this.logs.length = 0;
+  }
+
+  querySessions(params: {
+    q?: string;
+    status?: 'all' | 'active' | 'ai' | 'human' | 'transferred';
+    page?: number;
+    pageSize?: number;
+  }) {
+    const all = Array.from(this.sessions.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+    const aiCount = all.filter((s) => s.status === 'ai').length;
+    const humanCount = all.filter((s) => s.status === 'human').length;
+    const transferredCount = all.filter((s) => s.status === 'transferred').length;
+    const status = params.status ?? 'all';
+    const q = (params.q ?? '').trim().toLowerCase();
+
+    let filtered =
+      status === 'all'
+        ? all
+        : status === 'active'
+          ? all.filter((s) => s.status !== 'transferred')
+          : all.filter((s) => s.status === status);
+    if (q) {
+      filtered = filtered.filter((s) =>
+        [
+          s.title,
+          s.sessionId,
+          s.lastVisitorText,
+          s.lastReplyText,
+          s.handoffReason,
+          s.transferredTo,
+          s.diagnosis,
+          ...(s.messages ?? []).map((m) => m.text),
+        ]
+          .filter(Boolean)
+          .join('\n')
+          .toLowerCase()
+          .includes(q),
+      );
+    }
+
+    const pageSize = Math.min(50, Math.max(1, Number(params.pageSize) || 10));
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(totalPages, Math.max(1, Number(params.page) || 1));
+    const items = filtered.slice((page - 1) * pageSize, page * pageSize);
+
+    return {
+      total,
+      allCount: all.length,
+      aiCount,
+      humanCount,
+      transferredCount,
+      page,
+      pageSize,
+      totalPages,
+      items,
+    };
+  }
+
+  getSessionDetail(sessionId: string): SessionSummary | undefined {
+    return this.sessions.get(sessionId);
+  }
+
+  queryKnowledgeItems(params: {
+    type?: 'all' | 'doc' | 'faq' | 'reviewed' | 'correction';
+    file?: string;
+    q?: string;
+    page?: number;
+    pageSize?: number;
+  }) {
+    const all = this.kbRetriever?.listItems() ?? [];
+    const counts = {
+      all: all.length,
+      doc: all.filter((i) => i.type === 'doc').length,
+      faq: all.filter((i) => i.type === 'faq').length,
+      reviewed: all.filter((i) => i.type === 'reviewed').length,
+      correction: all.filter((i) => i.type === 'correction').length,
+    };
+    const type = params.type ?? 'all';
+    const file = (params.file ?? '').trim();
+    const q = (params.q ?? '').trim().toLowerCase();
+
+    let filtered = type === 'all' ? all : all.filter((i) => i.type === type);
+    if (file) {
+      filtered = filtered.filter((i) => i.file === file);
+    }
+    if (q) {
+      const terms = q.split(/\s+/).filter(Boolean);
+      filtered = filtered.filter((i) => {
+        const hay = `${i.question}\n${i.source}\n${i.content}\n${i.keywords.join(' ')}`.toLowerCase();
+        return terms.every((t) => hay.includes(t));
+      });
+    }
+
+    const pageSize = Math.min(50, Math.max(1, Number(params.pageSize) || 12));
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(totalPages, Math.max(1, Number(params.page) || 1));
+    const items = filtered.slice((page - 1) * pageSize, page * pageSize);
+
+    return {
+      counts,
+      files: this.kbRetriever?.getStats().files ?? [],
+      total,
+      page,
+      pageSize,
+      totalPages,
+      items,
+    };
+  }
+
+  async listKnowledgeFiles(): Promise<
+    Array<{ name: string; ext: string; size: number; updatedAt: number; entries: number }>
+  > {
+    const kbDir = path.resolve(process.cwd(), this.config.kb.dir);
+    const statsFiles = new Map((this.kbRetriever?.getStats().files ?? []).map((f) => [f.name, f.count]));
+    const allowed = new Set(['.xlsx', '.csv', '.docx', '.md', '.txt']);
+    let entries;
+    try {
+      entries = await fs.readdir(kbDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const list: Array<{ name: string; ext: string; size: number; updatedAt: number; entries: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.startsWith('.') || entry.name.startsWith('~$')) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!allowed.has(ext)) continue;
+      const st = await fs.stat(path.join(kbDir, entry.name)).catch(() => null);
+      if (!st) continue;
+      list.push({
+        name: entry.name,
+        ext: ext.slice(1).toUpperCase(),
+        size: st.size,
+        updatedAt: st.mtimeMs,
+        entries: statsFiles.get(entry.name) ?? 0,
+      });
+    }
+    return list.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  async uploadKnowledgeFile(input: {
+    filename: string;
+    contentBase64: string;
+  }): Promise<{ ok: boolean; filename: string; size: number; count: number }> {
+    const rawName = (input.filename || '').trim();
+    const safeName = path.basename(rawName).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+    if (!safeName || safeName.startsWith('.') || safeName.startsWith('~$') || safeName.includes('..')) {
+      throw new Error('文件名不合法');
+    }
+    const ext = path.extname(safeName).toLowerCase();
+    const allowed = new Set(['.xlsx', '.csv', '.docx', '.md', '.txt']);
+    if (!allowed.has(ext)) {
+      throw new Error('仅支持上传 .docx / .xlsx / .csv / .md / .txt 格式的知识库文件');
+    }
+    const base64 = (input.contentBase64 || '').replace(/^data:[^;]+;base64,/, '');
+    if (!base64) throw new Error('文件内容为空');
+    const buf = Buffer.from(base64, 'base64');
+    if (!buf.length) throw new Error('文件内容为空');
+    if (buf.length > 20 * 1024 * 1024) throw new Error('单个文件大小不能超过 20 MB');
+
+    const kbDir = path.resolve(process.cwd(), this.config.kb.dir);
+    await fs.mkdir(kbDir, { recursive: true });
+    const target = path.resolve(kbDir, safeName);
+    if (!target.startsWith(kbDir + path.sep)) {
+      throw new Error('禁止写入知识库目录以外的路径');
+    }
+    await fs.writeFile(target, buf);
+    this.addLog('info', `已上传知识库文件：${safeName} (${(buf.length / 1024).toFixed(1)} KB)，开始热重载...`);
+    const reloaded = await this.reloadKnowledgeBase();
+    return { ok: true, filename: safeName, size: buf.length, count: reloaded.count };
+  }
+
+  getDeploymentInfo() {
+    const isCloudLlm = !/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(
+      this.config.ai.baseUrl,
+    );
+    const isCloudMode = Boolean(
+      this.config.console.runtimeConfigFile || this.config.console.allowRemote,
+    );
+    return {
+      isCloudLlm,
+      isCloudMode,
+      authEnabled: Boolean(this.config.console.authPassword),
+      authUsername: this.config.console.authUsername || 'admin',
+      configTarget: this.config.console.runtimeConfigFile || '.env',
+    };
+  }
+
+  getPublicConfig() {
+    return {
+      mode: this.mode,
+      deployment: this.getDeploymentInfo(),
+      ai: {
+        mode: this.config.ai.mode,
+        model: this.config.ai.model,
+        verifyModel: this.config.ai.verifyModel ?? '',
+        baseUrl: this.config.ai.baseUrl,
+        timeoutMs: this.config.ai.timeoutMs,
+        systemPrompt: this.config.ai.systemPrompt,
+        inlineVerify: Boolean(this.config.ai.inlineVerify),
+      },
+      vision: {
+        enabled: this.config.vision.enabled,
+        model: this.config.vision.model,
+        timeoutMs: this.config.vision.timeoutMs,
+      },
+      kb: {
+        enabled: this.config.kb.enabled,
+        dir: this.config.kb.dir,
+        topK: this.config.kb.topK,
+        minScore: this.config.kb.minScore,
+        directFaqThreshold: this.config.kb.directFaqThreshold,
+        strictMode: this.config.kb.strictMode,
+        maxReplyImages: this.config.kb.maxReplyImages,
+        vectorEnabled: this.config.kb.vectorEnabled,
+        embeddingModel: this.config.kb.embeddingModel,
+      },
+      rpa: {
+        dryRun: this.config.rpa.dryRun,
+        sendHandoffMessage: this.config.rpa.sendHandoffMessage,
+        autoTransfer: this.config.rpa.autoTransfer,
+        transferTarget: this.config.rpa.transferTarget,
+        pollIntervalMs: this.config.rpa.pollIntervalMs,
+        autoOnline: this.config.rpa.autoOnline,
+        autoLogin: this.config.rpa.autoLogin,
+      },
+      session: {
+        debounceMs: this.config.session.debounceMs,
+        maxHistoryMessages: this.config.session.maxHistoryMessages,
+        handoffReplyText: this.config.session.handoffReplyText,
+        fallbackReplyText: this.config.session.fallbackReplyText,
+      },
+      alerts: {
+        webhookUrl: this.config.console.alertWebhookUrl,
+        cooldownMs: this.config.console.alertCooldownMs,
+        ...this.alertNotifier.getStats(),
+      },
+    };
+  }
+
+  async updateRuntimeConfig(patch: {
+    mode?: RpaRunMode;
+    ai?: { model?: string; verifyModel?: string; systemPrompt?: string };
+    vision?: { model?: string };
+    kb?: {
+      topK?: number;
+      minScore?: number;
+      directFaqThreshold?: number;
+      strictMode?: boolean;
+      maxReplyImages?: number;
+    };
+    rpa?: {
+      sendHandoffMessage?: boolean;
+      autoTransfer?: boolean;
+      transferTarget?: string;
+      autoLogin?: boolean;
+    };
+    session?: {
+      debounceMs?: number;
+      handoffReplyText?: string;
+      fallbackReplyText?: string;
+    };
+    alerts?: {
+      webhookUrl?: string;
+    };
+    persistEnv?: boolean;
+  }): Promise<{
+    ok: boolean;
+    persisted: boolean;
+    persistedTarget?: string;
+    config: ReturnType<RpaRuntimeController['getPublicConfig']>;
+  }> {
+    const envUpdates: Record<string, string> = {};
+
+    if (patch.mode && (patch.mode === 'auto' || patch.mode === 'dry_run' || patch.mode === 'paused')) {
+      if (patch.mode !== this.mode) this.setMode(patch.mode);
+    }
+
+    if (patch.ai?.model !== undefined) {
+      const m = String(patch.ai.model).replace(/[\r\n\s]/g, '').trim();
+      if (!m || m.length > 80) throw new Error('主力回复模型名称不合法');
+      this.config.ai.model = m;
+      envUpdates.LLM_MODEL = m;
+    }
+
+    if (patch.ai?.verifyModel !== undefined) {
+      const vm = String(patch.ai.verifyModel).replace(/[\r\n\s]/g, '').trim();
+      if (vm.length > 80) throw new Error('质检复核模型名称不合法');
+      this.config.ai.verifyModel = vm || undefined;
+      envUpdates.LLM_VERIFY_MODEL = vm;
+    }
+
+    if (patch.vision?.model !== undefined) {
+      const vis = String(patch.vision.model).replace(/[\r\n\s]/g, '').trim();
+      if (!vis || vis.length > 80) throw new Error('视觉看图模型名称不合法');
+      this.config.vision.model = vis;
+      envUpdates.VISION_MODEL = vis;
+    }
+
+    if (patch.ai?.systemPrompt !== undefined) {
+      const prompt = String(patch.ai.systemPrompt).replace(/\r?\n/g, ' ').trim();
+      if (prompt.length >= 10 && prompt.length <= 2000) {
+        this.config.ai.systemPrompt = prompt;
+        envUpdates.LLM_SYSTEM_PROMPT = prompt;
+      } else {
+        throw new Error('系统提示词长度需在 10 到 2000 字之间');
+      }
+    }
+
+    if (patch.kb) {
+      if (patch.kb.topK !== undefined) {
+        const v = Math.round(Number(patch.kb.topK));
+        if (!Number.isFinite(v) || v < 1 || v > 10) throw new Error('Top-K 检索数量需在 1~10 之间');
+        this.config.kb.topK = v;
+        envUpdates.KB_TOP_K = String(v);
+      }
+      if (patch.kb.minScore !== undefined) {
+        const v = Number(patch.kb.minScore);
+        if (!Number.isFinite(v) || v < 0.1 || v > 0.99) throw new Error('最低命中阈值需在 0.10~0.99 之间');
+        this.config.kb.minScore = Number(v.toFixed(2));
+        envUpdates.KB_MIN_SCORE = String(this.config.kb.minScore);
+      }
+      if (patch.kb.directFaqThreshold !== undefined) {
+        const v = Number(patch.kb.directFaqThreshold);
+        if (!Number.isFinite(v) || v < 0.5 || v > 1) throw new Error('FAQ 直出阈值需在 0.50~1.00 之间');
+        this.config.kb.directFaqThreshold = Number(v.toFixed(2));
+        envUpdates.KB_DIRECT_FAQ_THRESHOLD = String(this.config.kb.directFaqThreshold);
+      }
+      if (patch.kb.strictMode !== undefined) {
+        this.config.kb.strictMode = Boolean(patch.kb.strictMode);
+        envUpdates.KB_STRICT_MODE = String(this.config.kb.strictMode);
+      }
+      if (patch.kb.maxReplyImages !== undefined) {
+        const v = Math.round(Number(patch.kb.maxReplyImages));
+        if (!Number.isFinite(v) || v < 0 || v > 5) throw new Error('最多附带截图数需在 0~5 之间');
+        this.config.kb.maxReplyImages = v;
+        envUpdates.KB_MAX_REPLY_IMAGES = String(v);
+      }
+    }
+
+    if (patch.rpa) {
+      if (patch.rpa.sendHandoffMessage !== undefined) {
+        this.config.rpa.sendHandoffMessage = Boolean(patch.rpa.sendHandoffMessage);
+        envUpdates.RPA_SEND_HANDOFF_MESSAGE = String(this.config.rpa.sendHandoffMessage);
+      }
+      if (patch.rpa.autoTransfer !== undefined) {
+        this.config.rpa.autoTransfer = Boolean(patch.rpa.autoTransfer);
+        envUpdates.RPA_AUTO_TRANSFER = String(this.config.rpa.autoTransfer);
+      }
+      if (patch.rpa.transferTarget !== undefined) {
+        const t = String(patch.rpa.transferTarget).replace(/\r?\n/g, '').trim();
+        if (t) {
+          this.config.rpa.transferTarget = t;
+          envUpdates.RPA_TRANSFER_TARGET = t;
+        }
+      }
+      if (patch.rpa.autoLogin !== undefined) {
+        this.config.rpa.autoLogin = Boolean(patch.rpa.autoLogin);
+        envUpdates.RPA_AUTO_LOGIN = String(this.config.rpa.autoLogin);
+      }
+    }
+
+    if (patch.session) {
+      if (patch.session.debounceMs !== undefined) {
+        const v = Math.round(Number(patch.session.debounceMs));
+        if (!Number.isFinite(v) || v < 0 || v > 10000) throw new Error('防抖合并窗口需在 0~10000 ms 之间');
+        this.config.session.debounceMs = v;
+        envUpdates.DEBOUNCE_MS = String(v);
+      }
+      if (patch.session.handoffReplyText !== undefined) {
+        const t = String(patch.session.handoffReplyText).replace(/\r?\n/g, ' ').trim();
+        if (t.length > 300) throw new Error('转接安抚话术不能超过 300 字');
+        if (t) {
+          this.config.session.handoffReplyText = t;
+          envUpdates.HANDOFF_REPLY_TEXT = t;
+        }
+      }
+      if (patch.session.fallbackReplyText !== undefined) {
+        const t = String(patch.session.fallbackReplyText).replace(/\r?\n/g, ' ').trim();
+        if (t.length > 300) throw new Error('兜底回复话术不能超过 300 字');
+        if (t) {
+          this.config.session.fallbackReplyText = t;
+          envUpdates.FALLBACK_REPLY_TEXT = t;
+        }
+      }
+    }
+
+    if (patch.alerts?.webhookUrl !== undefined) {
+      const url = String(patch.alerts.webhookUrl).replace(/[\r\n\s]/g, '').trim();
+      if (!isValidAlertWebhookUrl(url)) {
+        throw new Error('告警 Webhook 地址仅支持 https://（或本机 http://127.0.0.1 测试）');
+      }
+      this.config.console.alertWebhookUrl = url;
+      envUpdates.ALERT_WEBHOOK_URL = url;
+    }
+
+    let persisted = false;
+    let persistedTarget = '.env';
+    if (patch.persistEnv && Object.keys(envUpdates).length > 0) {
+      if (this.config.console.runtimeConfigFile) {
+        const cfgPath = path.resolve(process.cwd(), this.config.console.runtimeConfigFile);
+        const existingJson = await fs
+          .readFile(cfgPath, 'utf8')
+          .then((t) => JSON.parse(t) as Record<string, string>)
+          .catch(() => ({} as Record<string, string>));
+        const merged = { ...existingJson, ...envUpdates };
+        await fs.mkdir(path.dirname(cfgPath), { recursive: true });
+        await fs.writeFile(cfgPath, JSON.stringify(merged, null, 2), 'utf8');
+        persisted = true;
+        persistedTarget = this.config.console.runtimeConfigFile;
+      } else {
+        const envPath = path.resolve(process.cwd(), '.env');
+        const existing = await fs.readFile(envPath, 'utf8').catch(() => '');
+        const lines = existing ? existing.split(/\r?\n/) : [];
+        const remaining = new Set(Object.keys(envUpdates));
+        const updated = lines.map((line) => {
+          const m = line.match(/^([A-Z0-9_]+)=/);
+          if (m && remaining.has(m[1])) {
+            remaining.delete(m[1]);
+            return `${m[1]}=${envUpdates[m[1]]}`;
+          }
+          return line;
+        });
+        for (const k of remaining) {
+          updated.push(`${k}=${envUpdates[k]}`);
+        }
+        await fs.writeFile(envPath, updated.join('\n'), 'utf8');
+        persisted = true;
+      }
+    }
+
+    this.addLog(
+      'info',
+      `机器人配置已更新（回复=${this.config.ai.model}, 质检=${this.config.ai.verifyModel || this.config.ai.model}, 看图=${this.config.vision.model}, TopK=${this.config.kb.topK}, 阈值=${this.config.kb.minScore}${persisted ? `，已写入 ${persistedTarget}` : ''}）`,
+    );
+
+    return { ok: true, persisted, persistedTarget: persisted ? persistedTarget : undefined, config: this.getPublicConfig() };
+  }
+
+  getSnapshot() {
+    const sessions = Array.from(this.sessions.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+    const humanCount = sessions.filter((s) => s.status === 'human').length;
+    const transferredCount = sessions.filter((s) => s.status === 'transferred').length;
+    const activeCount = sessions.length - transferredCount;
+    return {
+      startedAt: this.startedAt,
+      deployment: this.getDeploymentInfo(),
+      mode: this.mode,
+      desiredAgentOnline: this.desiredAgentOnline,
+      autoLogin: this.config.rpa.autoLogin,
+      agentStatus: this.agentStatus,
+      agentStatusText: this.agentStatusText,
+      agentStatusCheckedAt: this.agentStatusCheckedAt,
+      llmAlive: this.llmAlive,
+      llmStatusText: this.llmStatusText,
+      llmCheckedAt: this.llmCheckedAt,
+      aiMode: this.config.ai.mode,
+      llmModel: this.config.ai.model,
+      kbEnabled: this.config.kb.enabled,
+      kbItemsCount: this.kbRetriever?.size ?? 0,
+      kbBreakdown: this.kbRetriever?.getStats() ?? {
+        docs: 0,
+        faqs: 0,
+        reviewedCases: 0,
+        corrections: 0,
+        manualChapters: 0,
+        files: [],
+      },
+      kbStrictMode: this.config.kb.strictMode,
+      totalReplies: this.totalReplies,
+      quality:{...this.quality},
+      activeSessionsCount: activeCount,
+      humanTakeoverCount: humanCount,
+      transferredCount,
+      currentActivity: this.currentActivity,
+      lastPollAt: this.lastPollAt,
+      pollCount: this.pollCount,
+      pollIntervalMs: this.config.rpa.pollIntervalMs,
+      health: this.getHealthReport(),
+      sessions,
+      logs: this.logs.slice(0, 60),
+    };
+  }
+}

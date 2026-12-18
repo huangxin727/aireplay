@@ -1,0 +1,73 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';script-src 'unsafe-inline'; img-src data:">
+<title>光谱云诊 · 历史会话抽查</title>
+<style>
+body{font:15px/1.65 "Microsoft Yahei",sans-serif;color:#17384a;background:#f2f6f6;margin:auto;max-width:1100px;padding:20px}
+h1{font-size:24px;margin:0}nav,section{background:white;border:1px solid #d6e4e5;border-radius:12px;padding:16px;margin:14px 0}
+nav{position:sticky;top:0;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+h2{font-size:16px;margin:0 0 8px;color:#00685e}p{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
+select,button,input{border:1px solid #bdd2d6;border-radius:6px;background:#fff;padding:8px;color:inherit;font:inherit}
+button{background:#076e66;color:white;cursor:pointer}input{width:min(95%,560px);margin-left:8px}
+small{color:#537382}details{margin:10px 0}summary{cursor:pointer}aside{background:#edf7f5;padding:10px;border-radius:6px;margin:8px 0}
+</style>
+<h1>光谱云诊 · 历史会话抽查</h1>
+<p id="stats"></p><small>仅本地复核。请先判断建议，再展开历史回复。历史回复不代表正式口径。关闭页面前请导出进度。</small>
+<nav><select id="filter"><option value="">全部动作</option></select><select id="mode"><option value="">全部会话</option><option value="changed">动作发生变化</option><option value="multi">仅多轮</option><option value="review">上轮转人工</option><option value="pending">仍需人工</option><option value="gap">资料缺口</option></select><select id="state"><option value="">全部状态</option></select><button id="save">导出进度</button><button id="load">恢复进度</button><input type="file" hidden id="file" accept=".json"><b id="count"></b></nav>
+<main></main>
+<script>
+const report=__REPORT__,rows=report.results,$=id=>document.getElementById(id);
+const statuses=['待审核','可直接采用','需修改','应转人工','需要补充信息'];
+const make=(root,tag,text)=>{const el=document.createElement(tag);el.textContent=text;root.append(el);return el};
+const options=(el,list)=>list.forEach(v=>el.add(new Option(v,v)));
+const actions=[...new Set(rows.map(x=>x.action))];
+options($('filter'),actions);options($('state'),statuses);
+$('stats').textContent=rows.length+' 段历史会话　·　'+actions.map(k=>k+' '+rows.filter(x=>x.action===k).length).join('　·　');
+const entries=rows.map((x,i)=>{
+ const el=make(document.querySelector('main'),'section','');
+ make(el,'h2',String(i+1).padStart(2,'0')+'　'+x.module+'　/　'+(x.turns.length===3?'多轮':'单轮')+'　·　'+x.action);
+ x.turns.forEach((t,j)=>make(el,'p',(j===1?'上轮客服　':'客户　')+t));
+ make(el,'aside',x.text);
+ if(x.review){
+  const review=make(el,'details','');
+  make(review,'summary','上轮转人工 · '+x.review.category+' · 查看分析');
+  make(review,'p',x.review.reason);
+  make(review,'small','原转人工原因 · '+x.review.priorReason);
+ }
+ const d=make(el,'details','');make(d,'summary','查看历史坐席回复和参考资料');
+ make(d,'p','历史坐席 · '+x.historical);
+ if(x.before)make(d,'p','优化前 · '+x.before.action+'　'+x.before.text);
+ make(d,'p','本次参考资料');
+ make(d,'small',x.sources.join(' · '));
+ const status=make(el,'select','');options(status,statuses);status.onchange=update;
+ const note=make(el,'input','');note.placeholder='审核意见、正式依据或改进建议';
+ return {x,el,status,note};
+});
+function update(){
+ let n=0,done=0;
+ for(const {x,el,status} of entries){
+  const mode=$('mode').value;
+  el.hidden=!!((mode==='review'&&!x.review)||(mode==='pending'&&(!x.review||x.action!=='转人工'))||
+   (mode==='gap'&&x.review?.category!=='资料缺口')||($('mode').value==='multi'&&x.turns.length!==3)||($('mode').value==='changed'&&(!x.before||x.before.action===x.action))||($('filter').value&&$('filter').value!==x.action)||($('state').value&&$('state').value!==status.value));
+  if(!el.hidden)n++;if(status.value!==statuses[0])done++;
+ }
+ $('count').textContent='显示 '+n+'　已审核 '+done+'/'+rows.length;
+}
+$('mode').onchange=$('filter').onchange=$('state').onchange=update;update();
+$('save').onclick=()=>{
+ const out={digest:report.digest,items:entries.map(({x,status,note})=>({key:x.key,status:status.value,note:note.value}))};
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(out,null,2)],{type:'application/json'}));
+ a.download='field-review.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+};
+$('load').onclick=()=>$('file').click();
+$('file').onchange=async e=>{
+ try{
+  const v=JSON.parse(await e.target.files[0].text());
+  if(v.digest!==report.digest||!Array.isArray(v.items))throw Error();
+  for(const row of entries){
+   const item=v.items.find(t=>t.key===row.x.key);
+   if(item&&statuses.includes(item.status)){row.status.value=item.status;row.note.value=item.note||''}
+  }
+  update();
+ }catch{alert('请选择同一批次的审核进度文件')}finally{e.target.value=''}
+};
+</script></html>

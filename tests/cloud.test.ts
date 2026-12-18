@@ -1,0 +1,667 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs/promises';
+import Fastify from 'fastify';
+import { loadConfig } from '../src/config/env.js';
+import {
+  createEmbeddingProvider,
+  OllamaEmbeddingProvider,
+  OpenAiEmbeddingProvider,
+} from '../src/kb/embeddings.js';
+import { FileBackedSessionStore, InMemorySessionStore } from '../src/store/memoryStore.js';
+import { startConsoleServer, verifyBasicAuth } from '../src/rpa/consoleServer.js';
+import { RpaRuntimeController } from '../src/rpa/runtimeState.js';
+import { TurnDebounce, visitorTurn } from '../src/rpa/visitorTurn.js';
+
+test('Basic Auth 校验支持正确凭据并拒绝错误或缺失凭据', () => {
+  const okHeader = 'Basic ' + Buffer.from('admin:StrongPass123!').toString('base64');
+  const badPass = 'Basic ' + Buffer.from('admin:WrongPass').toString('base64');
+  const badUser = 'Basic ' + Buffer.from('guest:StrongPass123!').toString('base64');
+
+  assert.equal(verifyBasicAuth(okHeader, 'admin', 'StrongPass123!'), true);
+  assert.equal(verifyBasicAuth(badPass, 'admin', 'StrongPass123!'), false);
+  assert.equal(verifyBasicAuth(badUser, 'admin', 'StrongPass123!'), false);
+  assert.equal(verifyBasicAuth(undefined, 'admin', 'StrongPass123!'), false);
+  assert.equal(verifyBasicAuth('Bearer token', 'admin', 'StrongPass123!'), false);
+});
+
+test('createEmbeddingProvider 按地址自动选择本地 Ollama 或云端 OpenAI 兼容客户端', () => {
+  const local = createEmbeddingProvider({
+    baseUrl: 'http://127.0.0.1:11434',
+    model: 'bge-m3',
+  });
+  assert.ok(local instanceof OllamaEmbeddingProvider);
+
+  const cloud = createEmbeddingProvider({
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    model: 'text-embedding-v4',
+    apiKey: 'sk-test-key',
+  });
+  assert.ok(cloud instanceof OpenAiEmbeddingProvider);
+});
+
+test('FileBackedSessionStore 持久化人工接管状态与历史对话，重启后准确恢复', async (t) => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'session-state-'));
+  const statePath = path.join(tmpDir, 'session-state.json');
+  t.after(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  const store1 = new FileBackedSessionStore(statePath);
+  store1.setHumanTakeover('sess-human-1', true);
+  store1.appendHistory(
+    'sess-ai-1',
+    { role: 'user', content: '怎么改库存', timestamp: Date.now() },
+    10,
+  );
+  store1.flushNow();
+
+  const store2 = new FileBackedSessionStore(statePath);
+  assert.equal(store2.isHumanTakeover('sess-human-1'), true);
+  assert.equal(store2.isHumanTakeover('sess-ai-1'), false);
+  assert.equal(store2.getHistory('sess-ai-1').length, 1);
+  assert.equal(store2.getHistory('sess-ai-1')[0].content, '怎么改库存');
+
+  store2.setHumanTakeover('sess-human-1', false);
+  const store3 = new FileBackedSessionStore(statePath);
+  assert.equal(store3.isHumanTakeover('sess-human-1'), false);
+});
+
+test('云端模式下控制台开启密码鉴权、放行 /health、支持远程访问 /quality 并将配置持久化到 runtime-config.json', async (t) => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cloud-console-'));
+  const runtimeCfgPath = path.join(tmpDir, 'runtime-config.json');
+  t.after(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  const cfg = loadConfig();
+  cfg.console.authUsername = 'ops';
+  cfg.console.authPassword = 'CloudSecret!99';
+  cfg.console.allowRemote = true;
+  cfg.console.enableCaseDesk = false;
+  cfg.console.runtimeConfigFile = runtimeCfgPath;
+  cfg.kb.vectorEnabled = false;
+
+  const runtime = new RpaRuntimeController(cfg, new FileBackedSessionStore(path.join(tmpDir, 'state.json')));
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+
+  // 1. /health 无需鉴权
+  const health = await app.inject({ method: 'GET', url: '/health', remoteAddress: '203.0.113.10' });
+  assert.equal(health.statusCode, 200);
+  assert.equal(health.json().status, 'ok');
+
+  // 2. 未携带凭据访问 /console 和 /quality 返回 401
+  assert.equal((await app.inject({ method: 'GET', url: '/console', remoteAddress: '203.0.113.10' })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'GET', url: '/quality', remoteAddress: '203.0.113.10' })).statusCode, 401);
+
+  const auth = 'Basic ' + Buffer.from('ops:CloudSecret!99').toString('base64');
+
+  // 3. 凭据正确时，远程 IP 可访问 /quality，且内部链接重写为相对路径 /console
+  const qualityRes = await app.inject({
+    method: 'GET',
+    url: '/quality',
+    remoteAddress: '203.0.113.10',
+    headers: { host: 'ai.example.com:3000', authorization: auth },
+  });
+  assert.equal(qualityRes.statusCode, 200);
+  assert.ok(qualityRes.body.includes('href="/console"'));
+  assert.ok(!qualityRes.body.includes('http://127.0.0.1:3000/console'));
+
+  // 4. 案例审核台关闭时返回友好 503 提示而非崩溃
+  const deskRes = await app.inject({
+    method: 'GET',
+    url: '/quality/desk',
+    remoteAddress: '203.0.113.10',
+    headers: { host: 'ai.example.com:3000', authorization: auth },
+  });
+  assert.equal(deskRes.statusCode, 503);
+  assert.ok(deskRes.body.includes('ENABLE_CASE_DESK'));
+
+  // 5. 动态配置持久化写入 runtime-config.json 而非项目 .env
+  const cfgRes = await app.inject({
+    method: 'POST',
+    url: '/api/config',
+    remoteAddress: '203.0.113.10',
+    headers: { host: 'ai.example.com:3000', authorization: auth },
+    payload: { ai: { model: 'deepseek-v4.1-flash' }, persistEnv: true },
+  });
+  assert.equal(cfgRes.statusCode, 200);
+  assert.equal(cfgRes.json().persisted, true);
+  const saved = JSON.parse(await fs.readFile(runtimeCfgPath, 'utf8'));
+  assert.equal(saved.LLM_MODEL, 'deepseek-v4.1-flash');
+
+  // 6. 单端口 /desk/* 代理在开启审核台时把 127.0.0.1:3015 映射为同源路径
+  const mockDesk = Fastify();
+  mockDesk.get('/version', async () => ({ generated: 1, warning: '', working: '' }));
+  mockDesk.get('/quality/cases', async (_req, reply) =>
+    reply.type('text/html; charset=utf-8').send('<a href="http://127.0.0.1:3000/console">返回</a><script>fetch(\'/version\')</script>'),
+  );
+  const origin = await mockDesk.listen({ host: '127.0.0.1', port: 0 });
+  const prevDeskPort = process.env.CASE_DESK_PORT;
+  process.env.CASE_DESK_PORT = new URL(origin).port;
+  t.after(async () => {
+    if (prevDeskPort === undefined) delete process.env.CASE_DESK_PORT;
+    else process.env.CASE_DESK_PORT = prevDeskPort;
+    await mockDesk.close();
+  });
+
+  const cfg2 = loadConfig();
+  cfg2.console.authUsername = 'ops';
+  cfg2.console.authPassword = 'CloudSecret!99';
+  cfg2.console.allowRemote = true;
+  cfg2.console.enableCaseDesk = true;
+  const app2 = await startConsoleServer(new RpaRuntimeController(cfg2, new FileBackedSessionStore(path.join(tmpDir, 'state2.json'))), 0, '127.0.0.1');
+  t.after(async () => {
+    await app2.close();
+  });
+
+  const redirectRes = await app2.inject({
+    method: 'GET',
+    url: '/quality/desk',
+    remoteAddress: '203.0.113.10',
+    headers: { host: 'ai.example.com:3000', authorization: auth },
+  });
+  assert.equal(redirectRes.statusCode, 302);
+  assert.equal(redirectRes.headers.location, '/desk/quality/cases');
+
+  const proxiedHtml = await app2.inject({
+    method: 'GET',
+    url: '/desk/quality/cases',
+    remoteAddress: '203.0.113.10',
+    headers: { host: 'ai.example.com:3000', authorization: auth },
+  });
+  assert.equal(proxiedHtml.statusCode, 200);
+  assert.ok(proxiedHtml.body.includes('href="/console"'));
+  assert.ok(proxiedHtml.body.includes("fetch('/desk/version')"));
+});
+
+test('演练模式草稿暂存、控制台确认发送与丢弃草稿接口正常工作', async (t) => {
+  const cfg = loadConfig();
+  cfg.console.authPassword = '';
+  cfg.console.allowRemote = false;
+  cfg.console.enableCaseDesk = false;
+  cfg.kb.vectorEnabled = false;
+
+  const runtime = new RpaRuntimeController(cfg, new FileBackedSessionStore(path.join(os.tmpdir(), `draft-test-${Date.now()}.json`)));
+  runtime.recordPendingDraft('sess-draft-1', '康健大药房', {
+    text: '老师您好，请到【采购入库】里操作新增库存哦~',
+    source: 'kb_llm',
+    visitorText: '新到货怎么入库',
+    rawVisitorText: '新到货怎么入库',
+    replyImages: ['/tmp/img1.png'],
+    createdAt: Date.now(),
+  });
+
+  const sentCalls: Array<{ sessionId: string; text?: string }> = [];
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1', {
+    sendDraft: async (sessionId, text) => {
+      sentCalls.push({ sessionId, text });
+      const finalText = (text || runtime.getSessionDetail(sessionId)?.pendingDraft?.text || '').trim();
+      runtime.clearPendingDraft(sessionId);
+      runtime.recordReply(sessionId, '康健大药房', '新到货怎么入库', finalText, 'kb_llm · 人工确认发送');
+      return { ok: true, sentText: finalText, imageCount: 1 };
+    },
+  });
+  t.after(async () => {
+    await app.close();
+  });
+
+  // 1. 快照中包含待审核草稿
+  const snapBefore = (await app.inject({ method: 'GET', url: '/api/status' })).json();
+  assert.equal(snapBefore.sessions[0].pendingDraft.text, '老师您好，请到【采购入库】里操作新增库存哦~');
+
+  // 2. 控制台微调后确认发送
+  const sendRes = await app.inject({
+    method: 'POST',
+    url: '/api/session/send-draft',
+    payload: { sessionId: 'sess-draft-1', text: '老师您好，新到货请走【采购入库】录入哦~' },
+  });
+  assert.equal(sendRes.statusCode, 200);
+  assert.equal(sendRes.json().ok, true);
+  assert.equal(sendRes.json().imageCount, 1);
+  assert.equal(sentCalls.length, 1);
+  assert.equal(sentCalls[0].text, '老师您好，新到货请走【采购入库】录入哦~');
+
+  const detailAfter = (await app.inject({ method: 'GET', url: '/api/sessions/sess-draft-1' })).json();
+  assert.equal(detailAfter.pendingDraft, undefined);
+  assert.equal(detailAfter.lastReplyText, '老师您好，新到货请走【采购入库】录入哦~');
+
+  // 3. 丢弃草稿接口
+  runtime.recordPendingDraft('sess-draft-2', '仁心诊所', {
+    text: '草稿内容',
+    source: 'kb_llm',
+    visitorText: '测试问题',
+    rawVisitorText: '测试问题',
+    createdAt: Date.now(),
+  });
+  const discardRes = await app.inject({
+    method: 'POST',
+    url: '/api/session/discard-draft',
+    payload: { sessionId: 'sess-draft-2' },
+  });
+  assert.equal(discardRes.statusCode, 200);
+  assert.equal(discardRes.json().cleared, true);
+  assert.equal(runtime.getSessionDetail('sess-draft-2')?.pendingDraft, undefined);
+});
+
+test('登录页 Cookie 会话登录与退出登录流程正常生效', async (t) => {
+  const cfg = loadConfig();
+  cfg.console.authUsername = 'admin';
+  cfg.console.authPassword = 'MyLogoutPass!88';
+  cfg.console.allowRemote = true;
+  cfg.console.enableCaseDesk = false;
+  cfg.kb.vectorEnabled = false;
+
+  const runtime = new RpaRuntimeController(
+    cfg,
+    new FileBackedSessionStore(path.join(os.tmpdir(), `auth-cookie-${Date.now()}.json`)),
+  );
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+
+  // 1. 浏览器未登录访问 HTML 页面重定向到 /login
+  const htmlRedirect = await app.inject({
+    method: 'GET',
+    url: '/console',
+    headers: { accept: 'text/html,application/xhtml+xml' },
+  });
+  assert.equal(htmlRedirect.statusCode, 302);
+  assert.equal(htmlRedirect.headers.location, '/login?next=%2Fconsole');
+
+  // 2. 登录页可正常打开
+  const loginPage = await app.inject({ method: 'GET', url: '/login' });
+  assert.equal(loginPage.statusCode, 200);
+  assert.ok(loginPage.body.includes('登录控制台'));
+
+  // 3. 错误密码拒绝登录
+  const badLogin = await app.inject({
+    method: 'POST',
+    url: '/api/auth/login',
+    payload: { username: 'admin', password: 'wrong' },
+  });
+  assert.equal(badLogin.statusCode, 401);
+
+  // 4. 正确密码签发 HttpOnly 会话 Cookie，可访问 /console 与 /api/status
+  const okLogin = await app.inject({
+    method: 'POST',
+    url: '/api/auth/login',
+    payload: { username: 'admin', password: 'MyLogoutPass!88' },
+  });
+  assert.equal(okLogin.statusCode, 200);
+  const setCookie = String(okLogin.headers['set-cookie'] || '');
+  assert.ok(setCookie.includes('gp_console_session='));
+  const cookiePair = setCookie.split(';')[0];
+
+  const statusAuthed = await app.inject({
+    method: 'GET',
+    url: '/api/status',
+    headers: { cookie: cookiePair },
+  });
+  assert.equal(statusAuthed.statusCode, 200);
+  assert.equal(statusAuthed.json().deployment.authEnabled, true);
+
+  // 5. 退出登录清除 Cookie
+  const logoutRes = await app.inject({
+    method: 'POST',
+    url: '/api/auth/logout',
+    headers: { cookie: cookiePair },
+  });
+  assert.equal(logoutRes.statusCode, 200);
+  assert.ok(String(logoutRes.headers['set-cookie'] || '').includes('Max-Age=0'));
+});
+
+test('七鱼自动登录开关与紧急退出七鱼让出账号接口生效', async (t) => {
+  const cfg = loadConfig();
+  cfg.console.authPassword = '';
+  cfg.console.allowRemote = false;
+  cfg.console.enableCaseDesk = false;
+  cfg.kb.vectorEnabled = false;
+  cfg.rpa.autoLogin = true;
+
+  const runtime = new RpaRuntimeController(
+    cfg,
+    new FileBackedSessionStore(path.join(os.tmpdir(), `qiyu-logout-${Date.now()}.json`)),
+  );
+  runtime.setMode('auto');
+
+  let autoLoginCallback: boolean | undefined;
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1', {
+    onAutoLoginChanged: (enabled) => {
+      autoLoginCallback = enabled;
+    },
+  });
+  t.after(async () => {
+    await app.close();
+  });
+
+  // 1. 关闭自动登录
+  const offRes = await app.inject({
+    method: 'POST',
+    url: '/api/agent/auto-login',
+    payload: { enabled: false },
+  });
+  assert.equal(offRes.statusCode, 200);
+  assert.equal(offRes.json().autoLogin, false);
+  assert.equal(autoLoginCallback, false);
+  assert.equal(runtime.getSnapshot().autoLogin, false);
+
+  // 2. 重新开启自动登录
+  const onRes = await app.inject({
+    method: 'POST',
+    url: '/api/agent/auto-login',
+    payload: { enabled: true },
+  });
+  assert.equal(onRes.statusCode, 200);
+  assert.equal(onRes.json().autoLogin, true);
+  assert.equal(autoLoginCallback, true);
+
+  // 3. 一键退出七鱼让出账号：自动关自动登录、暂停监听、状态更新为离线
+  const yieldRes = await app.inject({ method: 'POST', url: '/api/agent/logout' });
+  assert.equal(yieldRes.statusCode, 200);
+  assert.equal(yieldRes.json().ok, true);
+  const snap = runtime.getSnapshot();
+  assert.equal(snap.autoLogin, false);
+  assert.equal(snap.mode, 'paused');
+  assert.equal(snap.agentStatus, 'offline');
+});
+
+test('已转接会话具有独立状态 transferred 并支持按状态筛选查询', async (t) => {
+  const cfg = loadConfig();
+  cfg.console.authPassword = '';
+  cfg.console.allowRemote = false;
+  cfg.console.enableCaseDesk = false;
+  cfg.kb.vectorEnabled = false;
+
+  const runtime = new RpaRuntimeController(
+    cfg,
+    new FileBackedSessionStore(path.join(os.tmpdir(), `transferred-state-${Date.now()}.json`)),
+  );
+  runtime.upsertSession('s-ai', { title: '仁和诊所', status: 'ai', lastVisitorText: '如何入库' });
+  runtime.setSessionTakeover('s-human', true, '待确认');
+  runtime.markSessionTransferred('s-trans', '光谱云诊/客服组', '叶集朱维宏诊所');
+
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+
+  const snap = (await app.inject({ method: 'GET', url: '/api/status' })).json();
+  assert.equal(snap.activeSessionsCount, 2);
+  assert.equal(snap.humanTakeoverCount, 1);
+  assert.equal(snap.transferredCount, 1);
+
+  const transList = (await app.inject({ method: 'GET', url: '/api/sessions?status=transferred' })).json();
+  assert.equal(transList.total, 1);
+  assert.equal(transList.transferredCount, 1);
+  assert.equal(transList.items[0].sessionId, 's-trans');
+  assert.equal(transList.items[0].status, 'transferred');
+  assert.equal(transList.items[0].transferredTo, '光谱云诊/客服组');
+
+  const activeList = (await app.inject({ method: 'GET', url: '/api/sessions?status=active' })).json();
+  assert.equal(activeList.total, 2);
+});
+
+test('登录接口防暴力破解限流：连续错误 10 次后返回 429', async (t) => {
+  const cfg = loadConfig();
+  cfg.console.authUsername = 'admin';
+  cfg.console.authPassword = 'RateLimitSecret!99';
+  cfg.console.allowRemote = true;
+  cfg.console.enableCaseDesk = false;
+  cfg.kb.vectorEnabled = false;
+
+  const runtime = new RpaRuntimeController(
+    cfg,
+    new FileBackedSessionStore(path.join(os.tmpdir(), `ratelimit-${Date.now()}.json`)),
+  );
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+
+  for (let i = 0; i < 10; i += 1) {
+    const r = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      remoteAddress: '198.51.100.7',
+      payload: { username: 'admin', password: `wrong-${i}` },
+    });
+    assert.equal(r.statusCode, 401);
+  }
+  const blocked = await app.inject({
+    method: 'POST',
+    url: '/api/auth/login',
+    remoteAddress: '198.51.100.7',
+    payload: { username: 'admin', password: 'RateLimitSecret!99' },
+  });
+  assert.equal(blocked.statusCode, 429);
+});
+
+test('多会话并发防抖互不干扰，且单会话连续发消息可合并重置并记录巡检心跳', () => {
+  const debounce = new TurnDebounce();
+  const t0 = 1_000_000;
+
+  // 会话 A 收到首条消息
+  assert.equal(debounce.ready('session-101', 'fp-a1', 2500, t0), false);
+  // 1 秒后会话 B 也进线，不应冲掉会话 A 的计时器
+  assert.equal(debounce.ready('session-202', 'fp-b1', 2500, t0 + 1000), false);
+  // t0 + 2600ms 时会话 A 应该就绪，而会话 B 还差 900ms
+  assert.equal(debounce.ready('session-101', 'fp-a1', 2500, t0 + 2600), true);
+  assert.equal(debounce.ready('session-202', 'fp-b1', 2500, t0 + 2600), false);
+  // 会话 B 在 t0 + 3000ms 追加连发消息，防抖重置；t0 + 5600ms 就绪
+  assert.equal(debounce.ready('session-202', 'fp-b2', 2500, t0 + 3000), false);
+  assert.equal(debounce.ready('session-202', 'fp-b2', 2500, t0 + 5000), false);
+  assert.equal(debounce.ready('session-202', 'fp-b2', 2500, t0 + 5600), true);
+
+  // 连续两条客户气泡合并为一个完整问题
+  const merged = visitorTurn([
+    { text: '旧问题', imageUrls: [], afterStaff: false },
+    { text: '你好', imageUrls: [], afterStaff: true },
+    { text: '医保结算报错了', imageUrls: ['https://example.com/1.png'], afterStaff: true },
+  ]);
+  assert.equal(merged.text, '你好\n医保结算报错了');
+  assert.deepEqual(merged.imageUrls, ['https://example.com/1.png']);
+
+  // 巡检心跳记录
+  const cfg = loadConfig();
+  cfg.kb.vectorEnabled = false;
+  const runtime = new RpaRuntimeController(
+    cfg,
+    new FileBackedSessionStore(path.join(os.tmpdir(), `poll-heartbeat-${Date.now()}.json`)),
+  );
+  assert.equal(runtime.getSnapshot().pollCount, 0);
+  runtime.recordPollHeartbeat();
+  runtime.recordPollHeartbeat();
+  const snap = runtime.getSnapshot();
+  assert.equal(snap.pollCount, 2);
+  assert.ok(snap.lastPollAt && snap.lastPollAt > 0);
+  assert.equal(snap.pollIntervalMs, cfg.rpa.pollIntervalMs);
+});
+
+test('连续气泡保留首句和中间截图，忽略历史补载和签名刷新',async()=>{
+  const {resolveTurnImages}=await import('../src/rpa/visitorTurn.js');
+  const messages=Array.from({length:13},(_,i)=>({text:i?'补充'+i:'别改库存',imageUrls:[] as string[],afterStaff:true}));
+  const turn=visitorTurn(messages);
+  assert.match(turn.text,/^别改库存/);
+  assert.equal(turn.fingerprint,visitorTurn([{text:'旧消息',imageUrls:[],afterStaff:false},...messages]).fingerprint);
+  messages[4].imageUrls=['https://example.invalid/a.jpg?expires=1'];
+  const updated=visitorTurn(messages);
+  assert.notEqual(updated.fingerprint,turn.fingerprint);
+  messages[4].imageUrls=['https://example.invalid/a.jpg?expires=2'];
+  assert.equal(updated.fingerprint,visitorTurn(messages).fingerprint);
+  messages[4].text='我看错了';
+  assert.notEqual(updated.fingerprint,visitorTurn(messages).fingerprint);
+  const previous={role:'user' as const,timestamp:100,content:'',screenshotUrls:['private']};
+  for(const text of ['刚才的截图发错了','换一个问题','不是新货，是原单数量填错了'])
+    assert.deepEqual(resolveTurnImages({text,imageUrls:[]},previous,true,200),[]);
+});
+
+test('重启恢复有效的业务目标、追问和客户反馈，不恢复图片或已关闭问题',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'task-restore-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const file=path.join(dir,'state.json');
+  const s=new FileBackedSessionStore(file);
+  const now=Date.now();
+  for(const [id,timestamp] of [['a',now],['expired',now-16*60_000]] as const){
+    s.mergeDiagnosisState(id,{goal:'采购入库有效期修改',turn:8,account:'店员',workflowId:'采购入库纠错'},timestamp);
+    s.appendHistory(id,{role:'user',timestamp,content:'已打开',screenshotUrls:['private-url']},12);
+    s.appendHistory(id,{role:'assistant',timestamp,content:'状态是什么'},12);
+    s.incrementClarificationCount(id);
+  }
+  s.flushNow();
+  assert.doesNotMatch(await fs.readFile(file,'utf8'),/private-url/);
+  const reopened=new FileBackedSessionStore(file);
+  assert.equal(reopened.getDiagnosisState('a')?.turn,8);
+  assert.equal(reopened.getDiagnosisState('a')?.account,'店员');
+  assert.equal(reopened.getDiagnosisState('a')?.workflowId,'采购入库纠错');
+  assert.equal(reopened.getClarificationCount('a'),1);
+  assert.equal(reopened.getHistory('expired').length,0);
+  reopened.clearTask('a');
+  reopened.flushNow();
+  assert.equal(new FileBackedSessionStore(file).getHistory('a').length,0);
+});
+
+test('草稿确认前核对版本和最新气泡，过期或客户刚补图时不发送',async()=>{
+  const {QiyuWorkbenchRpa}=await import('../src/rpa/qiyuWorkbenchRpa.js');
+  const store=new InMemorySessionStore();
+  const draft={text:'草稿',createdAt:100};
+  const runtime={getSessionDetail:()=>({title:'演练',pendingDraft:draft})};
+  const rpa=new QiyuWorkbenchRpa({store,runtime} as any);
+  const turn=[{text:'怎么修改',imageUrls:[] as string[],afterStaff:true}];
+  let calls=0;
+  Object.assign(rpa,{
+    resolveWorkbenchPage:()=>({}),
+    resolveChatFrame:async()=>({frame:{},input:{}}),
+    activateSessionInSidebar:async()=>true,
+    readActiveSessionId:async()=>'session-1',
+    isLastMessageFromVisitor:async()=>true,
+    readVisitorMessages:async()=>turn,
+    fillAndOptionallySend:async()=>{calls++;return false},
+  });
+  (rpa as any).pendingDraftMeta.set('session-1',{fingerprint:visitorTurn(turn).fingerprint});
+  assert.equal((await rpa.sendPendingDraft('session-1','人工编辑',99)).ok,false);
+  turn[0].imageUrls=['mock-image'];
+  assert.match((await rpa.sendPendingDraft('session-1','人工编辑',100)).error!,/过期/);
+  assert.equal(calls,0);
+});
+
+test('6 维健康检查 /health 与 /health/ready 精准感知掉线、验证码、模型宕机与巡检停摆', async (t) => {
+  const cfg = loadConfig();
+  cfg.console.authPassword = '';
+  cfg.console.allowRemote = false;
+  cfg.console.enableCaseDesk = false;
+  cfg.kb.vectorEnabled = false;
+  cfg.rpa.pollIntervalMs = 1500;
+
+  const runtime = new RpaRuntimeController(
+    cfg,
+    new FileBackedSessionStore(path.join(os.tmpdir(), `health-6d-${Date.now()}.json`)),
+  );
+  runtime.setMode('auto');
+  runtime.updateBrowserStatus(true, '运行中');
+  runtime.updateQiyuLoginStatus(true, '已登录七鱼会话页', false);
+  runtime.updateAgentStatus('online', '在线');
+  runtime.updateLlmStatus(true, '云端接口可用');
+  runtime.recordPollHeartbeat();
+
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+
+  // 1. 全链路正常 -> /health 200 status=ok，/health/ready 200
+  const okReady = await app.inject({ method: 'GET', url: '/health/ready' });
+  assert.equal(okReady.statusCode, 200);
+  assert.equal(okReady.json().status, 'ok');
+  assert.equal(okReady.json().ready, true);
+
+  // 2. 七鱼掉线/触发验证码 -> /health 仍 200（防 Docker 杀容器）但 status=degraded，/health/ready 返回 503
+  runtime.updateQiyuLoginStatus(false, '登录页触发滑块验证码', true);
+  const capHealth = await app.inject({ method: 'GET', url: '/health' });
+  assert.equal(capHealth.statusCode, 200);
+  assert.equal(capHealth.json().status, 'degraded');
+  assert.equal(capHealth.json().checks.qiyuLogin.captchaBlocked, true);
+  const capReady = await app.inject({ method: 'GET', url: '/health/ready' });
+  assert.equal(capReady.statusCode, 503);
+
+  // 3. 恢复登录后模拟大模型宕机 -> status=down，/health/ready 返回 503
+  runtime.updateQiyuLoginStatus(true, '已登录七鱼会话页', false);
+  runtime.updateLlmStatus(false, 'HTTP 503');
+  const llmDown = await app.inject({ method: 'GET', url: '/health/ready' });
+  assert.equal(llmDown.statusCode, 503);
+  assert.equal(llmDown.json().status, 'down');
+  assert.equal(llmDown.json().checks.llm.ok, false);
+
+  // 4. 模拟巡检心跳超时停摆 -> polling check 告警 error
+  runtime.updateLlmStatus(true, '恢复正常');
+  const futureReport = runtime.getHealthReport(Date.now() + 60_000);
+  assert.equal(futureReport.checks.polling.ok, false);
+  assert.equal(futureReport.ready, false);
+});
+
+test('AlertNotifier 校验 Webhook 安全地址、按编码冷却防刷屏，且控制台支持测试告警', async (t) => {
+  const { AlertNotifier, isValidAlertWebhookUrl } = await import('../src/rpa/alertNotifier.js');
+
+  assert.equal(isValidAlertWebhookUrl(''), true);
+  assert.equal(isValidAlertWebhookUrl('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo'), true);
+  assert.equal(isValidAlertWebhookUrl('http://127.0.0.1:9999/hook'), true);
+  assert.equal(isValidAlertWebhookUrl('http://evil.example.com/hook'), false);
+
+  const payloads: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const mockFetch = (async (url: string | URL, init?: RequestInit) => {
+    payloads.push({ url: String(url), body: JSON.parse(String(init?.body || '{}')) });
+    return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
+  }) as typeof fetch;
+
+  const notifier = new AlertNotifier(
+    () => 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test',
+    () => 600_000,
+    mockFetch,
+  );
+  const t0 = 1_700_000_000_000;
+  const r1 = await notifier.notify({ code: 'qiyu_logged_out', severity: 'error', title: '七鱼掉线', detail: '回到登录页' }, { now: t0 });
+  assert.equal(r1.sent, true);
+  assert.equal(payloads[0].body.msgtype, 'text');
+
+  // 冷却期内同类告警不重复发送
+  const r2 = await notifier.notify({ code: 'qiyu_logged_out', severity: 'error', title: '七鱼掉线', detail: '回到登录页' }, { now: t0 + 10_000 });
+  assert.equal(r2.sent, false);
+  assert.match(r2.skippedReason || '', /冷却中/);
+
+  // 超过冷却期恢复发送
+  const r3 = await notifier.notify({ code: 'qiyu_logged_out', severity: 'error', title: '七鱼掉线', detail: '回到登录页' }, { now: t0 + 601_000 });
+  assert.equal(r3.sent, true);
+  assert.equal(payloads.length, 2);
+
+  // 控制台 /api/config 拒绝非 https Webhook，允许保存合法地址并支持 /api/alerts/test
+  const cfg = loadConfig();
+  cfg.console.authPassword = '';
+  cfg.console.allowRemote = false;
+  cfg.console.enableCaseDesk = false;
+  cfg.kb.vectorEnabled = false;
+  const runtime = new RpaRuntimeController(
+    cfg,
+    new FileBackedSessionStore(path.join(os.tmpdir(), `alert-cfg-${Date.now()}.json`)),
+  );
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+
+  const badRes = await app.inject({
+    method: 'POST',
+    url: '/api/config',
+    payload: { alerts: { webhookUrl: 'http://insecure.example.com/hook' } },
+  });
+  assert.equal(badRes.statusCode, 400);
+
+  const testNoUrl = await app.inject({ method: 'POST', url: '/api/alerts/test' });
+  assert.equal(testNoUrl.statusCode, 200);
+  assert.equal(testNoUrl.json().ok, false);
+});

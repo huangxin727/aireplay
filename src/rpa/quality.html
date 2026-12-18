@@ -1,0 +1,594 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563EB'/%3E%3Crect x='7' y='9' width='18' height='14' rx='4' fill='none' stroke='%23fff' stroke-width='2.2'/%3E%3Ccircle cx='12.5' cy='16' r='1.7' fill='%23fff'/%3E%3Ccircle cx='19.5' cy='16' r='1.7' fill='%23fff'/%3E%3C/svg%3E">
+<title>质量与学习 · 光谱云诊 AI 客服控制台</title>
+<style>
+:root{
+  --primary:#2563EB;
+  --primary-hover:#1D4ED8;
+  --primary-soft:#EFF6FF;
+  --primary-border:#BFDBFE;
+  --ink:#172033;
+  --ink-2:#344054;
+  --muted:#667085;
+  --muted-2:#98A2B3;
+  --bg:#F5F7FA;
+  --surface:#FFFFFF;
+  --surface-2:#F8FAFC;
+  --line:#E6EAF0;
+  --line-strong:#D0D7E2;
+  --success:#16A34A;
+  --success-soft:#ECFDF3;
+  --warn:#D97706;
+  --danger:#DC2626;
+  --danger-soft:#FEF2F2;
+  --danger-border:#FECACA;
+  --radius:12px;
+  --shadow:0 1px 2px rgba(16,24,40,.04);
+  --header-h:56px;
+  --sidebar-w:216px;
+}
+*{box-sizing:border-box}
+html{scroll-padding-top:76px}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+h1,h2,h3,p{margin:0}
+a{color:inherit;text-decoration:none}
+
+/* 统一顶部栏（与控制台完全一致） */
+.app-header{position:fixed;top:0;left:0;right:0;height:var(--header-h);z-index:40;background:var(--surface);border-bottom:1px solid var(--line);padding:0 24px 0 20px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.header-left{display:flex;align-items:center;gap:10px;min-width:0}
+.menu-toggle{display:none;width:34px;height:34px;padding:0;align-items:center;justify-content:center;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--ink-2)}
+.brand-logo{width:30px;height:30px;border-radius:8px;background:var(--primary);color:#fff;display:inline-flex;align-items:center;justify-content:center;flex:none}
+.brand-name{font-size:15.5px;font-weight:700;color:var(--ink);white-space:nowrap}
+.ver-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:6px;background:#F2F4F7;color:#475467;font-size:11.5px;font-weight:600;white-space:nowrap}
+.env-badge{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:6px;background:var(--primary-soft);color:var(--primary);border:1px solid var(--primary-border);font-size:11.5px;font-weight:600;white-space:nowrap}
+.header-right{display:flex;align-items:center;gap:10px}
+.user-chip{display:inline-flex;align-items:center;gap:8px;padding:4px 10px 4px 5px;border-radius:999px;border:1px solid var(--line);background:#fff;font-size:13px;font-weight:500;color:var(--ink-2)}
+.avatar{width:26px;height:26px;border-radius:50%;background:#E0EAFF;color:var(--primary);font-size:12px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
+
+/* 左侧固定导航 */
+.app-shell{display:flex;min-height:100vh;padding-top:var(--header-h)}
+.app-sidebar{position:fixed;top:var(--header-h);left:0;bottom:0;width:var(--sidebar-w);background:var(--surface);border-right:1px solid var(--line);padding:16px 12px;display:flex;flex-direction:column;justify-content:space-between;z-index:30;overflow-y:auto;transition:transform .2s ease}
+.nav-list{display:flex;flex-direction:column;gap:4px}
+.nav-item{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;font-size:13.5px;font-weight:500;color:#475467;transition:background .15s,color .15s;cursor:pointer}
+.nav-item svg{width:17px;height:17px;flex:none;stroke:currentColor}
+.nav-item:hover{background:#F5F7FA;color:var(--ink)}
+.nav-item.active{background:var(--primary-soft);color:var(--primary);font-weight:600}
+.nav-divider{height:1px;background:var(--line);margin:10px 6px}
+.sidebar-foot{padding:12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--line);font-size:12px;color:var(--muted);display:grid;gap:6px}
+.sidebar-foot strong{color:var(--ink-2);font-size:12.5px}
+.sidebar-backdrop{display:none;position:fixed;inset:var(--header-h) 0 0 0;background:rgba(15,23,42,.35);z-index:25}
+.sidebar-backdrop.open{display:block}
+
+/* 主内容容器（保持精确 <main> 标签供 screen-panel 注入） */
+.app-main{margin-left:var(--sidebar-w);flex:1;min-width:0;padding:22px 26px 36px}
+main{max-width:1380px;margin:0 auto}
+
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px}
+.page-title{font-size:22px;font-weight:600;color:var(--ink);line-height:1.25}
+.page-sub{font-size:13px;color:var(--muted);margin-top:4px}
+
+h2{font-size:15.5px;font-weight:600;margin-bottom:10px;color:var(--ink)}
+button,input,textarea,select{font:inherit;border:1px solid var(--line-strong);border-radius:8px;background:#fff;color:var(--ink);padding:7px 12px;transition:border-color .15s,background .15s,box-shadow .15s}
+button{cursor:pointer;font-size:13px;font-weight:500}
+button:hover:not(:disabled){border-color:#B4C0D0;background:#F8FAFC}
+button:disabled{opacity:.55;cursor:not-allowed}
+button.on,.primary{background:var(--primary);color:#fff;border-color:var(--primary)}
+button.on:hover:not(:disabled),.primary:hover:not(:disabled){background:var(--primary-hover);border-color:var(--primary-hover)}
+input:focus,textarea:focus,select:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px rgba(37,99,235,.12)}
+
+.metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:14px;margin-bottom:10px}
+.metric,section{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow)}
+.metric{display:flex;flex-direction:column;justify-content:space-between;min-height:102px}
+.metric b{font-size:26px;line-height:1.2;margin-top:8px;display:block;color:var(--ink);letter-spacing:-.4px}
+.metric.clickable{cursor:pointer;transition:border-color .15s,box-shadow .15s,transform .15s}
+.metric.clickable:hover{border-color:var(--primary);box-shadow:0 6px 16px rgba(37,99,235,.1);transform:translateY(-1px)}
+.metric.clickable b{color:var(--success)}
+.metric.has-fail{border-color:var(--danger-border);background:var(--danger-soft)}
+.metric.has-fail b{color:var(--danger)}
+.metric .sub{display:block;font-size:12px;margin-top:4px;color:var(--primary)}
+.metric.has-fail .sub{color:var(--danger)}
+.muted,small,.metric{color:var(--muted);font-size:13px}
+#meta{margin-bottom:16px;font-size:12.5px}
+
+.layout{display:grid;grid-template-columns:minmax(0,1.06fr) minmax(0,1fr);gap:16px;align-items:start}
+.stack{display:grid;gap:16px;min-width:0}
+.sec-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+.sec-head h2{margin:0}
+.row,#tabs{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+#tabs{margin-bottom:12px}
+#tabs button{padding:5px 10px;font-size:12.5px;border-radius:7px;background:var(--surface-2);border-color:var(--line);color:#475467}
+#tabs button.on{background:var(--primary);border-color:var(--primary);color:#fff}
+textarea,input:not([type=checkbox]){width:100%;margin:6px 0 12px}
+textarea{resize:vertical;min-height:74px}
+label{display:block;margin-top:8px;font-weight:600;font-size:13px;color:var(--ink-2)}
+details{margin:10px 0}
+summary{cursor:pointer;color:var(--primary);font-weight:600;font-size:13px}
+#list{max-height:720px;overflow:auto;padding-right:6px}
+article{border-top:1px solid #EEF2F6;padding:14px 0;overflow-wrap:anywhere}
+article:first-child{border-top:none;padding-top:4px}
+article strong{display:block;margin:5px 0;color:var(--ink)}
+article p{font-size:13px;color:var(--muted);white-space:pre-wrap;margin-bottom:8px}
+article button{padding:4px 10px;font-size:12.5px}
+
+.chip{display:inline-flex;align-items:center;color:var(--primary);background:var(--primary-soft);border:1px solid var(--primary-border);border-radius:6px;font-size:12px;font-weight:600;padding:2px 8px}
+.chip.warn{color:var(--danger);background:var(--danger-soft);border-color:var(--danger-border)}
+.chip.neutral{color:#475467;background:#F2F4F7;border-color:var(--line)}
+
+.replay-box{background:var(--surface-2);border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin:8px 0;display:grid;gap:6px;font-size:13px}
+.replay-box .kv{display:flex;gap:8px;align-items:baseline}
+.replay-box .kv span{flex:0 0 68px;color:var(--muted);font-weight:600;font-size:12px}
+.replay-box .kv div{flex:1;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
+.replay-box .kv.fail div{color:var(--danger);font-weight:600}
+
+#result{background:#F8FBFF;border:1px solid var(--primary-border);border-left:4px solid var(--primary);border-radius:9px;padding:14px 16px;margin-top:14px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13.5px;color:var(--ink)}
+#msg{color:var(--warn);padding-top:10px;font-size:13px}
+.error{color:var(--danger);font-weight:600}
+.switch{font-weight:400;margin-bottom:10px;display:flex;align-items:center;gap:6px;cursor:pointer}
+.manual-step{padding:10px 12px;border-left:3px solid var(--line-strong);border-radius:0 8px 8px 0;margin:10px 0;white-space:pre-wrap;background:var(--surface-2)}
+.manual-step.active{border-color:var(--primary);background:var(--primary-soft)}
+.manual-step img{width:100%;height:auto;display:block;border:1px solid var(--line);border-radius:6px;margin:8px 0;cursor:zoom-in}
+#manualLink:empty{display:none}
+#manualLink{margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+#list .manual-step a{color:var(--primary);font-size:13px}
+#list details summary{cursor:pointer;color:var(--primary)}
+
+@media(max-width:1320px){
+  .metrics{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media(max-width:1024px){
+  .menu-toggle{display:inline-flex}
+  .app-sidebar{transform:translateX(-100%)}
+  .app-sidebar.open{transform:translateX(0)}
+  .app-main{margin-left:0;padding:18px 16px 32px}
+  .layout{grid-template-columns:1fr}
+  #list{max-height:520px}
+}
+@media(max-width:680px){
+  .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ver-badge,.user-chip span{display:none}
+  .app-header{padding:0 12px}
+}
+</style></head><body>
+<header class="app-header">
+  <div class="header-left">
+    <button class="menu-toggle" type="button" aria-label="切换导航" onclick="document.getElementById('appSidebar').classList.toggle('open');document.getElementById('sidebarBackdrop').classList.toggle('open')">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+    </button>
+    <span class="brand-logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="3"/><circle cx="9.5" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.2" fill="currentColor" stroke="none"/><path d="M12 3v3"/></svg>
+    </span>
+    <span class="brand-name">光谱云诊 · AI 客服控制台</span>
+    <span class="ver-badge">企业版</span>
+    <span class="env-badge">本地模拟测试</span>
+  </div>
+  <div class="header-right">
+    <div class="user-chip" title="当前工作区">
+      <span class="avatar">光</span>
+      <span>光谱云诊</span>
+    </div>
+    <button id="btnLogout" type="button" style="display:none;height:30px;padding:0 10px;border-radius:7px;border:1px solid #D0D5DD;background:#fff;color:#344054;font-size:12px;cursor:pointer" onclick="logoutQuality()">退出登录</button>
+  </div>
+</header>
+<div class="sidebar-backdrop" id="sidebarBackdrop" onclick="document.getElementById('appSidebar').classList.remove('open');this.classList.remove('open')"></div>
+<div class="app-shell">
+  <aside class="app-sidebar" id="appSidebar" aria-label="侧边导航">
+    <nav class="nav-list">
+      <a class="nav-item" href="http://127.0.0.1:3000/console">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+        <span>概览</span>
+      </a>
+      <a class="nav-item" href="http://127.0.0.1:3000/console#sessions">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>会话管理</span>
+      </a>
+      <a class="nav-item" href="http://127.0.0.1:3000/console#knowledge">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        <span>知识库</span>
+      </a>
+      <a class="nav-item" href="http://127.0.0.1:3000/console#config">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>机器人配置</span>
+      </a>
+      <div class="nav-divider"></div>
+      <a class="nav-item active" href="/quality" aria-current="page">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+        <span>质量与学习</span>
+      </a>
+      <a class="nav-item" href="http://127.0.0.1:3015/quality/cases">
+        <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+        <span>案例审核台</span>
+      </a>
+    </nav>
+    <div class="sidebar-foot">
+      <strong>模拟测试隔离</strong>
+      <span>当前页面的模拟对话、纠正和回放均仅在本机运行，不会发给真实客户。</span>
+    </div>
+  </aside>
+  <div class="app-main">
+<main><div class="page-head"><div><h1 class="page-title">质量与学习</h1><p class="page-sub">模拟客服对话验证、标准口径纠正、规则核对与离线回放</p></div><div><button class="primary" id="refresh">刷新数据</button></div></div><div id="metrics" class="metrics"></div><div class="muted" id="meta">正在读取本地数据…</div>
+<div class="layout"><div class="stack"><section><div class="sec-head"><h2>模拟客服</h2><div class="row"><button id="stock">新到货</button><button id="inventory">库存差异</button><button id="reset">清空本轮</button></div></div>
+<details id="contrasts"><summary>相似问题对照测试</summary>
+<p class="muted">点选场景带入模拟客服，查看不同条件下的处理方式。</p>
+<div id="examples"></div></details>
+<details id="history"><summary>补充上一轮对话</summary><input id="prev" placeholder="上一轮客户问题"><input id="prior" placeholder="上一轮客服答复"><label class="switch"><input type="checkbox" id="asked"> 上一轮客服正在追问</label></details>
+<details id="simulation" hidden><summary id="turnCount"></summary><div id="turnLog"></div></details>
+<label for="q">客户问题</label><textarea id="q" rows="3" maxlength="2000">店里新到货，怎么增加库存？</textarea>
+<details><summary>添加测试截图（最多两张）</summary><input id="files" type="file" accept="image/png,image/jpeg,image/webp" multiple><small>支持上传完整的页面或报错截图，将发送至当前配置的视觉模型进行识别测试。</small></details>
+<div class="row"><button class="primary" id="test">模拟回复</button><button id="edit">用本轮问题纠正</button></div>
+<div class="row"><button id="continueTurn" disabled>继续下一轮</button><button id="undoTurn" disabled>回退一轮</button></div>
+<small>可连续模拟 20 轮文字对话。仅使用脱敏内容，截图只用于本轮测试。清空本轮会一并清除历史。</small>
+<div id="manualLink"></div><div id="result" aria-live="polite">点击模拟回复，查看回答、追问或转人工原因。</div>
+</section>
+<section id="editor"><h2>审核与纠正</h2><p class="muted">普通问题按完整问法匹配，审核后可直接回复。专项规则下的纠正作为候选，仍需模型复核。新到货口径已锁定。仅录入通用、无隐私的内容。</p>
+<p class="muted" id="scope"></p><label>标准问法<input id="cq" maxlength="180"></label><label>确认后的回复<textarea id="ca" rows="4" maxlength="500"></textarea></label>
+<label class="switch"><input type="checkbox" id="approved"> 已核对正式资料和适用条件，同意此问法生效</label>
+<button class="primary" id="save" disabled>保存并启用</button><div id="msg" role="status" aria-live="polite"></div></section></div>
+<section id="reviewPanel"><h2>复核队列与规则库</h2><nav id="tabs"></nav><input id="filter" placeholder="搜索问题、规则或处理原因"><div id="list"></div></section></div></main>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id), add=(parent,tag,text,cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;parent.append(e);return e};
+const ACTION_NAME={answer:'回答',clarify:'追问',handoff:'转人工',silent:'静默'};
+let data,tab='回放复核',last=null,showResolvedReplay=false;
+async function api(path,body){
+ const r=await fetch('/quality/'+path,body?{method:'POST',headers:{'content-type':'application/json','x-quality':'local'},body:JSON.stringify(body)}:{});
+ const result=await r.json();if(!r.ok)throw Error(result.error||result.message||'操作失败');return result;
+}
+const turns=[];
+function renderTurns(){
+ const active=turns.length>0;
+ $('simulation').hidden=!active;
+ $('turnCount').textContent='已模拟 '+turns.length+' 轮 · 查看上文';
+ $('turnLog').replaceChildren();
+ turns.forEach((t,i)=>{
+   const imgTag = t.vision ? ` [附图:${t.vision.page||t.vision.module}${t.vision.state?'/'+t.vision.state:''}]` : (t.hadImage ? ' [附图]' : '');
+   add($('turnLog'),'p',(i+1)+' · 客户　'+t.question+imgTag);
+   add($('turnLog'),'p',(t.clarification?'追问':'答复')+'　'+t.answer,'muted');
+ });
+ for(const id of ['prev','prior','asked','edit'])$(id).disabled=active;
+ $('continueTurn').disabled=true;$('undoTurn').disabled=!active;
+}
+function invalidateTurn(){
+ last=null;$('continueTurn').disabled=true;
+}
+for(const id of ['q','files','prev','prior','asked'])$(id).addEventListener('input',invalidateTurn);
+function nextTurn(q){
+ invalidateTurn();renderTurns();
+ $('files').value='';$('manualLink').replaceChildren();
+ $('q').value=q;$('result').textContent='等待测试';expectation.textContent='';$('q').focus();
+}
+$('continueTurn').onclick=()=>{
+ if(!last||last.q!==$('q').value||turns.length>=20)return;
+ turns.push({
+   question:last.q.trim()||'[发送了截图]',
+   answer:last.text,
+   clarification:last.action==='追问',
+   workflowIds:last.recordedWorkflows,
+   hadImage:!!last.hadImage,
+   vision:last.vision,
+   pendingTopics:last.pendingTopics,
+ });
+ nextTurn('');
+};
+$('undoTurn').onclick=()=>{
+ const t=turns.pop();
+ if(t)nextTurn(t.question);
+};
+function question(q){turns.length=0;renderTurns();$('manualLink').replaceChildren();expectation.textContent='';$('q').value=q;for(const id of ['prev','prior','files'])$(id).value='';$('asked').checked=false;$('history').open=false;last=null;$('result').textContent='等待测试';$('q').focus()}
+$('stock').onclick=()=>question('店里新到货，怎么增加库存？');$('inventory').onclick=()=>question('库存数量怎么改？');$('reset').onclick=()=>question('');
+const examples=[
+ ['打印机硬件故障','打印机坏了怎么办？','建议联系厂家售后。'],
+ ['打印机状态不明','打印机不管用','先问能否开机、是否有提示。'],
+ ['补充无法开机','无法开机','结合上文判断是打印机故障，建议联系厂家。',{previous:'打印机不管用',prior:'打印机是无法开机，还是点打印没反应？',clarification:true}],
+ ['仅云诊异常','别的软件都可以正常打印，只有光谱云诊打印不了','先确认单据类型、预览和报错。'],
+ ['小票纸张','打印收费单怎么换纸张规格','查看收费单的打印机和纸张规格设置。'],
+ ['新到货','药房刚到了一批新药要怎样增加库存','采购入库。'],
+ ['账实不符','已有库存和实际数量不一致怎么办','先核对采购入库记录，再按范围盘点。'],
+ ['药师帮订单','药师帮订单怎么一键入库','核对药师帮绑定和订单同步。']
+];
+const choices=add($('examples'),'div','','row');
+const expectation=add($('examples'),'p','','muted');
+for(const [name,question,expected,context] of examples){
+ add(choices,'button',name).onclick=()=>{
+  restore({question,context});
+  expectation.textContent='预期处理 · '+expected;
+ };
+}
+function approve(){ $('approved').checked=false;$('save').disabled=true;$('msg').textContent='' }
+$('cq').oninput=$('ca').oninput=approve;$('approved').onchange=()=>{$('save').disabled=!$('approved').checked};
+let scope;
+function historyFields(){
+ const previous=$('prev').value.trim(),prior=$('prior').value.trim();
+ return previous&&prior?{previous,prior,clarification:$('asked').checked}:undefined;
+}
+function restore(v){
+ question(v.question);
+ if(v.context){
+  $('history').open=true;$('prev').value=v.context.previous;$('prior').value=v.context.prior;
+  $('asked').checked=v.context.clarification;
+ }else if(v.second){$('history').open=true;$('result').textContent='旧报告缺少上文，请先补齐。'}
+}
+function edit(q,a,c){
+ if(c&&!(data?.correctionVersion>=3))return alert('服务尚未加载多轮纠正功能，请更新服务后再操作。');
+ scope=c;$('scope').textContent=c?'仅适用于该上文 · '+c.previous+' → '+c.prior:'单轮完整问法';
+ approve();$('cq').value=q;$('ca').value=a||'';$('ca').focus()}
+$('edit').onclick=()=>{
+ if(($('prev').value||$('prior').value)&&!historyFields())return alert('请补齐上轮问题和回复');
+ edit($('q').value,last?.q===$('q').value&&last?.action==='回答'?last.text:'',historyFields());
+};
+function rows(t){
+ if(t==='长对话评测')return data.longEval?.scenarios||[];
+ if(t==='业务剧本')return data.correctionVersion>=3?data.playbooks||[]:[];
+ if(t==='图文手册')return data.manual||[];
+ if(t==='业务规则')return data.rules;
+ if(t==='已审核')return data.corrections;
+ if(t==='转人工聚类')return data.handoffClusters||[];
+ if(t==='回放复核'&&showResolvedReplay&&data.replay?.failed)return data.replay.failed;
+ return data.queue.filter(r=>r.group===t);
+}
+function showBook(book){
+ const panel=$('list');panel.replaceChildren();
+ add(panel,'h2',book.id?'编辑剧本':'新建剧本');
+ add(panel,'p','多组用逗号分隔，组内任选词用 | 分隔。内置规则优先。','muted');
+ const fields={};
+ for(const [k,label] of Object.entries({id:'名称',matchAll:'必须同时满足的词组',exclude:'排除词组',title:'正式资料完整标题',source:'来源文件（选填）',evidence:'正文证据词',boundary:'业务适用范围',ask:'追问话术（选填）'})){
+  const input=add(add(panel,'label',label),'input','');fields[k]=input;
+  input.value=Array.isArray(book[k])?book[k].join('，'):book[k]||'';
+  if(k==='id'&&book.id)input.readOnly=true;
+ }
+ const sample=add(add(panel,'label','测试问法（可分别输入正例与反例）'),'input','');
+ const out=add(panel,'p','','muted'),actions=add(panel,'div','','row');
+ for(const [label,enabled] of [['预览匹配',null],['保存并启用',true],['保存为停用',false]]){
+  add(actions,'button',label).onclick=async()=>{
+   const row=Object.fromEntries(Object.entries(fields).map(([k,input])=>[k,input.value.trim()]));
+   for(const k of ['matchAll','exclude'])row[k]=row[k].split(/[,，]/).map(s=>s.trim()).filter(Boolean);
+   row.enabled=enabled??false;
+   try{
+    if(enabled===null){
+     const r=await api('preview',{row,sample:sample.value});
+     out.textContent=[r.matched?'匹配':'未匹配',r.ready?'正式依据已找到':'缺少正式依据','同时命中 '+(r.conflicts.join('、')||'无')].join(' · ');return;
+    }
+    if(!book.id&&data.playbooks.some(b=>b.id===row.id))throw Error('名称已存在，请从列表编辑');
+    await api('playbook',row);await refresh();
+   }catch(e){out.textContent=e.message}
+  };
+ }
+ add(actions,'button','返回').onclick=render;
+}
+let focusStep=null;
+function drawManual(card,v){
+ const count=v.steps.reduce((n,step)=>n+step.images.length,0);
+ add(card,'span',v.module+' · '+count+' 张图','chip');
+ add(card,'strong',v.title);
+ const box=add(card,'details','');
+ add(box,'summary','查看操作说明与截图');
+ box.ontoggle=()=>{
+  if(!box.open||box.children.length>1)return;
+  v.steps.forEach((step,i)=>{
+   const selected=focusStep?.id===v.id&&focusStep.step===i;
+   const block=add(box,'div','','manual-step'+(selected?' active':''));
+   add(block,'small','图文组 '+(i+1)+(selected?' · 当前问题相关':''));
+   add(block,'p',step.text);
+   for(const [j,url] of step.images.entries()){
+    const link=add(block,'a','打开原图 '+(j+1)+' ↗');
+    link.href=url;link.target='_blank';link.rel='noopener noreferrer';
+    const img=add(link,'img','');img.alt=v.title+' 第'+(i+1)+'组图'+(j+1);
+    img.loading='lazy';img.onload=()=>{if(box.open&&focusStep?.id===v.id)box.querySelector('.active')?.scrollIntoView({block:'nearest'})};img.src=url;
+   }
+   if(selected)requestAnimationFrame(()=>block.scrollIntoView({block:'start'}));
+  });
+ };
+ if(focusStep?.id===v.id)box.open=true;
+}
+function render(){
+ $('tabs').replaceChildren();$('list').replaceChildren();
+ for(const t of ['待处理','转人工聚类','人工回复','AI 回复','回放复核','长对话评测','学习复测','图文手册','业务规则','业务剧本','已审核']){
+  if(t==='图文手册'&&!data.manual)continue;
+  add($('tabs'),'button',t+' '+rows(t).length,t===tab?'on':'').onclick=()=>{focusStep=null;tab=t;$('filter').value='';render()}
+ }
+ if(tab==='回放复核'&&data.replay){
+  const failedTotal=data.replay.failed?data.replay.failed.length:(data.replay.total-data.replay.pass);
+  const bar=add($('list'),'div','','row');
+  bar.style.marginBottom='10px';
+  add(bar,'span','上次离线回放（'+(data.replay.model||'本地模型')+'）：通过 '+data.replay.pass+' / '+data.replay.total+'，未通过 '+failedTotal+' 条'+(data.resolvedReplayCount?'（其中 '+data.resolvedReplayCount+' 条已通过「已审核」纠正）':''),'muted');
+  if(data.resolvedReplayCount&&data.replay.failed?.length){
+   const toggle=add(bar,'button',showResolvedReplay?'仅看未纠正 ('+(failedTotal-data.resolvedReplayCount)+')':'显示全部未通过 ('+failedTotal+')');
+   toggle.onclick=()=>{showResolvedReplay=!showResolvedReplay;render()};
+  }
+ } else if(tab==='回放复核'&&data.resolvedReplayCount){
+  add($('list'),'p','已隐藏 '+data.resolvedReplayCount+' 条已纠正的问题，可在「已审核」查看。停用纠正后会重新列出。','muted');
+ }
+ if(tab==='长对话评测'){
+  const le=data.longEval;
+  if(!le){
+   add($('list'),'p','暂无长对话评测报告，请在本地运行 npm run eval:long 生成多轮准确率评估报告。','muted');
+  }else{
+   const diffTxt=le.diff?` · 较上次 ${le.diff.deltaCheckpoints>=0?'+':''}${le.diff.deltaCheckpoints} 个检查点`:'';
+   add($('list'),'p',`模型：${le.model} · 场景通过 ${le.passedScenarios}/${le.totalScenarios} (${le.scenarioPassRate}%) · 检查点通过 ${le.passedCheckpoints}/${le.totalCheckpoints} (${le.checkpointPassRate}%) · P50 ${le.medianMs}ms / P95 ${le.p95Ms}ms${diffTxt}`,'muted');
+   const dimRow=add($('list'),'div','','row');dimRow.style.marginBottom='10px';
+   for(const d of le.dimensions||[]){
+    add(dimRow,'span',`${d.label} ${d.passed}/${d.total} (${d.rate}%)`,d.ok?'chip':'chip warn');
+   }
+  }
+ }
+ if(tab==='学习复测'){
+  const c=data.comparison,e=c?.extended;
+  add($('list'),'p',c?'固定样本通过数 · 正式资料 '+c.baseline+'，加入审核知识 '+c.learning+(e?'。扩展样本 '+e.total+' 条，分别通过 '+e.baseline+'、'+e.learning+' 条。':'')+' 以下显示上次对照实验中加入审核知识后仍未通过的样本，重新回放后更新。':'暂无对照报告，请使用新版服务并运行 npm run replay:extended。','muted');
+ }
+ if(tab==='业务剧本'&&data.correctionVersion>=3)add($('list'),'button','新建业务剧本').onclick=()=>showBook({});
+ if(tab==='图文手册')add($('list'),'p','按原文顺序分组，点击章节展开。截图可能含示例信息，仅限本机核对，请勿直接转发。','muted');
+ if(tab==='图文手册'&&focusStep)add($('list'),'button','返回全部章节').onclick=()=>{focusStep=null;render()};
+ const query=$('filter').value.trim();
+ const items=rows(tab).filter(v=>tab==='图文手册'?
+  (!focusStep||focusStep.id===v.id)&&query.toLowerCase().split(/\s+/).every(k=>[v.module,v.title,...v.steps.map(x=>x.text)].join(' ').toLowerCase().includes(k)):
+  JSON.stringify(v).includes(query));
+ if(!items.length)add($('list'),'p','当前没有匹配记录。','muted');
+ for(const v of items){
+  const card=add($('list'),'article','');
+  if(tab==='图文手册'){drawManual(card,v);continue}
+  if(tab==='长对话评测'){
+   const tags=add(card,'div','','row');
+   add(tags,'span',v.passed?'通过':'未通过',v.passed?'chip':'chip warn');
+   add(tags,'span',v.category,'chip neutral');
+   add(tags,'span',`检查点 ${v.passedTurns}/${v.checkedTurns} · ${v.totalMs} ms`,'chip neutral');
+   add(card,'strong',v.title);
+   const box=add(card,'details','');
+   if(!v.passed)box.open=true;
+   add(box,'summary','查看逐轮轨迹（共 '+(v.turns?.length||0)+' 轮）');
+   for(const tr of v.turns||[]){
+    const line=add(box,'div','','replay-box');
+    const head=`第 ${tr.turnIndex} 轮${tr.hadImage?' [附图]':''}${tr.elapsedMs?' [间隔 '+Math.round(tr.elapsedMs/60000)+' 分钟]':''} · 实际: ${ACTION_NAME[tr.actualAction]||tr.actualAction}`+(tr.expectedAction?' / 预期: '+tr.expectedAction.map(a=>ACTION_NAME[a]||a).join('/'):'')+(tr.passed===false?' · 未通过':tr.passed===true?' · 通过':'');
+    add(line,'strong',head);
+    add(line,'p','客户：'+(tr.userText||'[仅图片]'));
+    add(line,'p','输出：'+(tr.replyOrReason||''),'muted');
+    if(tr.failReason)add(line,'p','失败原因：'+tr.failReason,'error');
+    if(tr.diagnosisSnapshot){
+     const s=tr.diagnosisSnapshot;
+     const parts=[s.goal&&'目标='+s.goal,s.page&&'页面='+s.page,s.terminal&&'终端='+s.terminal,s.orderOpened&&'已开原单',s.orderStatus&&'状态='+s.orderStatus,s.progress&&'进度='+s.progress].filter(Boolean);
+     if(parts.length)add(line,'small','状态槽：'+parts.join(' | '));
+    }
+   }
+   const actions=add(card,'div','','row');
+   add(actions,'button','首轮带入模拟台').onclick=()=>{if(v.turns?.[0])question(v.turns[0].userText)};
+   continue;
+  }
+  if(tab==='业务剧本'){
+   add(card,'strong',v.id+(v.enabled?' · 已启用':' · 已停用'));add(card,'p',v.boundary);
+   add(card,'button','编辑与预览').onclick=()=>showBook(v);continue;
+  }
+  if(tab==='业务规则'){add(card,'span',(v.origin||'内置')+' · '+(v.ready?'已找到依据':'依据缺失'),v.ready?'chip':'error');add(card,'strong',v.id);add(card,'p',v.boundary);add(card,'small',v.title);continue}
+  if(tab==='转人工聚类'){
+   add(card,'span',v.count+' 次（'+v.ratio+'%）','chip');
+   add(card,'strong',v.category);
+   for(const s of v.samples||[]){
+    add(card,'p','• '+s.question+'\n  '+(s.summary||s.reason));
+    const actions=add(card,'div','','row');
+    add(actions,'button','带入测试').onclick=()=>question(s.question);
+    add(actions,'button','纠正').onclick=()=>edit(s.question,'');
+   }
+   continue;
+  }
+  if(tab==='回放复核'&&v.failReason){
+   const tags=add(card,'div','','row');
+   if(v.index)add(tags,'span','第 '+v.index+' 题 · '+(v.key||''),'chip neutral');
+   add(tags,'span','预期：'+(ACTION_NAME[v.expected]||v.expected)+' → 实际：'+(ACTION_NAME[v.actualAction]||v.actualAction),'chip warn');
+   if(typeof v.ms==='number')add(tags,'span',v.ms+' ms','chip neutral');
+   if(v.resolved)add(tags,'span','已通过审核纠正','chip');
+   if(v.context)add(card,'p','上文 · '+v.context.previous+' → '+v.context.prior,'muted');
+   else if(v.second)add(card,'p','第二轮追问样本（缺少上文时需手动补充）','muted');
+   add(card,'strong',v.question);
+   const box=add(card,'div','','replay-box');
+   const addKv=(label,val,cls='')=>{
+    if(!val)return;
+    const row=add(box,'div','','kv'+(cls?' '+cls:''));
+    add(row,'span',label);add(row,'div',val);
+   };
+   addKv('未通过原因',v.failReason,'fail');
+   addKv('参考要点',v.reference);
+   addKv('实际输出',v.actualText||'（空）');
+   if(v.sources?.length)addKv('命中来源',v.sources.join('\n'));
+   const actions=add(card,'div','','row');
+   add(actions,'button','带入测试').onclick=()=>restore(v);
+   add(actions,'button','去纠正').onclick=()=>v.second&&!v.context?restore(v):edit(v.question,'',v.context);
+   continue;
+  }
+  if(tab==='已审核')add(card,'span',v.enabled?'已启用 · '+(v.status||'待复测'):'已停用','chip');
+  if(v.context)add(card,'p','上文 · '+v.context.previous+' → '+v.context.prior,'muted');
+  add(card,'strong',v.question);add(card,'p',[v.summary||v.reason,v.answer].filter(Boolean).join('\n'));
+  const actions=add(card,'div','','row');add(actions,'button','带入测试').onclick=()=>restore(v);
+  add(actions,'button',tab==='人工回复'?'审核采纳':'纠正').onclick=()=>v.second&&!v.context?restore(v):edit(v.question,v.answer,v.context);
+  if(tab==='已审核'&&v.enabled)add(actions,'button','复测').onclick=async()=>{restore(v);await $('test').onclick();await refresh()};
+  if(tab==='已审核'&&v.enabled)add(actions,'button','停用').onclick=async()=>{try{await api('correct',{...v,enabled:false});await refresh()}catch(e){alert(e.message)}};
+ }
+}
+$('filter').oninput=()=>{focusStep=null;render()};
+for(const id of ['q','prev','prior','asked'])$(id).addEventListener('input',()=>expectation.textContent='');
+async function refresh(){
+ try{data=await api('data');const q=data.quality,n=q.answer+q.clarify+q.handoff;
+ // 兼容仍在运行的旧版服务，匹配方式与 correctionKey 一致。
+ if(data.resolvedReplayCount===undefined){
+   const key=q=>q.trim().replace(/[？?。！!]+$/,'').trim();
+   const enabled=new Set(data.corrections.filter(c=>c.enabled).map(c=>key(c.question)));
+   const total=data.queue.length;
+   data.queue=data.queue.filter(r=>r.group!=='回放复核'||!enabled.has(key(r.question)));
+   data.resolvedReplayCount=total-data.queue.length;
+ }
+ $('metrics').replaceChildren();
+ for(const [k,v] of [['本次回答',q.answer],['本次追问',q.clarify],['转人工占比',n?(q.handoff/n*100).toFixed(1)+'%':'—'],['平均决策耗时',n?Math.round(q.totalMs/n)+' ms':'—'],['最近回放通过',data.replay?data.replay.pass+' / '+data.replay.total:'—'],['长对话检查点',data.longEval?data.longEval.passedCheckpoints+' / '+data.longEval.totalCheckpoints:'—']]){
+  const isReplay=k==='最近回放通过'&&data.replay;
+  const isLong=k==='长对话检查点'&&data.longEval;
+  const failCount=isReplay?(data.replay.total-data.replay.pass):isLong?(data.longEval.totalCheckpoints-data.longEval.passedCheckpoints):0;
+  const card=add($('metrics'),'div',k,'metric'+((isReplay||isLong)?' clickable'+(failCount>0?' has-fail':''):''));
+  add(card,'b',String(v));
+  if(isReplay||isLong){
+   add(card,'span',failCount>0?'点击查看 '+failCount+' 项未通过详情 ↗':'全部通过 · 点击查看','sub');
+   card.title=isLong?'查看长对话评测报告':'查看回放复核';
+   card.onclick=()=>{
+    tab=isLong?'长对话评测':'回放复核';
+    if(isReplay&&failCount>0)showResolvedReplay=true;
+    focusStep=null;
+    $('filter').value='';
+    render();
+    $('reviewPanel')?.scrollIntoView({behavior:'smooth',block:'start'});
+   };
+  }
+ }
+ $('meta').textContent='前四项统计本进程已复核的网页端决策，含演练，不含模拟测试。回放采用上次离线结果。';
+ if(data.correctionVersion<3)add($('meta'),'p','当前进程仍为旧版，多轮纠正和剧本预览需新版服务。','error');
+ if(!data.correctionVersion && location.hostname==='127.0.0.1' && location.port==='3011'){
+   const tip=add($('meta'),'p','当前为旧版服务。','error');
+   add(tip,'a','打开已修复的质量与学习控制台').href='http://127.0.0.1:3012/quality';
+ }
+ render()
+ }catch(e){$('meta').textContent=e.message}
+}
+$('refresh').onclick=refresh;
+if(location.hash==='#manual')tab='图文手册';
+$('save').onclick=async()=>{if(!$('approved').checked)return;
+ const body={context:scope,question:$('cq').value,answer:$('ca').value,enabled:true};
+ for(const id of ['cq','ca','approved','save'])$(id).disabled=true;
+ $('msg').textContent='正在保存并重载知识库…';
+ try{await api('correct',body);$('approved').checked=false;$('msg').textContent='已保存，本进程已重载。其他运行中的坐席需热重载知识库。';tab='已审核';$('filter').value='';await refresh();
+ restore(body);$('msg').textContent='已启用，正在模拟复测…';await $('test').onclick();await refresh();
+ $('msg').textContent=last?.action==='回答'&&last.text===body.answer?'已启用 · 复测通过，回复与审核内容一致':'已启用 · 复测结果需核对，请查看模拟回复'}catch(e){$('msg').textContent=e.message}
+ finally{for(const id of ['cq','ca','approved'])$(id).disabled=false;$('save').disabled=!$('approved').checked}
+};
+$('test').onclick=async()=>{
+ invalidateTurn();
+ const snapshot=JSON.stringify([turns,$('prev').value,$('prior').value,$('asked').checked]);
+ $('manualLink').replaceChildren();const q=$('q').value;$('test').disabled=true;$('result').textContent='正在分析…';
+ try{const files=[...$('files').files];if(files.length>2||files.reduce((n,f)=>n+f.size,0)>3600000)throw Error('请选择最多两张图片，合计不超过 3.6 MB');
+ const images=await Promise.all(files.map(file=>new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(file)})));
+ const r=await api('test',{text:q,images,turns,previous:$('prev').value,reply:$('prior').value,clarification:$('asked').checked});
+ if(q!==$('q').value||snapshot!==JSON.stringify([turns,$('prev').value,$('prior').value,$('asked').checked]))return;
+ $('continueTurn').disabled=turns.length>=20 || !['回答','追问'].includes(r.action);
+ const chapter=r.manual&&data?.manual?.find(s=>s.id===r.manual.id);
+ if(r.guideScope)add($('manualLink'),'span','已应用审核规则 · '+r.guideScope);
+ if(r.replyImageCount)add($('manualLink'),'span','预计随回复发送 '+r.replyImageCount+' 张操作截图');
+ if(r.replyPreviews?.length){
+  const preview=add($('manualLink'),'details','');
+  add(preview,'summary','核对本次回复的截图');
+  r.replyPreviews.forEach((src,i)=>{
+   const img=add(preview,'img','');img.alt='回复截图 '+(i+1);img.loading='lazy';img.style.width='100%';img.src=src;
+  });
+ }
+ if(chapter)add($('manualLink'),'button','查看图文手册 · '+chapter.title).onclick=()=>{
+  tab='图文手册';focusStep=r.manual;$('filter').value='';render();
+ };
+ last={q,...r};$('result').textContent=[r.action+'　'+r.ms+' ms',r.action==='转人工'?'内部转接原因　'+r.text:r.text,r.vision?'视觉识别　'+[r.vision.page||r.vision.module,r.vision.terminal,r.vision.state,r.vision.visibleActions?.length?'按钮:'+r.vision.visibleActions.join('/'):'',r.vision.errorText?'报错:'+r.vision.errorText:''].filter(Boolean).join(' | '):'',r.handoffReply?'发给客户的话术　'+r.handoffReply:'',r.handoffSummary?'交接摘要　'+r.handoffSummary:'',r.rules?.length?'匹配规则　'+r.rules.join('、'):'',...(r.sources||[]).map(s=>'依据　'+s)].filter(Boolean).join('\n\n')
+ }catch(e){$('result').textContent=e.message}finally{$('test').disabled=false}
+};
+if(location.hash==='#visit'){
+  const visit='已经接诊的患者如何删除';
+  question(visit);
+  tab='已审核';
+}
+async function logoutQuality(){
+  if(!confirm('确认退出控制台登录？'))return;
+  try{await fetch('/api/auth/logout',{method:'POST'})}finally{location.href='/login'}
+}
+fetch('/api/auth/status').then(r=>r.ok?r.json():null).then(d=>{
+  if(d&&d.authEnabled){const b=document.getElementById('btnLogout');if(b)b.style.display='';}
+}).catch(()=>{});
+refresh();
+</script></body></html>

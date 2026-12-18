@@ -1,0 +1,414 @@
+import {caseDeskService} from '../learning/deskService.js';
+import {screenRoutes} from './screenRoutes.js';
+import type {FastifyInstance} from 'fastify';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {manualRoutes} from '../kb/manualRoutes.js';
+import {matchedManual,publicSection,stepIndex} from '../kb/manual.js';
+import type {RpaRuntimeController} from './runtimeState.js';
+import {ReplyOrchestrator} from '../ai/orchestrator.js';
+import {AiReplyGenerator} from '../ai/llm.js';
+import {OpenAiVisionAnalyzer,pages as visionPages,terminals as visionTerminals,type VisionAnalysis} from '../ai/vision.js';
+import {InMemorySessionStore,type PendingTopic} from '../store/memoryStore.js';
+import type {LongEvalReport} from '../evaluation/longDialogMetrics.js';
+import {getAllWorkflows,workflows,workflowHit,planWorkflow} from '../domain/workflows.js';
+import {compilePlaybook,loadPlaybooks,savePlaybook,validatePlaybook,type SopPlaybookRecord} from '../domain/sopPlaybooks.js';
+import {reviewKey,type Exchange,loadCorrections,saveCorrection,type Correction} from '../kb/corrections.js';
+import {summarize,type Result} from '../evaluation/replayMetrics.js';
+
+export function pendingReview<T extends {group:string;question:string;context?:Exchange;second?:boolean}>(queue:T[], corrections:Correction[]){
+  const enabled=new Set(corrections.filter(c=>c.enabled).map(c=>reviewKey(c.question,c.context)));
+  return queue.filter(r=>r.group!=='回放复核'||(r.second&&!r.context)||!enabled.has(reviewKey(r.question,r.context)));
+}
+
+export interface HandoffCluster {
+  category: string;
+  count: number;
+  ratio: number;
+  samples: Array<{ question: string; reason: string; summary?: string }>;
+}
+
+export function classifyHandoffReason(reason: string): string {
+  const r = reason || '';
+  if (/疑似系统Bug|视觉分析失败|大模型生成回复异常/.test(r)) return '疑似系统Bug或模型异常';
+  if (/命中转人工|高风险|用药|投诉/.test(r)) return '合规/高风险拦截';
+  if (/答复复核未通过/.test(r)) return '答复复核未通过';
+  if (/知识库未检索到|超出知识库范围|未找到已核对/.test(r)) return '知识库未覆盖';
+  if (/追问后|缺少进一步排查|无法核实截图/.test(r)) return '追问后信息仍不足';
+  if (/后台|处理进度|拍单识别|打印方向|报损纠错|业务分析/.test(r)) return '需后台核查/业务边界转人工';
+  if (/真人坐席|人工接管/.test(r)) return '人工主动接管';
+  return '其他转人工';
+}
+
+export function clusterHandoffs(
+  items: Array<{ question: string; reason: string; summary?: string }>,
+): HandoffCluster[] {
+  const total = items.length;
+  if (!total) return [];
+  const groups = new Map<string, Array<{ question: string; reason: string; summary?: string }>>();
+  for (const item of items) {
+    const cat = classifyHandoffReason(item.reason);
+    const list = groups.get(cat) ?? [];
+    list.push(item);
+    groups.set(cat, list);
+  }
+  return [...groups.entries()]
+    .map(([category, list]) => ({
+      category,
+      count: list.length,
+      ratio: Number(((list.length / total) * 100).toFixed(1)),
+      samples: list.slice(0, 5),
+    }))
+    .sort((a, b) => b.count - a.count);
+}
+
+export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntimeController;localScreens?:boolean;screenReviewDir?:string;startDesk?:boolean}){
+  const {runtime}=opts;
+  const config=runtime.getSettings();
+  const generator=new AiReplyGenerator(config.ai);
+  const vision=new OpenAiVisionAnalyzer(config.vision);
+  const allowRemote = Boolean(config.console?.allowRemote);
+  const enableCaseDesk = config.console?.enableCaseDesk ?? true;
+
+  app.addHook('onRequest',async(req,reply)=>{
+    const isDeskProxy = (req.url || '').startsWith('/desk');
+    if(!allowRemote && (
+      !['::1','127.0.0.1','::ffff:127.0.0.1'].includes(req.ip) ||
+      !/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(req.headers.host??'')
+    )){
+      return reply.code(403).send({error:'仅允许本机控制台访问'});
+    }
+    if(!isDeskProxy && req.method==='POST' && req.headers['x-quality']!=='local'){
+      return reply.code(403).send({error:'仅允许本机控制台访问'});
+    }
+    reply.header('Cache-Control','no-store');
+  });
+  if(opts.localScreens)screenRoutes(app,runtime,opts.screenReviewDir);
+  const desk=caseDeskService(config.kb.dir);
+  app.addHook('onClose',async()=>desk.close());
+  if(opts.startDesk && enableCaseDesk)app.addHook('onListen',async()=>{
+    void desk.ensure().then(url=>console.log('案例审核台已就绪',url))
+      .catch(e=>console.warn('案例审核台未启动，点击入口可重试',e.message));
+  });
+  app.get('/quality/desk',async(_,reply)=>{
+    if(!enableCaseDesk){
+      return reply.code(503).type('text/html; charset=utf-8').send(
+        '<h2>案例审核台未在此节点启用</h2><p>当前云端实例已通过 <code>ENABLE_CASE_DESK=false</code> 关闭独立审核台进程以节省内存。历史案例复核建议在本地执行，或将环境变量改为 <code>ENABLE_CASE_DESK=true</code> 后重启。</p><a href="/quality">返回质量与学习</a>');
+    }
+    try{
+      const targetUrl = await desk.ensure();
+      if(allowRemote) return reply.redirect('/desk/quality/cases');
+      return reply.redirect(targetUrl);
+    }catch{
+      return reply.code(503).type('text/html; charset=utf-8').send(
+        '<h2>案例审核台暂时无法启动</h2><p>请检查审核台端口、七鱼历史导出和知识库。控制台其他功能可继续使用。</p><a href="/quality/desk">重新启动审核台</a>　<a href="/quality">返回质量与学习</a>');
+    }
+  });
+  app.all('/desk/*',async(req,reply)=>{
+    if(!enableCaseDesk){
+      return reply.code(503).send({error:'案例审核台未在此节点启用'});
+    }
+    let deskOrigin: string;
+    try{
+      deskOrigin = new URL(await desk.ensure()).origin;
+    }catch{
+      return reply.code(503).send({error:'案例审核台暂时无法启动'});
+    }
+    const suffix = (req.url || '/desk/quality/cases').replace(/^\/desk/, '') || '/quality/cases';
+    const upstreamHeaders: Record<string, string> = {};
+    if(req.headers['x-review-token']) upstreamHeaders['x-review-token'] = String(req.headers['x-review-token']);
+    if(req.headers['content-type']) upstreamHeaders['content-type'] = String(req.headers['content-type']);
+    const upstream = await fetch(deskOrigin + suffix, {
+      method: req.method,
+      headers: upstreamHeaders,
+      body: req.method === 'GET' || req.method === 'HEAD' ? undefined : JSON.stringify(req.body ?? {}),
+      redirect: 'manual',
+    });
+    const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+    reply.code(upstream.status).type(contentType);
+    if(contentType.includes('text/html')){
+      const html = (await upstream.text())
+        .replaceAll('http://127.0.0.1:3000/console', '/console')
+        .replaceAll('http://127.0.0.1:3000/quality', '/quality')
+        .replaceAll("fetch('/version')", "fetch('/desk/version')")
+        .replaceAll("fetch('/review'", "fetch('/desk/review'")
+        .replaceAll("fetch(url,{", "fetch((url.startsWith('/')&&!url.startsWith('/desk/')?'/desk'+url:url),{");
+      return reply.send(html);
+    }
+    return reply.send(Buffer.from(await upstream.arrayBuffer()));
+  });
+  app.get('/quality',async(_,reply)=>{
+    let page=await fs.readFile('src/rpa/quality.html','utf8');
+    page=page.replace('http://127.0.0.1:3015/quality/cases','/quality/desk');
+    if(opts.startDesk || allowRemote){
+      page=page.replaceAll('http://127.0.0.1:3000/console','/console');
+    }
+    if(opts.localScreens){
+      const [panel,script]=await Promise.all(['screen-panel.html','screen-panel.js'].map(name=>fs.readFile('src/rpa/'+name,'utf8')));
+      page=page.replace('<main>',()=>'<main>'+panel).replace('</body>',()=>'<script>'+script+'</script></body>');
+    }
+    return reply.type('text/html; charset=utf-8').send(page);
+  });
+  manualRoutes(app,()=>runtime.getKbRetriever()?.guides.sections??[]);
+  app.get('/quality/cases',async(_,reply)=>{
+    const page=await fs.readFile('drafts/光谱云诊案例复核.html','utf8').catch(()=>null);
+    return page?reply.header('Content-Security-Policy',"sandbox allow-scripts allow-downloads; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'").type('text/html; charset=utf-8').send(page):reply.code(404).send('请先运行 npm run cases:extract');
+  });
+  // 复测状态只对应本进程、当前知识库和当前纠正版本。
+  const checksByQuestion=new WeakMap<object,Map<string,{answer:string;passed:boolean}>>();
+  app.get('/quality/data',async()=>{
+    const index=runtime.getKbRetriever();
+    const {sessions,quality}=runtime.getSnapshot();
+    const queue:{context?:Exchange;second?:boolean;key?:string;index?:number;expected?:string;actualAction?:string;failReason?:string;reference?:string;actualText?:string;sources?:string[];ms?:number;resolved?:boolean;question:string;answer:string;reason:string;summary?:string;group:string}[]=[];
+    const handoffItems: Array<{ question: string; reason: string; summary?: string }> = [];
+    for(const s of sessions){
+      let question='';
+      if(s.status==='human' && s.lastVisitorText){
+        const reason=s.handoffReason||'人工接管';
+        queue.push({question:s.lastVisitorText,answer:'',reason,summary:s.handoffSummary,group:'待处理'});
+        handoffItems.push({question:s.lastVisitorText,reason,summary:s.handoffSummary});
+      }
+      for(const m of s.messages) {
+        if(m.role==='visitor')question=m.text;
+        if(question && (m.role==='staff'||m.role==='ai')){
+          queue.push({question,answer:m.text,reason:m.role==='staff'?'需要核对上下文及个人信息':'可复测或纠正',group:m.role==='staff'?'人工回复':'AI 回复'});
+        }
+      }
+    }
+    let replay:
+      | {
+          pass: number;
+          total: number;
+          median: number;
+          p95: number;
+          model?: string;
+          runId?: number;
+          failed: Array<{
+            index: number;
+            key: string;
+            second: boolean;
+            context?: Exchange;
+            question: string;
+            expected: string;
+            actualAction: string;
+            failReason: string;
+            reference: string;
+            actualText: string;
+            sources: string[];
+            ms: number;
+            resolved: boolean;
+          }>;
+        }
+      | undefined;
+    try{
+      const run=JSON.parse(await fs.readFile('drafts/replay-run.json','utf8'));
+      const {scores,pass,median,p95}=summarize(run.results);
+      const failed: NonNullable<typeof replay>['failed'] = [];
+      run.results.forEach((r:Result&{question:string;reference:string;second:boolean;sources?:string[]}&Partial<Exchange>,i:number)=>{
+        const context=r.second&&r.previous&&r.prior?{previous:r.previous,prior:r.prior,clarification:!!r.clarification}:undefined;
+        if(!scores[i].pass){
+          const failReason=scores[i].failReason||'未通过判定';
+          const detail={
+            index:i+1,
+            key:r.key,
+            second:Boolean(r.second),
+            context,
+            question:r.question,
+            expected:scores[i].expected,
+            actualAction:scores[i].action,
+            failReason,
+            reference:r.reference||'',
+            actualText:r.text||'',
+            sources:Array.isArray(r.sources)?r.sources:[],
+            ms:r.ms,
+            resolved:false,
+          };
+          failed.push(detail);
+          queue.push({
+            ...detail,
+            answer:'',
+            reason:(r.second&&!context?'第二轮，需补充上下文。':'')+r.reference+' · '+r.text,
+            group:'回放复核',
+          });
+        }
+        if(r.action==='handoff')handoffItems.push({question:r.question,reason:r.text});
+      });
+      replay={pass,total:scores.length,median,p95,model:run.model,runId:run.runId,failed};
+    }catch{ /* 尚未执行完整回放 */ }
+    let comparison;
+    try{
+      const [report,learning,extra]=await Promise.all(['replay-comparison','replay-learning','challenge-learning'].map(
+        name=>fs.readFile('drafts/'+name+'.json','utf8').then(text=>JSON.parse(text)).catch(()=>undefined)));
+      if(report&&learning&&report.runId===learning.runId&&(!report.extended||report.runId===extra?.runId)){
+        comparison={baseline:report.baseline,learning:report.learning,extended:report.extended};
+        const checks=[...report.changes,...(report.extended?.changes??[])];
+        for(const item of checks.filter(x=>!x.learning)){
+          const r=(item.module?extra:learning)?.results?.find((v:Result)=>v.key===item.key);
+          if(!r)continue;
+          const context=r.second&&r.previous&&r.prior?{previous:r.previous,prior:r.prior,clarification:!!r.clarification}:undefined;
+          queue.push({key:r.key,second:r.second,context,question:r.question,answer:'',group:'学习复测',
+            reason:(item.baseline?'加入审核知识后未通过':'两组均未通过')+' · '+r.reference+' · '+r.expected+' → '+r.action+' · '+r.text});
+        }
+      }
+    }catch{ /* 对照报告可选 */ }
+    const lockedIds=new Set(workflows.map(w=>w.id));
+    const playbooks=await loadPlaybooks(config.kb.dir,lockedIds);
+    const rules=getAllWorkflows().map(w=>({id:w.id,boundary:w.boundary,title:w.title,origin:lockedIds.has(w.id)?'内置':'外置SOP',ready:!!index&&!!workflowHit(index,w,config.kb.minScore)}));
+    const corrections=(await loadCorrections(config.kb.dir)).map(c=>{
+      const check=index&&checksByQuestion.get(index)?.get(reviewKey(c.question,c.context));
+      const status=check&&check.answer===c.answer?(check.passed?'复测通过':'复测需核对'):'待复测';
+      return {...c,status};
+    });
+    const pending=pendingReview(queue,corrections);
+    if(replay){
+      const enabledKeys=new Set(corrections.filter(c=>c.enabled).map(c=>reviewKey(c.question,c.context)));
+      for(const item of replay.failed){
+        item.resolved=!(item.second&&!item.context)&&enabledKeys.has(reviewKey(item.question,item.context));
+      }
+    }
+    let longEval: LongEvalReport | undefined;
+    try {
+      longEval = JSON.parse(await fs.readFile('drafts/long-eval-run.json', 'utf8')) as LongEvalReport;
+    } catch { /* 尚未执行长对话评测 */ }
+    const handoffClusters=clusterHandoffs(handoffItems);
+    return {correctionVersion:3,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,replay,longEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,rules,playbooks,corrections};
+  });
+  type SimulationTurn = {
+    question: string;
+    answer: string;
+    clarification: boolean;
+    workflowIds?: string[];
+    hadImage?: boolean;
+    vision?: VisionAnalysis;
+    pendingTopics?: PendingTopic[];
+  };
+  const isValidVision = (v: unknown): v is VisionAnalysis => {
+    if (!v || typeof v !== 'object') return false;
+    const obj = v as Record<string, unknown>;
+    return (
+      typeof obj.module === 'string' &&
+      obj.module.length <= 40 &&
+      typeof obj.errorText === 'string' &&
+      obj.errorText.length <= 200 &&
+      typeof obj.summary === 'string' &&
+      obj.summary.length <= 200 &&
+      (obj.page === undefined || (typeof obj.page === 'string' && (visionPages as readonly string[]).includes(obj.page))) &&
+      (obj.terminal === undefined || (typeof obj.terminal === 'string' && (visionTerminals as readonly string[]).includes(obj.terminal)))
+    );
+  };
+  app.post<{Body:{text?:string;images?:string[];turns?:SimulationTurn[];previous?:string;reply?:string;clarification?:boolean;mockVision?:VisionAnalysis}}>('/quality/test',{bodyLimit:5*1024*1024},async(req,reply)=>{
+    const {text='',images=[],turns=[],previous='',reply:prior='',clarification=false,mockVision}=req.body??{};
+    const known = new Set(getAllWorkflows().map(w=>w.id));
+    if (!Array.isArray(turns) || turns.length > 20 || turns.some(t =>
+      !t || typeof t.question !== 'string' || !t.question.trim() || t.question.length > 2000 ||
+      typeof t.answer !== 'string' || !t.answer.trim() || t.answer.length > 4000 ||
+      typeof t.clarification !== 'boolean' || (t.workflowIds !== undefined && (
+        !Array.isArray(t.workflowIds) || t.workflowIds.length > 10 || t.workflowIds.some(id=>!known.has(id))
+      )) ||
+      (t.vision !== undefined && !isValidVision(t.vision))
+    )) return reply.code(400).send({error:'模拟历史最多 20 轮，请检查每轮的客户问题、回复、视觉数据与流程'});
+    if(mockVision !== undefined && !isValidVision(mockVision)) return reply.code(400).send({error:'模拟视觉诊断数据格式不正确'});
+    if(typeof clarification!=='boolean')return reply.code(400).send({error:'追问状态不正确'});
+    if(![text,previous,prior].every(t=>typeof t==='string'&&t.length<=2000)||!Array.isArray(images)||images.length>2||
+      images.some(url=>typeof url!=='string'||!/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(url))||
+      (!text.trim()&&!images.length&&!mockVision))return reply.code(400).send({error:'请输入问题，图片限两张 PNG、JPEG 或 WebP'});
+    const store=new InMemorySessionStore();
+    const index=runtime.getKbRetriever();
+    const effectiveVision = mockVision ? { async analyze() { return mockVision; } } : vision;
+    const effectiveImages = images.length ? images : mockVision ? ['data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0ioAAAAASUVORK5CYII='] : [];
+    const bot=new ReplyOrchestrator({
+      config: mockVision ? { ...config, vision: { ...config.vision, enabled: true } } : config,
+      store,
+      replyGenerator:generator,
+      visionAnalyzer:effectiveVision,
+      kbRetriever:index,
+    });
+    if(previous&&prior) bot.recordExchange('test',previous,prior,undefined,false,undefined,{clarification});
+    for (const t of turns) {
+      bot.recordExchange('test',t.question,t.answer,undefined,Boolean(t.hadImage || t.vision),t.vision,{
+        clarification:t.clarification, workflowIds:t.workflowIds, pendingTopics:t.pendingTopics,
+      });
+    }
+    const start=Date.now();
+    const d=await bot.decide({uid:'test',sessionId:'test',userText:text.trim(),images:effectiveImages,expectedImages:effectiveImages.length,deferState:true});
+    if(!turns.length&&!effectiveImages.length&&index&&index===runtime.getKbRetriever()&&Boolean(previous)===Boolean(prior)){
+      const context=previous&&prior?{previous,prior,clarification}:undefined;
+      const key=reviewKey(text,context);
+      const entry=context?index.exchangeFor(key):index.correctionFor(text);
+      if(entry?.answer){
+        const checks=checksByQuestion.get(index)??new Map();
+        checks.set(key,{answer:entry.answer,passed:d.action==='reply'&&d.source!=='clarify'&&d.replyText===entry.answer});
+        checksByQuestion.set(index,checks);
+      }
+    }
+    if(d.action==='silent')return {action:'静默',text:d.reason};
+    const rules=d.action==='reply'&&d.workflowIds ? d.workflowIds : getAllWorkflows().filter(w=>d.hits.some(h=>h.item.question===w.title)).map(w=>w.id);
+    const chapter=d.action==='reply'&&d.source!=='clarify'&&index
+      ?matchedManual(index.manual,rules,d.hits[0]?.item.id):undefined;
+    const manual=chapter?{id:chapter.id,step:stepIndex(chapter,text)}:undefined;
+    const previews=new Map<string,string>();
+    if(d.action==='reply'&&d.replyImages?.length&&index){
+      for(const section of index.guides.sections){
+        const view=publicSection(section);
+        section.steps.forEach((step,i)=>step.images.forEach((file,j)=>previews.set(file,view.steps[i].images[j])));
+      }
+    }
+    const replyPreviews=d.action==='reply'?d.replyImages?.flatMap(file=>previews.get(file)??[]):undefined;
+    return {
+      manual,
+      replyPreviews,
+      recordedWorkflows:d.action==='reply'?d.workflowIds:undefined,
+      pendingTopics:d.action==='reply'?d.pendingTopics:undefined,
+      hadImage:effectiveImages.length>0,
+      vision:d.vision,
+      workflowIds:rules,
+      guideScope:d.action==='reply'?d.guideScope:undefined,
+      replyImageCount:d.action==='reply'?d.replyImages?.length??0:0,
+      action:d.action==='handoff'?'转人工':d.source==='clarify'?'追问':'回答',
+      text:d.action==='handoff'?d.reason:d.replyText,
+      handoffReply:d.action==='handoff'?(config.rpa.sendHandoffMessage?d.replyText:'（当前配置静默转接，不向客户发送消息）'):undefined,
+      handoffSummary:d.action==='handoff'?d.handoffSummary:undefined,
+      ms:Date.now()-start,
+      rules,
+      sources:d.hits.map(h=>h.item.source),
+    };
+  });
+  app.post<{Body:{row:SopPlaybookRecord;sample:string}}>('/quality/preview',async(req,reply)=>{
+    const {row,sample}=req.body??{};
+    const error=validatePlaybook(row,new Set(workflows.map(w=>w.id)));
+    if(error||typeof sample!=='string'||sample.length>500)return reply.code(400).send({error:error||'请核对测试问题'});
+    const rule=compilePlaybook(row),index=runtime.getKbRetriever();
+    const clean=sample.replace(/\s+/g,'');
+    const conflicts=getAllWorkflows().filter(w=>w.id!==rule.id&&w.matches(clean)).map(w=>w.id);
+    return {matched:rule.matches(clean),conflicts,ready:!!index&&!!workflowHit(index,rule,config.kb.minScore)};
+  });
+  let updating=false;
+  app.post<{Body:Correction}>('/quality/correct',async(req,reply)=>{
+    if(updating)return reply.code(409).send({error:'正在更新，请稍后重试'});
+    updating=true;
+    try{
+      await saveCorrection(config.kb.dir,req.body);
+      await runtime.reloadKnowledgeBase();
+      return {ok:true};
+    }catch(e){return reply.code(400).send({error:e instanceof Error?e.message:'保存失败'});}
+    finally{updating=false;}
+  });
+  app.post<{Body:SopPlaybookRecord}>('/quality/playbook',async(req,reply)=>{
+    if(updating)return reply.code(409).send({error:'正在更新，请稍后重试'});
+    updating=true;
+    try{
+      const lockedIds=new Set(workflows.map(w=>w.id));
+      const err=validatePlaybook(req.body,lockedIds);
+      if(err)return reply.code(400).send({error:err});
+      const compiled=compilePlaybook(req.body);
+      const index=runtime.getKbRetriever();
+      if(req.body.enabled && (!index || !workflowHit(index,compiled,config.kb.minScore))){
+        return reply.code(400).send({error:'未在当前正式知识库中找到匹配标题与正文证据词的章节，请核对 title 和 evidence'});
+      }
+      await savePlaybook(config.kb.dir,req.body,lockedIds);
+      await runtime.reloadKnowledgeBase();
+      return {ok:true};
+    }catch(e){return reply.code(400).send({error:e instanceof Error?e.message:'保存剧本失败'});}
+    finally{updating=false;}
+  });
+}

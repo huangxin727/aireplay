@@ -1,0 +1,163 @@
+name: Verify & Deploy to Aliyun ECS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-ecs-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify console & quality HTML scripts
+        run: |
+          node -e "const fs=require('fs'),vm=require('vm'); for(const f of ['src/rpa/console.html','src/rpa/quality.html']){const html=fs.readFileSync(f,'utf8'); const m=html.match(/<script>([\s\S]*?)<\/script>/g)||[]; m.forEach(s=>new vm.Script(s.replace(/^<script>|<\/script>$/g,''))); console.log(f,'scripts OK:',m.length);}"
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run full unit test suite
+        run: npm test
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Pack incremental deployment archive (code-only, protects cloud knowledge & learning data)
+        run: |
+          tar -czf app.tar.gz \
+            package.json \
+            package-lock.json \
+            Dockerfile \
+            .dockerignore \
+            docker-compose.yml \
+            .env.cloud.example \
+            dist \
+            src/rpa/console.html \
+            src/rpa/quality.html \
+            src/rpa/screen-panel.html \
+            src/rpa/screen-panel.js \
+            src/learning/review.html \
+            scripts/docker-entrypoint.sh
+
+      - name: Upload deploy archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-deploy-bundle
+          path: app.tar.gz
+          retention-days: 3
+
+  deploy:
+    name: Deploy to ECS
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download deploy archive
+        uses: actions/download-artifact@v4
+        with:
+          name: app-deploy-bundle
+
+      - name: Check ECS deployment secrets
+        id: check_secrets
+        env:
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          ECS_PASSWORD: ${{ secrets.ECS_PASSWORD }}
+        run: |
+          if [ -z "$ECS_HOST" ] || { [ -z "$ECS_SSH_KEY" ] && [ -z "$ECS_PASSWORD" ]; }; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::尚未配置 GitHub Secrets（ECS_HOST + ECS_SSH_KEY 或 ECS_PASSWORD），已跳过自动部署，仅完成构建与单测校验。"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload & restart container on ECS (with automatic rolling backup)
+        if: steps.check_secrets.outputs.ready == 'true'
+        env:
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_USER: ${{ secrets.ECS_USER || 'root' }}
+          ECS_PORT: ${{ secrets.ECS_PORT || '22' }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          ECS_PASSWORD: ${{ secrets.ECS_PASSWORD }}
+          REMOTE_DIR: ${{ secrets.ECS_REMOTE_DIR || '/opt/crm-aireqlay' }}
+          CONSOLE_PORT: ${{ secrets.ECS_CONSOLE_PORT || '3000' }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -p ${ECS_PORT}"
+
+          if [ -n "$ECS_SSH_KEY" ]; then
+            mkdir -p ~/.ssh
+            printf '%s\n' "$ECS_SSH_KEY" > ~/.ssh/id_deploy
+            chmod 600 ~/.ssh/id_deploy
+            SSH_CMD="ssh $SSH_OPTS -i ~/.ssh/id_deploy ${ECS_USER}@${ECS_HOST}"
+            SCP_CMD="scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P ${ECS_PORT} -i ~/.ssh/id_deploy"
+          else
+            sudo apt-get update -qq && sudo apt-get install -y -qq sshpass >/dev/null
+            export SSHPASS="$ECS_PASSWORD"
+            SSH_CMD="sshpass -e ssh $SSH_OPTS ${ECS_USER}@${ECS_HOST}"
+            SCP_CMD="sshpass -e scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P ${ECS_PORT}"
+          fi
+
+          $SSH_CMD "mkdir -p ${REMOTE_DIR}/data ${REMOTE_DIR}/drafts ${REMOTE_DIR}/.rpa-profile ${REMOTE_DIR}/backups"
+          $SCP_CMD app.tar.gz "${ECS_USER}@${ECS_HOST}:${REMOTE_DIR}/app.tar.gz"
+
+          $SSH_CMD "bash -s" <<EOF
+          set -euo pipefail
+          cd "${REMOTE_DIR}"
+
+          # 部署前自动滚动备份云端配置与人工学习成果（保留最近 7 份）
+          mkdir -p backups
+          BACKUP_FILE="backups/backup-\$(date +%Y%m%d-%H%M%S).tar.gz"
+          BACKUP_ITEMS=()
+          [ -f .env.cloud ] && BACKUP_ITEMS+=(.env.cloud)
+          [ -d data ] && BACKUP_ITEMS+=(data)
+          [ -d knowledge/.reviewed-cases ] && BACKUP_ITEMS+=(knowledge/.reviewed-cases)
+          [ -d knowledge/.console-rules ] && BACKUP_ITEMS+=(knowledge/.console-rules)
+          [ -f knowledge/人工现场补充知识库.xlsx ] && BACKUP_ITEMS+=(knowledge/人工现场补充知识库.xlsx)
+          for f in knowledge/.*.json; do
+            [ -f "\$f" ] && BACKUP_ITEMS+=("\$f")
+          done
+          if [ \${#BACKUP_ITEMS[@]} -gt 0 ]; then
+            tar -czf "\${BACKUP_FILE}" "\${BACKUP_ITEMS[@]}"
+            echo "已自动备份云端数据: ${REMOTE_DIR}/\${BACKUP_FILE}"
+            ls -1t backups/backup-*.tar.gz 2>/dev/null | tail -n +8 | xargs -r rm -f || true
+          fi
+
+          tar -xzf app.tar.gz
+          rm -f app.tar.gz
+
+          CONSOLE_PORT="${CONSOLE_PORT}" docker compose up -d --build
+          docker image prune -f >/dev/null 2>&1 || true
+
+          HEALTH_OK=0
+          for i in \$(seq 1 25); do
+            if curl -fsS "http://127.0.0.1:${CONSOLE_PORT}/health" >/dev/null 2>&1; then
+              HEALTH_OK=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "\${HEALTH_OK}" != "1" ]; then
+            echo "容器健康检查失败，最近日志：" >&2
+            docker logs --tail=60 guangpu-ai-rpa >&2 || true
+            exit 1
+          fi
+          curl -fsS "http://127.0.0.1:${CONSOLE_PORT}/health"
+          echo ""
+          EOF

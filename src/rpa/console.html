@@ -1,0 +1,2891 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563EB'/%3E%3Crect x='7' y='9' width='18' height='14' rx='4' fill='none' stroke='%23fff' stroke-width='2.2'/%3E%3Ccircle cx='12.5' cy='16' r='1.7' fill='%23fff'/%3E%3Ccircle cx='19.5' cy='16' r='1.7' fill='%23fff'/%3E%3C/svg%3E" />
+  <title>光谱云诊 · AI 客服控制台</title>
+  <style>
+    :root {
+      --primary: #2563EB;
+      --primary-hover: #1D4ED8;
+      --primary-soft: #EFF6FF;
+      --primary-border: #BFDBFE;
+      --ink: #172033;
+      --ink-2: #344054;
+      --muted: #667085;
+      --muted-2: #98A2B3;
+      --bg: #F5F7FA;
+      --surface: #FFFFFF;
+      --surface-2: #F8FAFC;
+      --line: #E6EAF0;
+      --line-strong: #D0D7E2;
+      --success: #16A34A;
+      --success-soft: #ECFDF3;
+      --success-border: #BBF7D0;
+      --warn: #D97706;
+      --warn-soft: #FFFBEB;
+      --warn-border: #FDE68A;
+      --danger: #DC2626;
+      --danger-soft: #FEF2F2;
+      --danger-border: #FECACA;
+      --log-bg: #111827;
+      --radius: 12px;
+      --shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+      --header-h: 56px;
+      --sidebar-w: 216px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; scroll-padding-top: 76px; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+    }
+    h1, h2, h3, p { margin: 0; }
+    a { color: inherit; text-decoration: none; }
+
+    /* ===== 顶部栏 ===== */
+    .app-header {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: var(--header-h);
+      z-index: 40;
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+      padding: 0 24px 0 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .header-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .menu-toggle {
+      display: none;
+      width: 34px;
+      height: 34px;
+      padding: 0;
+      align-items: center;
+      justify-content: center;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: #fff;
+      color: var(--ink-2);
+    }
+    .brand-logo {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: var(--primary);
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+    }
+    .brand-name { font-size: 15.5px; font-weight: 700; color: var(--ink); letter-spacing: -0.1px; white-space: nowrap; }
+    .ver-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: #F2F4F7;
+      color: #475467;
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .env-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 9px;
+      border-radius: 6px;
+      background: var(--primary-soft);
+      color: var(--primary);
+      border: 1px solid var(--primary-border);
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--success); display: inline-block; flex: none; }
+    .dot.dry_run { background: var(--warn); }
+    .dot.paused { background: var(--muted-2); }
+
+    .header-right { display: flex; align-items: center; gap: 10px; }
+    .icon-btn {
+      position: relative;
+      width: 34px;
+      height: 34px;
+      padding: 0;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: #475467;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+    .icon-btn:hover { background: #F2F4F7; color: var(--ink); }
+    .notif-dot {
+      position: absolute;
+      top: 6px;
+      right: 7px;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--danger);
+      border: 1.5px solid #fff;
+      display: none;
+    }
+    .notif-dot.on { display: block; }
+    .user-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px 4px 5px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: #fff;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink-2);
+    }
+    .avatar {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: #E0EAFF;
+      color: var(--primary);
+      font-size: 12px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    /* ===== 主框架 ===== */
+    .app-shell { display: flex; min-height: 100vh; padding-top: var(--header-h); }
+    .app-sidebar {
+      position: fixed;
+      top: var(--header-h);
+      left: 0;
+      bottom: 0;
+      width: var(--sidebar-w);
+      background: var(--surface);
+      border-right: 1px solid var(--line);
+      padding: 16px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      z-index: 30;
+      overflow-y: auto;
+      transition: transform 0.2s ease;
+    }
+    .nav-list { display: flex; flex-direction: column; gap: 4px; }
+    .nav-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 13.5px;
+      font-weight: 500;
+      color: #475467;
+      transition: background 0.15s, color 0.15s;
+      cursor: pointer;
+    }
+    .nav-item svg { width: 17px; height: 17px; flex: none; stroke: currentColor; }
+    .nav-item:hover { background: #F5F7FA; color: var(--ink); }
+    .nav-item.active { background: var(--primary-soft); color: var(--primary); font-weight: 600; }
+    .nav-divider { height: 1px; background: var(--line); margin: 10px 6px; }
+    .sidebar-foot {
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      font-size: 12px;
+      color: var(--muted);
+      display: grid;
+      gap: 6px;
+    }
+    .sidebar-foot strong { color: var(--ink-2); font-size: 12.5px; }
+
+    .app-main { margin-left: var(--sidebar-w); flex: 1; min-width: 0; padding: 22px 26px 36px; }
+    .view-pane { max-width: 1380px; margin: 0 auto; display: grid; gap: 18px; }
+    .view-pane[hidden] { display: none; }
+
+    /* ===== 表单与按钮 ===== */
+    button, input, textarea, select {
+      font: inherit;
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      background: #fff;
+      color: var(--ink);
+      padding: 7px 12px;
+      transition: border-color 0.15s, background 0.15s, box-shadow 0.15s, color 0.15s;
+    }
+    button {
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    button:hover:not(:disabled) { border-color: #B4C0D0; background: #F8FAFC; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+    button.primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+    button.soft-primary { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary); }
+    button.soft-primary:hover:not(:disabled) { background: #DBEAFE; }
+    button.danger { background: #fff; border-color: var(--danger-border); color: var(--danger); }
+    button.danger:hover:not(:disabled) { background: var(--danger-soft); border-color: var(--danger); }
+    button.sm { padding: 5px 10px; font-size: 12.5px; border-radius: 7px; }
+    button.xs { padding: 3px 8px; font-size: 12px; border-radius: 6px; }
+    input:focus, textarea:focus, select:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+
+    /* ===== 页面标题区 ===== */
+    .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    .page-title { font-size: 22px; font-weight: 600; color: var(--ink); line-height: 1.25; }
+    .page-sub { font-size: 13px; color: var(--muted); margin-top: 4px; }
+    .head-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: 8px;
+      background: #fff;
+      border: 1px solid var(--line);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink-2);
+    }
+    .pill-status.online { color: var(--success); border-color: var(--success-border); background: var(--success-soft); }
+    .pill-status.offline { color: var(--danger); border-color: var(--danger-border); background: var(--danger-soft); }
+
+    /* ===== 5 张核心 KPI 卡 ===== */
+    .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow);
+      min-width: 0;
+    }
+    .kpi-card { padding: 16px 18px; display: flex; flex-direction: column; justify-content: space-between; min-height: 118px; }
+    .kpi-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--muted); font-weight: 500; }
+    .kpi-label { display: inline-flex; align-items: center; gap: 6px; }
+    .kpi-label svg { width: 15px; height: 15px; color: var(--primary); flex: none; }
+    .kpi-mid { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 0 6px; }
+    .kpi-val { font-size: 28px; font-weight: 700; color: var(--ink); line-height: 1.15; letter-spacing: -0.5px; }
+    .kpi-val.status-ok { color: var(--success); font-size: 24px; letter-spacing: 0; }
+    .kpi-val.status-err { color: var(--danger); font-size: 24px; letter-spacing: 0; }
+    .kpi-val.status-wait { color: var(--muted); font-size: 22px; letter-spacing: 0; }
+    .pulse-ring {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      background: var(--success-soft);
+      color: var(--success);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+    }
+    .pulse-ring.off { background: var(--danger-soft); color: var(--danger); }
+    .kpi-foot { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .kpi-foot .up { color: var(--success); font-weight: 600; }
+    .kpi-foot .warn { color: var(--danger); font-weight: 600; }
+
+    /* ===== 卡片头 ===== */
+    .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+    .ops-card .card-head { flex-wrap: nowrap; }
+    .card-title-wrap { flex: 1; min-width: 0; }
+    .card-title { display: flex; align-items: center; gap: 7px; font-size: 15px; font-weight: 600; color: var(--ink); }
+    .card-title svg { width: 16px; height: 16px; color: #475467; flex: none; }
+    .card-desc { font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .head-actions { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; }
+    .text-link {
+      color: var(--primary);
+      font-size: 12.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+    }
+    .text-link:hover { text-decoration: underline; }
+
+    /* ===== 表格与会话 ===== */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid #EEF2F6; vertical-align: middle; }
+    th { font-size: 12.5px; font-weight: 600; color: var(--muted); background: #FAFBFD; border-top: 1px solid #EEF2F6; }
+    tbody tr:hover:not(.ctx-row):not(.empty-row) { background: #FAFBFD; }
+    .sess-cell { display: flex; align-items: center; gap: 10px; min-width: 175px; }
+    .sess-avatar {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      background: #EFF4FF;
+      color: var(--primary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+    }
+    .sess-title { font-weight: 600; color: var(--ink); line-height: 1.3; }
+    .sess-id { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .clamp-2 {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      max-width: 320px;
+      color: var(--ink-2);
+      line-height: 1.5;
+    }
+    .diag-note { font-size: 12px; color: var(--primary); margin-top: 4px; }
+    .src-note { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .status-pill.ai { background: var(--success-soft); color: var(--success); }
+    .status-pill.human { background: var(--warn-soft); color: var(--warn); }
+    .status-pill.transferred { background: #EEF2FF; color: #4338CA; }
+    .ai-stage-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      margin-top: 5px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      line-height: 1.4;
+      background: #F2F4F7;
+      color: #475467;
+      max-width: 240px;
+      word-break: break-word;
+    }
+    .ai-stage-tag.busy { background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; }
+    .ai-stage-tag.ready { background: #FEF3C7; color: #B45309; border: 1px solid #FDE68A; }
+    .ai-stage-tag.done { background: #ECFDF3; color: #027A48; }
+    .ai-stage-tag.skip { background: #F8FAFC; color: #64748B; border: 1px solid #E2E8F0; }
+    .ai-stage-tag.err { background: #FEF2F2; color: #B91C1C; border: 1px solid #FECACA; }
+    .activity-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 8px 12px;
+      margin-bottom: 12px;
+      border-radius: 9px;
+      background: #F8FAFC;
+      border: 1px solid var(--line);
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
+    .activity-bar.busy { background: #EFF6FF; border-color: #BFDBFE; color: #1E40AF; }
+    .activity-dot { width: 8px; height: 8px; border-radius: 50%; background: #16A34A; flex-shrink: 0; }
+    .activity-bar.busy .activity-dot { background: #2563EB; animation: pulseBeat 1.2s infinite; }
+    @keyframes pulseBeat { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(1.25); } }
+    .health-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 9px 14px;
+      margin-bottom: 14px;
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      box-shadow: 0 1px 2px rgba(16, 24, 40, .03);
+    }
+    .health-pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .h-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--line);
+      background: #F8FAFC;
+      color: var(--ink-2);
+    }
+    .h-pill .hdot { width: 7px; height: 7px; border-radius: 50%; background: #98A2B3; }
+    .h-pill.ok { background: #F0FDF4; border-color: #BBF7D0; color: #166534; }
+    .h-pill.ok .hdot { background: #16A34A; }
+    .h-pill.warn { background: #FFFBEB; border-color: #FDE68A; color: #92400E; }
+    .h-pill.warn .hdot { background: #D97706; }
+    .h-pill.error { background: #FEF2F2; border-color: #FECACA; color: #B91C1C; }
+    .h-pill.error .hdot { background: #DC2626; }
+    .alert-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      margin-bottom: 14px;
+      border-radius: 10px;
+      background: #FEF2F2;
+      border: 1px solid #FECACA;
+      color: #991B1B;
+      font-size: 13px;
+    }
+    .alert-banner.show { display: flex; }
+    .alert-banner.warn { background: #FFFBEB; border-color: #FDE68A; color: #92400E; }
+    .status-pill .sdot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .op-btns { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+    .table-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 12px; font-size: 12.5px; color: var(--muted); flex-wrap: wrap; }
+    .pager { display: inline-flex; align-items: center; gap: 6px; }
+    .pager-num {
+      min-width: 28px;
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--primary-border);
+      background: var(--primary-soft);
+      color: var(--primary);
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12.5px;
+    }
+    .empty-state { text-align: center; padding: 28px 16px; color: var(--muted); font-size: 13px; }
+
+    /* 上下文聊天气泡 */
+    .ctx-row td { background: #F8FAFC; padding: 14px 18px; }
+    .ctx-list { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; }
+    .ctx-msg { max-width: 84%; padding: 9px 12px; border-radius: 10px; font-size: 13px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+    .ctx-visitor { align-self: flex-start; background: #EFF6FF; border: 1px solid #BFDBFE; color: #1E3A8A; }
+    .ctx-ai { align-self: flex-end; background: #ECFDF3; border: 1px solid #BBF7D0; color: #166534; }
+    .ctx-staff { align-self: flex-end; background: #F5F3FF; border: 1px solid #DDD6FE; color: #4C1D95; }
+    .ctx-system { align-self: center; background: #FFFBEB; border: 1px solid #FDE68A; color: #92400E; font-size: 12px; max-width: 92%; }
+    .ctx-meta { font-size: 11.5px; color: var(--muted); margin-bottom: 4px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .ctx-imgs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .ctx-imgs img { max-width: 220px; max-height: 150px; border-radius: 6px; border: 1px solid var(--line-strong); cursor: zoom-in; object-fit: contain; background: #fff; }
+
+    /* ===== 下方三栏运营与运维区 ===== */
+    .ops-grid { display: grid; grid-template-columns: minmax(0, 1.18fr) minmax(0, 0.94fr) minmax(0, 1.12fr); gap: 16px; align-items: stretch; }
+    .ops-card { display: flex; flex-direction: column; }
+
+    .kb-tabs { display: flex; align-items: center; gap: 14px; border-bottom: 1px solid var(--line); margin-bottom: 12px; overflow-x: auto; }
+    .kb-tab {
+      padding: 0 2px 9px;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .kb-tab:hover { color: var(--ink); background: transparent; border-color: transparent; }
+    .kb-tab.active { color: var(--primary); font-weight: 600; border-bottom-color: var(--primary); }
+    .sample-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+    .chip-btn { padding: 3px 9px; font-size: 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface-2); color: #475467; }
+    .chip-btn:hover { background: var(--primary-soft); color: var(--primary); border-color: var(--primary-border); }
+    .kb-search-row { display: flex; gap: 8px; }
+    .kb-search-row input { flex: 1; min-width: 0; }
+    .kb-hits { margin-top: 10px; display: grid; gap: 8px; max-height: 290px; overflow-y: auto; padding-right: 2px; }
+    .kb-hit { background: var(--surface-2); border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; font-size: 12.5px; }
+    .kb-hit-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+    .tag { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 5px; font-size: 11px; font-weight: 600; background: var(--primary-soft); color: var(--primary); }
+    .tag.gray { background: #EEF2F6; color: #475467; }
+    .tag.green { background: var(--success-soft); color: var(--success); }
+    .tag.warn { background: var(--warn-soft); color: var(--warn); }
+    .draft-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: #FEF3C7;
+      color: #B45309;
+      border: 1px solid #FDE68A;
+      margin-bottom: 4px;
+    }
+    .draft-card {
+      margin-top: 10px;
+      background: #FFFBEB;
+      border: 1px solid #FDE68A;
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: grid;
+      gap: 8px;
+    }
+    .draft-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #92400E;
+    }
+    .draft-textarea {
+      width: 100%;
+      min-height: 76px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid #FCD34D;
+      background: #FFFFFF;
+      color: var(--ink);
+      font-size: 13px;
+      line-height: 1.55;
+      resize: vertical;
+      font-family: inherit;
+    }
+    .draft-textarea:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12); }
+    .draft-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .draft-hint { font-size: 12px; color: #92400E; }
+    .kb-hit-src { font-weight: 600; color: var(--ink); word-break: break-all; }
+    .kb-hit-body { white-space: pre-wrap; word-break: break-word; color: var(--ink-2); line-height: 1.55; background: #fff; border: 1px solid #EEF2F6; border-radius: 6px; padding: 7px 9px; }
+
+    .upload-zone {
+      border: 1.5px dashed #CBD5E1;
+      border-radius: 10px;
+      background: #F8FAFC;
+      padding: 18px 16px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 12.5px;
+      display: grid;
+      gap: 7px;
+      justify-items: center;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .upload-zone:hover, .upload-zone.dragover { border-color: var(--primary); background: var(--primary-soft); }
+    .kb-file-list { display: grid; gap: 6px; max-height: 170px; overflow-y: auto; margin-bottom: 10px; }
+    .kb-file-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; font-size: 12.5px; }
+
+    /* 机器人配置列表行 */
+    .cfg-list { display: flex; flex-direction: column; gap: 10px; flex: 1; }
+    .cfg-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 12px;
+      border: 1px solid #EEF2F6;
+      border-radius: 10px;
+      background: #FAFBFD;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .cfg-row.clickable { cursor: pointer; }
+    .cfg-row.clickable:hover { border-color: var(--primary-border); background: var(--primary-soft); }
+    .cfg-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .cfg-ico {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: #fff;
+      border: 1px solid var(--line);
+      color: #475467;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+    }
+    .cfg-title { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+    .cfg-sub { font-size: 12px; color: var(--muted); margin-top: 1px; }
+    .mode-seg { display: inline-flex; gap: 3px; background: #EEF2F6; padding: 3px; border-radius: 8px; flex-wrap: wrap; }
+    .mode-seg button { border: none; background: transparent; color: #475467; padding: 4px 8px; font-size: 12px; border-radius: 6px; }
+    .mode-seg button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.7); color: var(--ink); }
+    .mode-seg button.active-auto { background: var(--success); color: #fff; }
+    .mode-seg button.active-dry { background: var(--warn); color: #fff; }
+    .mode-seg button.active-paused { background: #64748B; color: #fff; }
+
+    /* 日志终端 */
+    .log-box {
+      flex: 1;
+      min-height: 290px;
+      max-height: 360px;
+      overflow-y: auto;
+      background: var(--log-bg);
+      color: #E2E8F0;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.65;
+    }
+    .log-line { margin-bottom: 4px; word-break: break-word; }
+    .log-ts { color: #94A3B8; }
+    .log-lvl-info { color: #4ADE80; font-weight: 600; }
+    .log-lvl-warn { color: #FBBF24; font-weight: 600; }
+    .log-lvl-error { color: #F87171; font-weight: 600; }
+
+    /* ===== 独立子页面样式（会话管理 / 知识库 / 机器人配置） ===== */
+    .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+    .filter-pills { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+    .filter-pill {
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: #fff;
+      color: #475467;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .filter-pill.active { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary); }
+    .search-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .search-group input { min-width: 240px; }
+
+    .kb-mgr-top { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 16px; }
+    .kb-entry-list { display: grid; gap: 10px; }
+    .kb-entry {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 12px 14px;
+      background: #fff;
+      transition: border-color 0.15s;
+    }
+    .kb-entry:hover { border-color: var(--primary-border); }
+    .kb-entry-q { font-weight: 600; color: var(--ink); margin: 6px 0 6px; font-size: 14px; }
+    .kb-entry-body {
+      font-size: 13px;
+      color: var(--ink-2);
+      white-space: pre-wrap;
+      word-break: break-word;
+      line-height: 1.6;
+      background: var(--surface-2);
+      border-radius: 8px;
+      padding: 9px 11px;
+      max-height: 130px;
+      overflow-y: auto;
+    }
+
+    .cfg-page-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+    .cfg-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .field { display: grid; gap: 5px; font-size: 13px; }
+    .field.full { grid-column: 1 / -1; }
+    .field label { font-weight: 600; color: var(--ink-2); font-size: 12.5px; }
+    .field small { color: var(--muted); font-size: 11.5px; }
+    .field input[type="text"], .field input[type="number"], .field textarea, .field select { width: 100%; }
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid #EEF2F6;
+      background: #FAFBFD;
+    }
+    .switch-row label { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; color: var(--ink); font-size: 13px; }
+    .switch-row span { font-size: 12px; color: var(--muted); }
+
+    /* 会话详情抽屉 */
+    .drawer-mask { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.38); z-index: 85; display: none; justify-content: flex-end; }
+    .drawer-mask.open { display: flex; }
+    .drawer {
+      width: min(580px, 96vw);
+      height: 100%;
+      background: #fff;
+      box-shadow: -8px 0 32px rgba(15, 23, 42, 0.16);
+      display: flex;
+      flex-direction: column;
+    }
+    .drawer-head {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .drawer-body { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
+    .drawer-foot { padding: 12px 20px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 10px; background: var(--surface-2); }
+    .summary-box { background: var(--warn-soft); border: 1px solid var(--warn-border); border-radius: 9px; padding: 10px 12px; font-size: 12.5px; color: #92400E; white-space: pre-wrap; }
+
+    /* 弹窗与提示 */
+    .modal-mask { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45); display: none; align-items: center; justify-content: center; z-index: 90; padding: 16px; }
+    .modal-mask.open { display: flex; }
+    .modal-box { background: #fff; width: min(560px, 100%); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; box-shadow: 0 20px 44px rgba(15, 23, 42, 0.18); display: grid; gap: 12px; }
+    .modal-box h3 { font-size: 16px; color: var(--ink); }
+    .form-field { display: grid; gap: 5px; font-size: 13px; }
+    .form-field label { font-weight: 600; color: var(--ink-2); }
+    .form-field input, .form-field select, .form-field textarea { width: 100%; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+
+    .popover {
+      position: fixed;
+      top: 62px;
+      right: 24px;
+      width: min(360px, 92vw);
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+      padding: 14px 16px;
+      z-index: 80;
+      display: none;
+    }
+    .popover.open { display: block; }
+    .popover h4 { margin: 0 0 8px; font-size: 14px; color: var(--ink); }
+    .popover-list { display: grid; gap: 8px; max-height: 260px; overflow-y: auto; font-size: 12.5px; color: var(--ink-2); }
+    .popover-item { padding: 8px 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); }
+
+    .toast {
+      position: fixed;
+      right: 24px;
+      bottom: 24px;
+      z-index: 120;
+      max-width: min(420px, 90vw);
+      background: #172033;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      box-shadow: 0 10px 24px rgba(15, 23, 42, 0.22);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.2s, transform 0.2s;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.err { background: var(--danger); }
+
+    .sidebar-backdrop { display: none; position: fixed; inset: var(--header-h) 0 0 0; background: rgba(15, 23, 42, 0.35); z-index: 25; }
+    .sidebar-backdrop.open { display: block; }
+
+    @media (max-width: 1320px) {
+      .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .ops-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #logsSection { grid-column: 1 / -1; }
+      .kb-mgr-top, .cfg-page-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 1024px) {
+      .menu-toggle { display: inline-flex; }
+      .app-sidebar { transform: translateX(-100%); }
+      .app-sidebar.open { transform: translateX(0); }
+      .app-main { margin-left: 0; padding: 18px 16px 32px; }
+      .ops-grid { grid-template-columns: 1fr; }
+      #logsSection { grid-column: auto; }
+    }
+    @media (max-width: 680px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .cfg-form-grid { grid-template-columns: 1fr; }
+      .ver-badge, .user-chip span { display: none; }
+      .app-header { padding: 0 12px; }
+    }
+  </style>
+</head>
+<body>
+  <!-- 顶部栏 -->
+  <header class="app-header">
+    <div class="header-left">
+      <button class="menu-toggle" type="button" aria-label="切换导航" onclick="toggleSidebar()">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <span class="brand-logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="3"/><circle cx="9.5" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.2" fill="currentColor" stroke="none"/><path d="M12 3v3"/></svg>
+      </span>
+      <span class="brand-name">光谱云诊 · AI 客服控制台</span>
+      <span class="ver-badge">企业版</span>
+      <span class="env-badge"><span id="statusDot" class="dot"></span><span id="modeBadgeText">本地测试</span></span>
+    </div>
+
+    <div class="header-right">
+      <button class="icon-btn" type="button" title="系统通知" onclick="togglePopover('notifPop')">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        <span id="notifDot" class="notif-dot"></span>
+      </button>
+      <button class="icon-btn" type="button" title="使用帮助" onclick="togglePopover('helpPop')">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      </button>
+      <div class="user-chip" title="当前登录账号">
+        <span class="avatar">光</span>
+        <span id="headerUserName">光谱云诊</span>
+      </div>
+      <button id="btnLogout" class="xs" type="button" style="display:none" onclick="logoutConsole()" title="退出控制台登录">退出登录</button>
+    </div>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebarBackdrop" onclick="toggleSidebar(false)"></div>
+
+  <div class="app-shell">
+    <!-- 左侧导航 -->
+    <aside class="app-sidebar" id="appSidebar" aria-label="侧边导航">
+      <nav class="nav-list">
+        <a class="nav-item active" href="#overview" data-view="overview" onclick="return switchView('overview')">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+          <span>概览</span>
+        </a>
+        <a class="nav-item" href="#sessions" data-view="sessions" onclick="return switchView('sessions')">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>会话管理</span>
+        </a>
+        <a class="nav-item" href="#knowledge" data-view="knowledge" onclick="return switchView('knowledge')">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <span>知识库</span>
+        </a>
+        <a class="nav-item" href="#config" data-view="config" onclick="return switchView('config')">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>机器人配置</span>
+        </a>
+        <div class="nav-divider"></div>
+        <a class="nav-item" href="/quality">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          <span>质量与学习</span>
+        </a>
+        <a class="nav-item" href="/quality/desk">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          <span>案例审核台</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-foot">
+        <strong id="sidebarEnvTitle">云端托管工作区</strong>
+        <span id="sidebarEnvDesc">点击左侧模块可独立管理会话、上传知识文件或修改机器人参数。</span>
+      </div>
+    </aside>
+
+    <!-- 主内容区 -->
+    <main class="app-main">
+      <!-- ==================== 视图 1：概览 ==================== -->
+      <div id="view-overview" class="view-pane">
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">概览</h1>
+            <p class="page-sub">AI 客服运行状态与核心数据</p>
+          </div>
+          <div class="head-controls">
+            <span id="agentBadge" class="pill-status">坐席: 检测中</span>
+            <button class="primary sm" type="button" onclick="reloadKb()">热重载知识库</button>
+          </div>
+        </div>
+
+        <div id="healthAlertBanner" class="alert-banner" role="alert">
+          <div id="healthAlertText">检测到系统异常</div>
+          <span style="font-size:12px;opacity:.85" id="healthReadyTag">业务未就绪</span>
+        </div>
+
+        <section class="health-strip" aria-label="系统 6 维健康监控">
+          <div class="health-pills" id="healthPills">
+            <span class="h-pill" id="hpBrowser" title="浏览器运行状态"><span class="hdot"></span>浏览器: 检测中</span>
+            <span class="h-pill" id="hpLogin" title="七鱼登录状态"><span class="hdot"></span>七鱼登录: 检测中</span>
+            <span class="h-pill" id="hpAgent" title="坐席在线状态"><span class="hdot"></span>坐席: 检测中</span>
+            <span class="h-pill" id="hpLlm" title="AI 大模型可用性"><span class="hdot"></span>大模型: 检测中</span>
+            <span class="h-pill" id="hpPolling" title="巡检心跳与积压"><span class="hdot"></span>巡检: 检测中</span>
+            <span class="h-pill" id="hpKb" title="知识库加载状态"><span class="hdot"></span>知识库: 检测中</span>
+          </div>
+          <a href="/health" target="_blank" rel="noopener" style="font-size:12px;color:var(--muted);text-decoration:none">健康探针 JSON ↗</a>
+        </section>
+
+        <section class="kpi-grid" aria-label="核心运行指标">
+          <div class="card kpi-card">
+            <div class="kpi-top"><span class="kpi-label"><span class="dot" id="llmDot"></span>服务状态</span></div>
+            <div class="kpi-mid">
+              <div class="kpi-val status-wait" id="llmStatusCard">检测中...</div>
+              <span class="pulse-ring" id="pulseRing" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              </span>
+            </div>
+            <div class="kpi-foot" id="llmStatusMeta">正在检测模型服务...</div>
+          </div>
+
+          <div class="card kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+                已加载知识库
+              </span>
+            </div>
+            <div class="kpi-mid"><div class="kpi-val" id="kbCount">0</div></div>
+            <div class="kpi-foot" id="aiMeta">AI 模式: -</div>
+          </div>
+
+          <div class="card kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                监听中会话
+              </span>
+            </div>
+            <div class="kpi-mid"><div class="kpi-val" id="activeSessions">0</div></div>
+            <div class="kpi-foot">已自动回复 <span class="up" id="totalReplies">0</span> 次</div>
+          </div>
+
+          <div class="card kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+                解决率
+              </span>
+            </div>
+            <div class="kpi-mid"><div class="kpi-val" id="resolveRate">—</div></div>
+            <div class="kpi-foot">待人工接管 <span class="warn" id="humanCount">0</span> · 已转接 <span id="transferredCount">0</span></div>
+          </div>
+
+          <div class="card kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+                平均响应时长
+              </span>
+            </div>
+            <div class="kpi-mid"><div class="kpi-val" id="avgLatency">—</div></div>
+            <div class="kpi-foot">坐席状态：<span id="agentStatusCard">检测中...</span></div>
+          </div>
+        </section>
+
+        <section class="card" id="sessionsSection">
+          <div class="card-head">
+            <div class="card-title-wrap">
+              <h2 class="card-title">会话托管列表</h2>
+              <p class="card-desc">区分当前托管与已转接会话，支持一键确认发送草稿、转接人工客服组及采纳入库</p>
+            </div>
+            <div class="head-actions">
+              <div class="filter-pills" style="margin-right:4px">
+                <button class="filter-pill active" type="button" data-ovfilter="active" onclick="setOverviewSessionTab('active')">当前托管 (<span id="ovActiveCount">0</span>)</button>
+                <button class="filter-pill" type="button" data-ovfilter="transferred" onclick="setOverviewSessionTab('transferred')">已转接 (<span id="ovTransferredCount">0</span>)</button>
+                <button class="filter-pill" type="button" data-ovfilter="all" onclick="setOverviewSessionTab('all')">全部 (<span id="ovAllCount">0</span>)</button>
+              </div>
+              <button class="sm" type="button" onclick="toggleAllContexts(true)">展开全部上下文</button>
+              <button class="sm" type="button" onclick="toggleAllContexts(false)">收起全部</button>
+            </div>
+          </div>
+
+          <div id="aiActivityBar" class="activity-bar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0">
+              <span class="activity-dot"></span>
+              <span id="aiActivityText">AI 实时巡检中，等待客户新消息...</span>
+            </div>
+            <span id="aiActivityTime" style="font-size:11.5px;color:var(--muted)">—</span>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:20%">会话</th>
+                  <th style="width:13%">状态</th>
+                  <th style="width:26%">最新客户消息</th>
+                  <th style="width:25%">最新 AI 回复</th>
+                  <th style="width:16%">操作</th>
+                </tr>
+              </thead>
+              <tbody id="sessionsBody">
+                <tr class="empty-row"><td colspan="5" class="empty-state">暂无托管会话，新的客户咨询将在这里显示。</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="table-foot">
+            <span id="sessionTotalLabel">共 0 条会话</span>
+            <div class="pager">
+              <button class="xs" id="btnPrevPage" type="button" onclick="changeSessionPage(-1)" disabled>&lt;</button>
+              <span class="pager-num" id="sessionPageNum">1</span>
+              <button class="xs" id="btnNextPage" type="button" onclick="changeSessionPage(1)" disabled>&gt;</button>
+              <span class="text-link" style="margin-left:10px" onclick="switchView('sessions')">查看全部会话 &gt;</span>
+            </div>
+          </div>
+        </section>
+
+        <div class="ops-grid">
+          <section class="card ops-card" id="knowledgeSection">
+            <div class="card-head">
+              <div class="card-title-wrap">
+                <h2 class="card-title">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+                  知识库与训练
+                </h2>
+                <p class="card-desc">管理知识内容与即时命中测试，提升回答准确性</p>
+              </div>
+              <span class="text-link" onclick="switchView('knowledge')">知识库管理 ↗</span>
+            </div>
+
+            <div class="kb-tabs" role="tablist">
+              <button class="kb-tab active" type="button" data-kbtab="search" onclick="switchKbTab('search')">即时检索</button>
+              <button class="kb-tab" type="button" data-kbtab="docs" onclick="switchKbTab('docs')">文档(<span id="kbDocsNum">0</span>)</button>
+              <button class="kb-tab" type="button" data-kbtab="faqs" onclick="switchKbTab('faqs')">问答(<span id="kbFaqsNum">0</span>)</button>
+              <button class="kb-tab" type="button" data-kbtab="reviewed" onclick="switchKbTab('reviewed')">已审核(<span id="kbRevNum">0</span>)</button>
+            </div>
+
+            <div id="kbPaneSearch">
+              <div class="sample-chips">
+                <button class="chip-btn" type="button" onclick="quickTestKb('店里新到货，怎么增加库存？')">新到货加库存</button>
+                <button class="chip-btn" type="button" onclick="quickTestKb('库存数量怎么改？')">修改库存数量</button>
+                <button class="chip-btn" type="button" onclick="quickTestKb('药师帮订单怎么一键入库？')">药师帮入库</button>
+                <button class="chip-btn" type="button" onclick="quickTestKb('打印收费单怎么换纸张规格？')">收费单纸张</button>
+              </div>
+              <div class="kb-search-row">
+                <input id="kbQuery" type="text" placeholder="输入客户问题测试知识库命中..." onkeydown="if(event.key==='Enter') testKb()" />
+                <button class="primary sm" type="button" onclick="testKb()">测试命中</button>
+              </div>
+              <div id="kbHits" class="kb-hits">
+                <div style="font-size:12.5px;color:var(--muted);padding:6px 2px">输入问题或点击上方快捷词，使用与线上一致的混合检索与重排测试 Top-K 命中。</div>
+              </div>
+            </div>
+
+            <div id="kbPaneFiles" hidden>
+              <div id="kbFileList" class="kb-file-list"></div>
+              <div class="upload-zone" onclick="document.getElementById('kbUploadInput').click()">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#2563EB" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <div><strong>点击上传知识文档</strong>，支持 .docx / .xlsx / .csv / .md / .txt</div>
+                <div>上传后自动保存到 knowledge/ 并热重载</div>
+              </div>
+            </div>
+          </section>
+
+          <section class="card ops-card" id="configSection">
+            <div class="card-head">
+              <div class="card-title-wrap">
+                <h2 class="card-title">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                  机器人配置
+                </h2>
+                <p class="card-desc">运行模式、大模型服务与七鱼坐席控制</p>
+              </div>
+              <button class="soft-primary xs" type="button" onclick="switchView('config')">高级配置</button>
+            </div>
+
+            <div class="cfg-list">
+              <div class="cfg-row" style="flex-direction:column;align-items:stretch;gap:8px">
+                <div class="cfg-left">
+                  <span class="cfg-ico"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><polygon points="5 3 19 12 5 21 5 3"/></svg></span>
+                  <div>
+                    <div class="cfg-title">运行模式</div>
+                    <div class="cfg-sub">灰度期建议保持「仅填草稿」，确认稳定后再切「全自动发送」</div>
+                  </div>
+                </div>
+                <div class="mode-seg">
+                  <button id="btnDry" type="button" onclick="setMode('dry_run')">仅填草稿</button>
+                  <button id="btnPaused" type="button" onclick="setMode('paused')">暂停监听</button>
+                  <button id="btnAuto" type="button" onclick="setMode('auto')">全自动发送</button>
+                </div>
+              </div>
+
+              <div class="cfg-row">
+                <div class="cfg-left">
+                  <span class="cfg-ico"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/></svg></span>
+                  <div>
+                    <div class="cfg-title">模型与能力</div>
+                    <div class="cfg-sub" id="cfgModelSub">模型服务检测中...</div>
+                  </div>
+                </div>
+                <button id="btnStartLlm" class="primary xs" type="button" onclick="startLlmService()">启动服务</button>
+              </div>
+
+              <div class="cfg-row" style="flex-direction:column;align-items:stretch;gap:8px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                  <div class="cfg-left">
+                    <span class="cfg-ico"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>
+                    <div>
+                      <div class="cfg-title">七鱼坐席开关</div>
+                      <div class="cfg-sub" id="agentStatusMeta">尚未检测 · 保活关</div>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:5px">
+                    <button id="btnOnline" class="xs" type="button" onclick="setAgentOnline(true)">上线</button>
+                    <button id="btnOffline" class="danger xs" type="button" onclick="setAgentOnline(false)">下线</button>
+                  </div>
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding-top:6px;border-top:1px dashed var(--line)">
+                  <button id="btnToggleAutoLogin" class="xs" type="button" onclick="toggleAutoLogin()">自动登录：检测中</button>
+                  <button id="btnLogoutQiyu" class="danger xs" type="button" onclick="logoutQiyuAgent()" title="退出云端七鱼账号并关闭自动登录，方便在自己电脑紧急挤号">退出七鱼（让出账号）</button>
+                </div>
+              </div>
+
+              <div class="cfg-row clickable" onclick="switchView('config')">
+                <div class="cfg-left">
+                  <span class="cfg-ico"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg></span>
+                  <div>
+                    <div class="cfg-title">回复与转接策略</div>
+                    <div class="cfg-sub">提示词、阈值、安抚话术与转接组设置</div>
+                  </div>
+                </div>
+                <span style="color:var(--muted-2);font-size:16px">&rsaquo;</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="card ops-card" id="logsSection">
+            <div class="card-head">
+              <div class="card-title-wrap">
+                <h2 class="card-title">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                  实时运行日志
+                </h2>
+                <p class="card-desc">机器人运行状态、请求与响应等关键信息</p>
+              </div>
+              <div class="head-actions">
+                <button class="xs" id="btnPauseLogs" type="button" onclick="toggleLogsPause()">暂停刷新</button>
+                <button class="danger xs" id="btnClearLogs" type="button" onclick="clearLogs()">清空</button>
+              </div>
+            </div>
+            <div id="logBox" class="log-box"></div>
+          </section>
+        </div>
+      </div>
+
+      <!-- ==================== 视图 2：会话管理（对接 /api/sessions） ==================== -->
+      <div id="view-sessions" class="view-pane" hidden>
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">会话管理</h1>
+            <p class="page-sub">搜索、筛选并批量管理托管会话，支持侧边抽屉查看完整上下文与一键采纳入库</p>
+          </div>
+          <div class="head-controls">
+            <button class="sm" type="button" onclick="batchTakeoverSelected(true)">批量转人工</button>
+            <button class="soft-primary sm" type="button" onclick="batchTakeoverSelected(false)">批量恢复 AI</button>
+            <button class="primary sm" type="button" onclick="loadSessionsView()">刷新列表</button>
+          </div>
+        </div>
+
+        <section class="card">
+          <div class="toolbar">
+            <div class="filter-pills">
+              <button class="filter-pill active" type="button" data-sfilter="all" onclick="setSessionFilter('all')">全部 (<span id="smAllCount">0</span>)</button>
+              <button class="filter-pill" type="button" data-sfilter="ai" onclick="setSessionFilter('ai')">AI 接待中 (<span id="smAiCount">0</span>)</button>
+              <button class="filter-pill" type="button" data-sfilter="human" onclick="setSessionFilter('human')">待人工接管 (<span id="smHumanCount">0</span>)</button>
+              <button class="filter-pill" type="button" data-sfilter="transferred" onclick="setSessionFilter('transferred')">已转接 (<span id="smTransferredCount">0</span>)</button>
+            </div>
+            <div class="search-group">
+              <input id="smSearch" type="text" placeholder="搜索会话标题、消息内容或转人工原因..." onkeydown="if(event.key==='Enter'){ smPage=1; loadSessionsView(); }" />
+              <button class="primary sm" type="button" onclick="smPage=1; loadSessionsView()">搜索</button>
+            </div>
+          </div>
+
+          <div id="aiActivityBar" class="activity-bar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0">
+              <span class="activity-dot"></span>
+              <span id="aiActivityText">AI 实时巡检中，等待客户新消息...</span>
+            </div>
+            <span id="aiActivityTime" style="font-size:11.5px;color:var(--muted)">—</span>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:36px"><input type="checkbox" id="smSelectAll" onchange="toggleSelectAllSessions(this.checked)" aria-label="全选" /></th>
+                  <th style="width:20%">会话</th>
+                  <th style="width:13%">状态</th>
+                  <th style="width:24%">最新客户消息</th>
+                  <th style="width:23%">最新 AI 回复</th>
+                  <th style="width:16%">操作</th>
+                </tr>
+              </thead>
+              <tbody id="smTableBody">
+                <tr class="empty-row"><td colspan="6" class="empty-state">加载中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="table-foot">
+            <span id="smTotalLabel">共 0 条会话</span>
+            <div class="pager">
+              <button class="xs" id="smPrevBtn" type="button" onclick="smPage--; loadSessionsView()" disabled>&lt;</button>
+              <span class="pager-num" id="smPageNum">1</span>
+              <button class="xs" id="smNextBtn" type="button" onclick="smPage++; loadSessionsView()" disabled>&gt;</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ==================== 视图 3：知识库管理（对接 /api/kb/*） ==================== -->
+      <div id="view-knowledge" class="view-pane" hidden>
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">知识库管理</h1>
+            <p class="page-sub">上传资料、管理已加载文档与 FAQ、按条件浏览条目并即时测试混合检索命中</p>
+          </div>
+          <div class="head-controls">
+            <button class="sm" type="button" onclick="openAdoptModal('', '')">+ 手动补充问答</button>
+            <button class="primary sm" type="button" onclick="reloadKb().then(()=>loadKnowledgeView())">热重载知识库</button>
+          </div>
+        </div>
+
+        <div class="kb-mgr-top">
+          <!-- 左：文件上传与目录清单 -->
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title-wrap">
+                <h2 class="card-title">文档上传与来源文件</h2>
+                <p class="card-desc">上传后自动保存至 knowledge/ 并触发索引与向量热重载</p>
+              </div>
+              <button class="xs" type="button" onclick="loadKbFiles()">刷新文件</button>
+            </div>
+
+            <div class="upload-zone" id="kbDropZone" onclick="document.getElementById('kbUploadInput').click()">
+              <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="#2563EB" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              <div><strong>拖拽文件到此处，或点击上传</strong></div>
+              <div>支持 Word (.docx)、Excel (.xlsx)、CSV、Markdown (.md)、TXT，单文件 ≤ 20 MB</div>
+              <div id="kbUploadStatus" style="color:var(--primary);font-weight:600"></div>
+            </div>
+            <input id="kbUploadInput" type="file" hidden accept=".docx,.xlsx,.csv,.md,.txt" onchange="handleKbFileUpload(this.files)" />
+
+            <div style="margin-top:12px" id="kbDirFiles" class="kb-file-list"></div>
+          </section>
+
+          <!-- 右：全宽即时检索测试 -->
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title-wrap">
+                <h2 class="card-title">即时检索命中测试</h2>
+                <p class="card-desc">采用与真实客服一致的混合检索（向量 + BM25）及精排重排</p>
+              </div>
+            </div>
+            <div class="sample-chips">
+              <button class="chip-btn" type="button" onclick="quickTestKbFull('店里新到货，怎么增加库存？')">新到货加库存</button>
+              <button class="chip-btn" type="button" onclick="quickTestKbFull('库存数量怎么改？')">修改库存数量</button>
+              <button class="chip-btn" type="button" onclick="quickTestKbFull('药师帮订单怎么一键入库？')">药师帮入库</button>
+              <button class="chip-btn" type="button" onclick="quickTestKbFull('打印收费单怎么换纸张规格？')">收费单纸张</button>
+            </div>
+            <div class="kb-search-row">
+              <input id="kbFullQuery" type="text" placeholder="输入客户问题测试知识库命中..." onkeydown="if(event.key==='Enter') testKbFull()" />
+              <button class="primary sm" type="button" onclick="testKbFull()">测试命中</button>
+            </div>
+            <div id="kbFullHits" class="kb-hits" style="max-height:240px">
+              <div style="font-size:12.5px;color:var(--muted);padding:6px 2px">输入客户常见问法，立即检查命中的 Top-K 片段与相关度。</div>
+            </div>
+          </section>
+        </div>
+
+        <!-- 下：知识条目浏览与检索 -->
+        <section class="card">
+          <div class="toolbar">
+            <div class="filter-pills">
+              <button class="filter-pill active" type="button" data-kbtype="all" onclick="setKbItemType('all')">全部 (<span id="kbiAll">0</span>)</button>
+              <button class="filter-pill" type="button" data-kbtype="doc" onclick="setKbItemType('doc')">文档 (<span id="kbiDoc">0</span>)</button>
+              <button class="filter-pill" type="button" data-kbtype="faq" onclick="setKbItemType('faq')">问答 FAQ (<span id="kbiFaq">0</span>)</button>
+              <button class="filter-pill" type="button" data-kbtype="reviewed" onclick="setKbItemType('reviewed')">审核案例 (<span id="kbiRev">0</span>)</button>
+              <button class="filter-pill" type="button" data-kbtype="correction" onclick="setKbItemType('correction')">控制台纠错 (<span id="kbiCor">0</span>)</button>
+            </div>
+            <div class="search-group">
+              <select id="kbiFileFilter" onchange="kbiPage=1; loadKbItems()">
+                <option value="">全部来源文件</option>
+              </select>
+              <input id="kbiSearch" type="text" placeholder="按标题、正文或关键词过滤..." onkeydown="if(event.key==='Enter'){ kbiPage=1; loadKbItems(); }" />
+              <button class="primary sm" type="button" onclick="kbiPage=1; loadKbItems()">筛选</button>
+            </div>
+          </div>
+
+          <div id="kbiList" class="kb-entry-list"></div>
+
+          <div class="table-foot">
+            <span id="kbiTotalLabel">共 0 条知识</span>
+            <div class="pager">
+              <button class="xs" id="kbiPrevBtn" type="button" onclick="kbiPage--; loadKbItems()" disabled>&lt;</button>
+              <span class="pager-num" id="kbiPageNum">1</span>
+              <button class="xs" id="kbiNextBtn" type="button" onclick="kbiPage++; loadKbItems()" disabled>&gt;</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ==================== 视图 4：机器人配置（对接 /api/config） ==================== -->
+      <div id="view-config" class="view-pane" hidden>
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">机器人配置</h1>
+            <p class="page-sub">管理运行模式、知识检索阈值、系统人设提示词与人工转接策略，修改后立即在当前服务生效</p>
+          </div>
+          <div class="head-controls">
+            <button class="sm" type="button" onclick="loadConfigView()">恢复当前值</button>
+            <button id="btnSaveConfig" class="primary sm" type="button" onclick="saveConfigView()">保存配置</button>
+          </div>
+        </div>
+
+        <div class="cfg-page-grid">
+          <!-- 卡 1：基础运行与模型服务 -->
+          <section class="card" style="display:grid;gap:14px">
+            <div class="card-head" style="margin-bottom:0">
+              <div class="card-title-wrap">
+                <h2 class="card-title">基础信息与模型能力</h2>
+                <p class="card-desc">控制运行模式、模型能力与防抖合并窗口</p>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="cfgMode">当前运行模式</label>
+              <select id="cfgMode">
+                <option value="dry_run">仅填草稿（演练模式，人工审核后确认发送）</option>
+                <option value="paused">暂停监听（不处理新进线）</option>
+                <option value="auto">全自动发送（上线运行）</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label>Token Plan 一键场景预设</label>
+              <div class="sample-chips" style="margin:0">
+                <button class="chip-btn" type="button" onclick="applyModelPreset('balanced')">异构极速均衡（推荐）</button>
+                <button class="chip-btn" type="button" onclick="applyModelPreset('fast')">全极速省额度</button>
+                <button class="chip-btn" type="button" onclick="applyModelPreset('flagship')">旗舰高精度</button>
+              </div>
+              <small>按模型特色分工：主力回复负责自然亲和表达，质检模型交叉核对防幻觉，视觉模型专注软件报错截图</small>
+            </div>
+
+            <div class="cfg-form-grid">
+              <div class="field">
+                <label for="cfgLlmModel">主力回复模型（LLM_MODEL）</label>
+                <input id="cfgLlmModel" type="text" list="tpTextModels" placeholder="如 deepseek-v4.1-flash" />
+                <small>推荐 deepseek-v4.1-flash（600ms 亲和）或 qwen3.8-flash</small>
+              </div>
+              <div class="field">
+                <label for="cfgVerifyModel">质检与分流模型（LLM_VERIFY_MODEL）</label>
+                <input id="cfgVerifyModel" type="text" list="tpTextModels" placeholder="留空则复用主力模型" />
+                <small>推荐 qwen3.8-flash 与主力异构交叉质检</small>
+              </div>
+              <div class="field">
+                <label for="cfgVisionModel">视觉看图模型（VISION_MODEL）</label>
+                <input id="cfgVisionModel" type="text" list="tpVisionModels" placeholder="如 qwen3.7-plus" />
+                <small>推荐 qwen3.7-plus（界面弹窗专长）或 qwen4-max / qwen3.8-flash</small>
+              </div>
+              <div class="field">
+                <label for="cfgDebounceMs">消息合并防抖（毫秒）</label>
+                <input id="cfgDebounceMs" type="number" min="0" max="10000" step="100" />
+                <small>向量检索：<span id="cfgEmbedModelText">bge-m3</span></small>
+              </div>
+            </div>
+
+            <datalist id="tpTextModels">
+              <option value="deepseek-v4.1-flash">DeepSeek V4.1 Flash（极速亲和主力）</option>
+              <option value="qwen3.8-flash">Qwen 3.8 Flash（极速多模态/质检稳）</option>
+              <option value="qwen3.7-plus">Qwen 3.7 Plus（均衡多模态）</option>
+              <option value="qwen4-max">Qwen 4 Max（最新旗舰）</option>
+              <option value="qwen3.8-max">Qwen 3.8 Max（旗舰推理）</option>
+              <option value="deepseek-v4-pro">DeepSeek V4 Pro（深度推理）</option>
+              <option value="qwen3.7-max">Qwen 3.7 Max</option>
+              <option value="qwen3.6-flash">Qwen 3.6 Flash</option>
+              <option value="glm-5.4">GLM 5.4（强制深度思考）</option>
+              <option value="auto">Auto（平台智能路由）</option>
+            </datalist>
+            <datalist id="tpVisionModels">
+              <option value="qwen3.7-plus">Qwen 3.7 Plus（软件界面/截图专长）</option>
+              <option value="qwen3.8-flash">Qwen 3.8 Flash（极速省额度看图）</option>
+              <option value="qwen4-max">Qwen 4 Max（旗舰多模态）</option>
+              <option value="qwen3.8-max">Qwen 3.8 Max</option>
+              <option value="qwen3.7-max">Qwen 3.7 Max</option>
+              <option value="qwen3.6-flash">Qwen 3.6 Flash</option>
+            </datalist>
+
+            <div class="cfg-row">
+              <div class="cfg-left">
+                <div>
+                  <div class="cfg-title">模型服务与七鱼坐席快捷操作</div>
+                  <div class="cfg-sub" id="cfgRuntimeState">检测中...</div>
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button id="cfgBtnStartLlm" class="primary xs" type="button" onclick="startLlmService()">启动本地模型</button>
+                <button class="xs" type="button" onclick="setAgentOnline(true)">坐席上线</button>
+                <button class="danger xs" type="button" onclick="setAgentOnline(false)">坐席下线</button>
+                <button id="cfgBtnAutoLogin" class="xs" type="button" onclick="toggleAutoLogin()">自动登录：检测中</button>
+                <button class="danger xs" type="button" onclick="logoutQiyuAgent()">退出七鱼</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 卡 2：知识检索与严格护栏 -->
+          <section class="card" style="display:grid;gap:14px">
+            <div class="card-head" style="margin-bottom:0">
+              <div class="card-title-wrap">
+                <h2 class="card-title">知识检索策略</h2>
+                <p class="card-desc">调整 Top-K 召回数量、命中阈值与严格模式护栏</p>
+              </div>
+            </div>
+
+            <div class="switch-row">
+              <label><input type="checkbox" id="cfgStrictMode" /> 严格知识库模式</label>
+              <span>未命中高置信资料时绝不瞎编，自动引导截图或转人工</span>
+            </div>
+
+            <div class="cfg-form-grid">
+              <div class="field">
+                <label for="cfgTopK">Top-K 检索条数（1~10）</label>
+                <input id="cfgTopK" type="number" min="1" max="10" step="1" />
+                <small>推荐 3~4，兼顾多角度召回与推理速度</small>
+              </div>
+              <div class="field">
+                <label for="cfgMinScore">最低命中阈值（0.10~0.99）</label>
+                <input id="cfgMinScore" type="number" min="0.1" max="0.99" step="0.01" />
+                <small>分数低于该值视为未命中知识库</small>
+              </div>
+              <div class="field">
+                <label for="cfgDirectFaq">FAQ 直出阈值（0.50~1.00）</label>
+                <input id="cfgDirectFaq" type="number" min="0.5" max="1" step="0.01" />
+                <small>完整命中标准 FAQ 时免模型直接返回</small>
+              </div>
+              <div class="field">
+                <label for="cfgMaxImgs">回复最多附带手册截图（0~5）</label>
+                <input id="cfgMaxImgs" type="number" min="0" max="5" step="1" />
+                <small>设为 0 则仅发送纯文字指引</small>
+              </div>
+            </div>
+          </section>
+
+          <!-- 卡 3：回复人设与转接策略（全宽） -->
+          <section class="card" style="grid-column:1 / -1;display:grid;gap:14px">
+            <div class="card-head" style="margin-bottom:0">
+              <div class="card-title-wrap">
+                <h2 class="card-title">回复策略与人工转接配置</h2>
+                <p class="card-desc">配置客服语气人设、转人工前安抚话术与自动转接目标组</p>
+              </div>
+            </div>
+
+            <div class="cfg-form-grid">
+              <div class="switch-row">
+                <label><input type="checkbox" id="cfgSendHandoff" /> 转人工前发送安抚话术</label>
+                <span>关闭则静默转接，不发安抚消息</span>
+              </div>
+              <div class="switch-row">
+                <label><input type="checkbox" id="cfgAutoTransfer" /> 自动转接人工客服组</label>
+                <span>全自动模式下触发转人工时自动点击转接</span>
+              </div>
+            </div>
+
+            <div class="cfg-form-grid">
+              <div class="field">
+                <label for="cfgTransferTarget">转接目标客服组</label>
+                <input id="cfgTransferTarget" type="text" placeholder="例如：光谱云诊/客服组" />
+              </div>
+              <div class="field">
+                <label for="cfgHandoffText">转人工前安抚话术</label>
+                <input id="cfgHandoffText" type="text" maxlength="300" />
+              </div>
+              <div class="field full">
+                <label for="cfgFallbackText">异常兜底回复话术</label>
+                <input id="cfgFallbackText" type="text" maxlength="300" />
+              </div>
+              <div class="field full">
+                <label for="cfgSystemPrompt">系统人设提示词（LLM System Prompt）</label>
+                <textarea id="cfgSystemPrompt" rows="3" maxlength="2000"></textarea>
+              </div>
+              <div class="field full">
+                <label for="cfgAlertWebhook">异常告警 Webhook 地址（企微机器人 / 钉钉 / 飞书，选填）</label>
+                <div style="display:flex;gap:8px;align-items:center">
+                  <input id="cfgAlertWebhook" type="url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." style="flex:1" />
+                  <button class="sm" type="button" id="btnTestAlert" onclick="testAlertWebhook()">发送测试告警</button>
+                </div>
+                <small id="cfgAlertMeta">七鱼掉线、遇验证码、大模型不可用或浏览器异常时自动推送（同类 10 分钟冷却防刷屏）</small>
+              </div>
+            </div>
+
+            <div class="switch-row" style="background:var(--primary-soft);border-color:var(--primary-border)">
+              <label><input type="checkbox" id="cfgPersistEnv" checked /> <span id="cfgPersistLabel">同时保存到持久化配置文件（重启服务后依然保留）</span></label>
+              <button class="primary sm" type="button" onclick="saveConfigView()">保存并生效</button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- 会话详情抽屉 -->
+  <div id="sessionDrawerMask" class="drawer-mask" onclick="if(event.target===this) closeSessionDrawer()">
+    <div class="drawer" role="dialog" aria-label="会话上下文详情">
+      <div class="drawer-head">
+        <div>
+          <h3 id="drawerTitle" style="font-size:16px">会话详情</h3>
+          <div id="drawerSub" style="font-size:12px;color:var(--muted);margin-top:2px"></div>
+        </div>
+        <button class="xs" type="button" onclick="closeSessionDrawer()">关闭</button>
+      </div>
+      <div id="drawerBody" class="drawer-body"></div>
+      <div id="drawerFoot" class="drawer-foot"></div>
+    </div>
+  </div>
+
+  <!-- 通知弹窗 -->
+  <div id="notifPop" class="popover" role="dialog" aria-label="系统通知">
+    <h4>系统通知与异常</h4>
+    <div id="notifList" class="popover-list"><div class="popover-item">暂无异常通知</div></div>
+  </div>
+
+  <!-- 帮助弹窗 -->
+  <div id="helpPop" class="popover" role="dialog" aria-label="快速指引">
+    <h4>控制台快速指引</h4>
+    <div class="popover-list">
+      <div class="popover-item"><strong>1. 知识库管理：</strong>点击左侧「知识库」可直接上传文档、浏览全部条目并测试混合检索命中。</div>
+      <div class="popover-item"><strong>2. 演练与人工审核：</strong>「仅填草稿」模式下可在会话列表中微调回复并一键确认发送给客户。</div>
+      <div class="popover-item"><strong>3. 机器人配置：</strong>点击左侧「机器人配置」可实时调整模型、阈值、安抚话术和转接开关，重启后依然保留。</div>
+    </div>
+  </div>
+
+  <!-- 手动补充 / 采纳知识弹窗 -->
+  <div id="adoptModal" class="modal-mask" onclick="if(event.target===this) closeAdoptModal()">
+    <div class="modal-box">
+      <h3>补充 / 采纳知识入库（保存后自动热重载并立即生效）</h3>
+      <div class="form-field">
+        <label for="adoptModule">所属模块</label>
+        <select id="adoptModule">
+          <option value="问诊与处方">问诊与处方</option>
+          <option value="库存与采购">库存与采购</option>
+          <option value="收费与药房">收费与药房</option>
+          <option value="医保与追溯码">医保与追溯码</option>
+          <option value="系统安装与登录">系统安装与登录</option>
+          <option value="设备与打印">设备与打印</option>
+          <option value="统计与GSP">统计与GSP</option>
+          <option value="营销与微诊所">营销与微诊所</option>
+          <option value="账号与诊所管理">账号与诊所管理</option>
+          <option value="预约与挂号">预约与挂号</option>
+          <option value="其他">其他</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label for="adoptQuestion">客户问题（可微调成更通用的问法）</label>
+        <input id="adoptQuestion" type="text" placeholder="例如：手机端怎么出库扫追溯码？" />
+      </div>
+      <div class="form-field">
+        <label for="adoptAnswer">标准回复话术（AI 以后遇到同类问题将按此参考）</label>
+        <textarea id="adoptAnswer" rows="4" placeholder="填写准确的标准回复步骤..."></textarea>
+      </div>
+      <div class="form-field">
+        <label for="adoptKeywords">检索关键词（可选，空格分隔）</label>
+        <input id="adoptKeywords" type="text" placeholder="留空则自动使用模块+问题" />
+      </div>
+      <div class="modal-actions">
+        <button type="button" onclick="closeAdoptModal()">取消</button>
+        <button id="btnSaveAdopt" class="primary" type="button" onclick="submitAdopt()">保存并立即生效</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    const expandedSessions = new Set();
+    let latestSessionIds = [];
+    let latestSessionsMap = {};
+    let lastSessionsRenderKey = '';
+    let lastLogsRenderKey = '';
+    let logsPaused = false;
+    let currentKbTab = 'search';
+    let currentView = 'overview';
+    let sessionPage = 1;
+    const SESSION_PAGE_SIZE = 5;
+    let latestKbBreakdown = null;
+    let toastTimer = null;
+
+    // 会话管理独立视图状态
+    let ovSessionTab = 'active';
+    let smStatus = 'all';
+    let smPage = 1;
+    const smSelected = new Set();
+
+    function renderAiStageBadge(s) {
+      if (!s || !s.aiStage || s.aiStage === 'idle') return '';
+      const map = {
+        debouncing: { cls: 'busy', label: '防抖合并中' },
+        vision: { cls: 'busy', label: '视觉识图中' },
+        thinking: { cls: 'busy', label: 'AI 思考生成中' },
+        draft_ready: { cls: 'ready', label: '草稿待发送' },
+        replied: { cls: 'done', label: 'AI 已处理' },
+        handoff: { cls: 'ready', label: 'AI 建议转人工' },
+        skipped: { cls: 'skip', label: '未处理' },
+        error: { cls: 'err', label: '处理异常' },
+      };
+      const meta = map[s.aiStage] || { cls: 'skip', label: s.aiStage };
+      const t = s.aiStageAt ? ' · ' + new Date(s.aiStageAt).toLocaleTimeString() : '';
+      const detail = s.aiStageDetail ? esc(s.aiStageDetail) : meta.label;
+      return `<div class="ai-stage-tag ${meta.cls}" title="${detail}${t}"><strong>${meta.label}</strong>：${detail}</div>`;
+    }
+
+    function renderStatusBadge(s) {
+      let main = '';
+      if (s.status === 'transferred') {
+        const tStr = s.transferredAt ? ' · ' + new Date(s.transferredAt).toLocaleTimeString() : '';
+        const target = s.transferredTo ? '已转至 ' + esc(s.transferredTo) + tStr : '已转接至人工客服组' + tStr;
+        main = '<span class="status-pill transferred"><span class="sdot"></span>已转接人工</span><div class="src-note">' + target + '</div>';
+      } else if (s.status === 'human') {
+        main = '<span class="status-pill human"><span class="sdot"></span>待人工接管</span>' + (s.handoffReason ? '<div class="src-note">' + esc(s.handoffReason) + '</div>' : '');
+      } else {
+        main = '<span class="status-pill ai"><span class="sdot"></span>AI 接待中</span>';
+      }
+      return main + renderAiStageBadge(s);
+    }
+
+    function setOverviewSessionTab(tab) {
+      ovSessionTab = tab;
+      sessionPage = 1;
+      document.querySelectorAll('[data-ovfilter]').forEach(b => b.classList.toggle('active', b.dataset.ovfilter === tab));
+      lastSessionsRenderKey = '';
+      refresh();
+    }
+
+    // 知识库独立视图状态
+    let kbiType = 'all';
+    let kbiPage = 1;
+
+    // 演练模式待审核草稿的本地编辑缓存（防止定时刷新冲掉正在修改的文字）
+    const draftEdits = {};
+    let sendingDraftSid = '';
+
+    function getDraftValue(s) {
+      if (!s || !s.pendingDraft) return '';
+      const edit = draftEdits[s.sessionId];
+      return edit?.createdAt === s.pendingDraft.createdAt ? edit.value : s.pendingDraft.text;
+    }
+    function onDraftInput(sid, value, createdAt) {
+      draftEdits[sid] = { value, createdAt };
+    }
+    function renderDraftCard(s, scope) {
+      if (!s || !s.pendingDraft) return '';
+      const d = s.pendingDraft;
+      const val = getDraftValue(s);
+      const old = draftEdits[s.sessionId];
+      const imgNote = (d.replyImages && d.replyImages.length)
+        ? `<span class="tag warn">将附带发送 ${d.replyImages.length} 张手册截图</span>`
+        : '';
+      const busy = sendingDraftSid === s.sessionId;
+      const taId = `draftInput_${scope}_${s.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+      return `<div class="draft-card">
+        <div class="draft-head">
+          <span>待审核草稿（演练模式 · 来源: ${esc(d.source || '-')}）</span>
+          ${imgNote}
+        </div>
+        ${old && old.createdAt !== d.createdAt ? '<details><summary>原草稿已过期，查看之前的编辑</summary><pre>'+esc(old.value)+'</pre></details>' : ''}
+        <textarea id="${taId}" class="draft-textarea" oninput="onDraftInput('${esc(s.sessionId)}', this.value, ${d.createdAt})" placeholder="可直接微调回复内容后点击确认发送...">${esc(val)}</textarea>
+        <div class="draft-foot">
+          <span class="draft-hint">点击「确认发送」后，云端工作台将自动切到该会话并发送给客户</span>
+          <div class="op-btns">
+            <button class="xs" type="button" ${busy ? 'disabled' : ''} onclick="discardDraft('${esc(s.sessionId)}')">丢弃草稿</button>
+            <button class="primary xs" type="button" ${busy ? 'disabled' : ''} onclick="sendDraft('${esc(s.sessionId)}', '${taId}', ${d.createdAt})">${busy ? '发送中...' : '确认发送给客户'}</button>
+          </div>
+        </div>
+      </div>`;
+    }
+    function openDraftEditor(sid) {
+      expandedSessions.add(sid);
+      lastSessionsRenderKey = '';
+      refresh();
+    }
+    async function sendDraft(sid, textareaId, createdAt) {
+      if (sendingDraftSid) return;
+      const ta = textareaId ? document.getElementById(textareaId) : null;
+      const s = latestSessionsMap[sid];
+      if (s?.pendingDraft?.createdAt !== createdAt) { showToast('草稿已更新，请重新核对', true); return; }
+      const text = ta ? ta.value.trim() : getDraftValue(s).trim();
+      if (!text) { showToast('草稿内容不能为空', true); return; }
+      sendingDraftSid = sid;
+      lastSessionsRenderKey = '';
+      try {
+        const res = await fetch('/api/session/send-draft', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: sid, text, createdAt }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '发送草稿失败', true);
+          return;
+        }
+        delete draftEdits[sid];
+        showToast('已确认发送给客户' + (data.imageCount ? `（含 ${data.imageCount} 张截图）` : ''));
+        await refresh();
+        if (currentView === 'sessions') await loadSessionsView();
+        if (document.getElementById('sessionDrawerMask').classList.contains('open')) {
+          await openSessionDrawer(sid);
+        }
+      } catch (err) {
+        showToast('发送请求失败：' + (err.message || err), true);
+      } finally {
+        sendingDraftSid = '';
+        lastSessionsRenderKey = '';
+        await refresh();
+      }
+    }
+    async function sendDraftQuick(sid, createdAt) {
+      await sendDraft(sid, '', createdAt);
+    }
+    async function discardDraft(sid) {
+      const res = await fetch('/api/session/discard-draft', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sid }),
+      });
+      if (!res.ok) { showToast('丢弃草稿失败', true); return; }
+      delete draftEdits[sid];
+      lastSessionsRenderKey = '';
+      showToast('已丢弃该条草稿');
+      await refresh();
+      if (currentView === 'sessions') await loadSessionsView();
+      if (document.getElementById('sessionDrawerMask').classList.contains('open')) {
+        await openSessionDrawer(sid);
+      }
+    }
+
+    function showToast(msg, isError) {
+      const el = document.getElementById('toast');
+      if (!el) return;
+      el.textContent = msg;
+      el.className = 'toast show' + (isError ? ' err' : '');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.className = 'toast'; }, isError ? 6000 : 2800);
+    }
+
+    function toggleSidebar(force) {
+      const sb = document.getElementById('appSidebar');
+      const bd = document.getElementById('sidebarBackdrop');
+      const open = typeof force === 'boolean' ? force : !sb.classList.contains('open');
+      sb.classList.toggle('open', open);
+      bd.classList.toggle('open', open);
+    }
+
+    function resolveHashView(hash) {
+      const h = (hash || '').replace(/^#/, '');
+      if (h === 'sessions' || h === 'sessionsSection') return 'sessions';
+      if (h === 'knowledge' || h === 'knowledgeSection') return 'knowledge';
+      if (h === 'config' || h === 'configSection') return 'config';
+      return 'overview';
+    }
+
+    function switchView(view, skipHash) {
+      currentView = view;
+      for (const name of ['overview', 'sessions', 'knowledge', 'config']) {
+        const pane = document.getElementById('view-' + name);
+        if (pane) pane.hidden = name !== view;
+      }
+      document.querySelectorAll('.nav-item[data-view]').forEach(a => {
+        a.classList.toggle('active', a.dataset.view === view);
+      });
+      if (!skipHash) {
+        history.replaceState(null, '', '#' + view);
+      }
+      toggleSidebar(false);
+      window.scrollTo({ top: 0 });
+      if (view === 'sessions') loadSessionsView();
+      else if (view === 'knowledge') loadKnowledgeView();
+      else if (view === 'config') loadConfigView();
+      return false;
+    }
+
+    window.addEventListener('hashchange', () => switchView(resolveHashView(location.hash), true));
+
+    function togglePopover(id) {
+      for (const pid of ['notifPop', 'helpPop']) {
+        const el = document.getElementById(pid);
+        if (!el) continue;
+        if (pid === id) el.classList.toggle('open');
+        else el.classList.remove('open');
+      }
+    }
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.popover') && !e.target.closest('.icon-btn')) {
+        document.querySelectorAll('.popover.open').forEach(p => p.classList.remove('open'));
+      }
+    });
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function formatUptime(startedAt) {
+      if (!startedAt) return '运行正常';
+      const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+      const d = Math.floor(sec / 86400);
+      const h = Math.floor((sec % 86400) / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      if (d > 0) return '已稳定运行 ' + d + ' 天 ' + h + ' 小时';
+      if (h > 0) return '已稳定运行 ' + h + ' 小时 ' + m + ' 分钟';
+      return '已稳定运行 ' + Math.max(1, m) + ' 分钟';
+    }
+
+    function switchKbTab(tab) {
+      currentKbTab = tab;
+      document.querySelectorAll('.kb-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.kbtab === tab);
+      });
+      const isSearch = tab === 'search';
+      document.getElementById('kbPaneSearch').hidden = !isSearch;
+      document.getElementById('kbPaneFiles').hidden = isSearch;
+      if (!isSearch) renderKbFileList();
+    }
+
+    function renderKbFileList() {
+      const list = document.getElementById('kbFileList');
+      const b = latestKbBreakdown;
+      if (!b) {
+        list.innerHTML = '<div class="kb-file-row"><span>正在加载知识库统计...</span></div>';
+        return;
+      }
+      if (currentKbTab === 'reviewed') {
+        list.innerHTML =
+          '<div class="kb-file-row"><span>人工审核案例库</span><span class="tag green">' + b.reviewedCases + ' 条</span></div>' +
+          '<div class="kb-file-row"><span>控制台审核纠错</span><span class="tag">' + b.corrections + ' 条</span></div>' +
+          '<div class="kb-file-row"><span>图文手册章节</span><span class="tag gray">' + b.manualChapters + ' 章</span></div>';
+        return;
+      }
+      const wantFaq = currentKbTab === 'faqs';
+      const files = (b.files || []).filter(f => Boolean(f.isFaq) === wantFaq);
+      if (!files.length) {
+        list.innerHTML = '<div class="kb-file-row"><span>当前分类暂无文件</span></div>';
+        return;
+      }
+      list.innerHTML = files.map(f =>
+        '<div class="kb-file-row"><span>' + esc(f.name) + '</span><span class="tag ' + (f.isFaq ? '' : 'green') + '">' + f.count + ' 条</span></div>'
+      ).join('');
+    }
+
+    function toggleContext(sid) {
+      if (expandedSessions.has(sid)) expandedSessions.delete(sid);
+      else expandedSessions.add(sid);
+      lastSessionsRenderKey = '';
+      refresh();
+    }
+    function toggleAllContexts(expand) {
+      expandedSessions.clear();
+      if (expand) latestSessionIds.forEach(id => expandedSessions.add(id));
+      lastSessionsRenderKey = '';
+      refresh();
+    }
+    function changeSessionPage(delta) {
+      const totalPages = Math.max(1, Math.ceil(latestSessionIds.length / SESSION_PAGE_SIZE));
+      sessionPage = Math.min(totalPages, Math.max(1, sessionPage + delta));
+      lastSessionsRenderKey = '';
+      refresh();
+    }
+
+    function openAdoptModal(question, answer) {
+      document.getElementById('adoptQuestion').value = (question || '').replace(/\s*\[\+\d+张截图\]$/, '').trim();
+      document.getElementById('adoptAnswer').value = (answer || '').trim();
+      document.getElementById('adoptKeywords').value = '';
+      document.getElementById('adoptModal').classList.add('open');
+    }
+    function adoptFromSession(sid, msgIdx) {
+      const s = latestSessionsMap[sid];
+      if (!s || !s.messages || !s.messages[msgIdx]) return;
+      const cur = s.messages[msgIdx];
+      let q = '';
+      let a = '';
+      if (cur.role === 'visitor') {
+        q = cur.text;
+        for (let i = msgIdx + 1; i < s.messages.length; i++) {
+          if (s.messages[i].role === 'staff' || s.messages[i].role === 'ai') { a = s.messages[i].text; break; }
+        }
+      } else {
+        a = cur.text;
+        for (let i = msgIdx - 1; i >= 0; i--) {
+          if (s.messages[i].role === 'visitor') { q = s.messages[i].text; break; }
+        }
+      }
+      openAdoptModal(q, a);
+    }
+    function closeAdoptModal() { document.getElementById('adoptModal').classList.remove('open'); }
+    async function submitAdopt() {
+      const btn = document.getElementById('btnSaveAdopt');
+      const module = document.getElementById('adoptModule').value;
+      const question = document.getElementById('adoptQuestion').value.trim();
+      const answer = document.getElementById('adoptAnswer').value.trim();
+      const keywords = document.getElementById('adoptKeywords').value.trim();
+      if (!question || !answer) { showToast('请填写客户问题和标准回复话术', true); return; }
+      btn.disabled = true;
+      btn.textContent = '入库并重载中...';
+      try {
+        const res = await fetch('/api/kb/add', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ module, question, answer, keywords })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) { showToast(data.error || '入库失败', true); return; }
+        closeAdoptModal();
+        showToast('已成功入库并热重载，当前知识库共 ' + data.count + ' 条记录');
+        await refresh();
+        if (currentView === 'knowledge') await loadKnowledgeView();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '保存并立即生效';
+      }
+    }
+
+    function toggleLogsPause() {
+      logsPaused = !logsPaused;
+      const btn = document.getElementById('btnPauseLogs');
+      btn.textContent = logsPaused ? '继续刷新' : '暂停刷新';
+      btn.className = logsPaused ? 'soft-primary xs' : 'xs';
+      if (!logsPaused) { lastLogsRenderKey = ''; refresh(); }
+    }
+    async function clearLogs() {
+      if (!confirm('确认清空当前控制台显示的运行日志？')) return;
+      await fetch('/api/logs/clear', { method: 'POST' });
+      lastLogsRenderKey = '';
+      showToast('运行日志已清空');
+      await refresh();
+    }
+
+    // ==================== 视图 2：会话管理 (/api/sessions) ====================
+    function setSessionFilter(status) {
+      smStatus = status;
+      smPage = 1;
+      document.querySelectorAll('[data-sfilter]').forEach(b => b.classList.toggle('active', b.dataset.sfilter === status));
+      loadSessionsView();
+    }
+
+    function toggleSelectAllSessions(checked) {
+      document.querySelectorAll('.sm-check').forEach(cb => {
+        cb.checked = checked;
+        if (checked) smSelected.add(cb.value);
+        else smSelected.delete(cb.value);
+      });
+    }
+
+    function toggleOneSession(sid, checked) {
+      if (checked) smSelected.add(sid);
+      else smSelected.delete(sid);
+    }
+
+    async function batchTakeoverSelected(takeover) {
+      const ids = Array.from(smSelected);
+      if (!ids.length) { showToast('请先勾选至少一个会话', true); return; }
+      if (takeover && !confirm('确认将选中的 ' + ids.length + ' 个会话批量转人工接管？')) return;
+      const res = await fetch('/api/sessions/batch-takeover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionIds: ids, takeover })
+      });
+      const data = await res.json();
+      if (!res.ok) { showToast(data.error || '批量操作失败', true); return; }
+      smSelected.clear();
+      document.getElementById('smSelectAll').checked = false;
+      showToast(
+        takeover
+          ? (data.errors && data.errors.length
+              ? `已标记人工接管，七鱼成功转接 ${data.transferred || 0}/${data.count}（失败：${data.errors[0]}）`
+              : `已批量转人工并成功转接七鱼客服组 (${data.transferred || 0}/${data.count})`)
+          : '已恢复 ' + data.count + ' 个会话的 AI 托管',
+        Boolean(takeover && data.errors && data.errors.length),
+      );
+      await Promise.all([refresh(), loadSessionsView()]);
+    }
+
+    async function loadSessionsView() {
+      const q = document.getElementById('smSearch')?.value.trim() || '';
+      const params = new URLSearchParams({ status: smStatus, q, page: String(smPage), pageSize: '10' });
+      const res = await fetch('/api/sessions?' + params.toString());
+      if (!res.ok) return;
+      const data = await res.json();
+      document.getElementById('smAllCount').textContent = data.allCount;
+      document.getElementById('smAiCount').textContent = data.aiCount;
+      document.getElementById('smHumanCount').textContent = data.humanCount;
+      document.getElementById('smTransferredCount').textContent = data.transferredCount || 0;
+      document.getElementById('smTotalLabel').textContent = '共 ' + data.total + ' 条匹配会话';
+      document.getElementById('smPageNum').textContent = data.page + ' / ' + data.totalPages;
+      document.getElementById('smPrevBtn').disabled = data.page <= 1;
+      document.getElementById('smNextBtn').disabled = data.page >= data.totalPages;
+
+      const tbody = document.getElementById('smTableBody');
+      if (!data.items.length) {
+        tbody.innerHTML = '<tr class="empty-row"><td colspan="6" class="empty-state">当前条件下暂无会话记录。</td></tr>';
+        return;
+      }
+      tbody.innerHTML = data.items.map(s => {
+        const isHuman = s.status === 'human';
+        const isTransferred = s.status === 'transferred';
+        const checked = smSelected.has(s.sessionId) ? 'checked' : '';
+        return `
+        <tr>
+          <td><input class="sm-check" type="checkbox" value="${esc(s.sessionId)}" ${checked} onchange="toggleOneSession('${esc(s.sessionId)}', this.checked)" /></td>
+          <td>
+            <div class="sess-cell">
+              <span class="sess-avatar"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>
+              <div>
+                <div class="sess-title">${esc(s.title)}</div>
+                <div class="sess-id">会话 ${esc(s.sessionId)} · ${(s.messages || []).length} 条消息</div>
+              </div>
+            </div>
+          </td>
+          <td>${renderStatusBadge(s)}</td>
+          <td><div class="clamp-2">${esc(s.lastVisitorText || '-')}</div>${s.diagnosis ? '<div class="diag-note">' + esc(s.diagnosis) + '</div>' : ''}</td>
+          <td>${s.pendingDraft ? '<span class="draft-pill">待确认发送</span><div class="clamp-2">' + esc(s.pendingDraft.text) + '</div>' : '<div class="clamp-2">' + esc(s.lastReplyText || '-') + '</div>'}${s.lastSource ? '<div class="src-note">来源: ' + esc(s.lastSource) + '</div>' : ''}</td>
+          <td>
+            <div class="op-btns">
+              ${s.pendingDraft ? `<button class="primary xs" type="button" onclick="sendDraftQuick('${esc(s.sessionId)}', ${s.pendingDraft.createdAt})">确认发送</button>` : ''}
+              <button class="xs" type="button" onclick="openSessionDrawer('${esc(s.sessionId)}')">${s.pendingDraft ? '编辑发送' : '查看详情'}</button>
+              ${isTransferred
+                ? `<button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
+                : isHuman
+                  ? `<button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
+                  : `<button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
+            </div>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function openSessionDrawer(sid) {
+      const res = await fetch('/api/sessions/' + encodeURIComponent(sid));
+      if (!res.ok) { showToast('未找到该会话详情', true); return; }
+      const s = await res.json();
+      latestSessionsMap[s.sessionId] = s;
+      document.getElementById('drawerTitle').textContent = s.title;
+      document.getElementById('drawerSub').textContent = '会话 ' + s.sessionId + ' · 更新于 ' + new Date(s.updatedAt).toLocaleString();
+
+      const parts = [];
+      if (s.handoffSummary) parts.push('<div class="summary-box">' + esc(s.handoffSummary) + '</div>');
+      if (s.diagnosis) parts.push('<div class="diag-note">' + esc(s.diagnosis) + '</div>');
+      if (s.pendingDraft) parts.push(renderDraftCard(s, 'drawer'));
+      const msgs = s.messages || [];
+      parts.push('<div class="ctx-list" style="max-height:none">' + (msgs.length ? msgs.map((m, idx) => {
+        const t = new Date(m.time).toLocaleTimeString();
+        const roleLabel = m.role === 'visitor' ? '客户' : m.role === 'staff' ? '人工客服' : m.role === 'ai' ? 'AI 客服' : '系统/转接';
+        const cls = m.role === 'visitor' ? 'ctx-visitor' : m.role === 'staff' ? 'ctx-staff' : m.role === 'ai' ? 'ctx-ai' : 'ctx-system';
+        const adoptBtn = (m.role === 'staff' || m.role === 'visitor')
+          ? `<button class="primary xs" type="button" onclick="adoptFromSession('${esc(s.sessionId)}', ${idx})">采纳入库</button>`
+          : '';
+        const imgsHtml = (m.images && m.images.length)
+          ? `<div class="ctx-imgs">${m.images.map(u => {
+              const src = u.startsWith('data:image/') ? u : '/api/img?url=' + encodeURIComponent(u);
+              return `<a href="${esc(src)}" target="_blank" rel="noopener"><img src="${esc(src)}" loading="lazy" alt="聊天截图" /></a>`;
+            }).join('')}</div>`
+          : '';
+        return `<div class="ctx-msg ${cls}"><div class="ctx-meta"><span>${roleLabel} · ${t}${m.meta ? ' · ' + esc(m.meta) : ''}</span>${adoptBtn}</div><div>${esc(m.text)}</div>${imgsHtml}</div>`;
+      }).join('') : '<div class="empty-state">暂无消息记录</div>') + '</div>');
+      document.getElementById('drawerBody').innerHTML = parts.join('');
+
+      const isHuman = s.status === 'human';
+      const isTransferred = s.status === 'transferred';
+      document.getElementById('drawerFoot').innerHTML =
+        `<div>${renderStatusBadge(s)}</div>` +
+        `<div class="head-actions">${isTransferred
+          ? `<button class="sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`
+          : isHuman
+            ? `<button class="soft-primary sm" type="button" onclick="transferSessionNow('${esc(s.sessionId)}').then(()=>openSessionDrawer('${esc(s.sessionId)}'))">转接客服组</button><button class="primary sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`
+            : `<button class="soft-primary sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">转人工接管</button>`}</div>`;
+      document.getElementById('sessionDrawerMask').classList.add('open');
+    }
+    function closeSessionDrawer() { document.getElementById('sessionDrawerMask').classList.remove('open'); }
+
+    // ==================== 视图 3：知识库管理 (/api/kb/*) ====================
+    async function loadKnowledgeView() {
+      await Promise.all([loadKbFiles(), loadKbItems()]);
+    }
+
+    async function loadKbFiles() {
+      const res = await fetch('/api/kb/files');
+      if (!res.ok) return;
+      const data = await res.json();
+      const box = document.getElementById('kbDirFiles');
+      const sel = document.getElementById('kbiFileFilter');
+      const prevVal = sel.value;
+      sel.innerHTML = '<option value="">全部来源文件</option>' +
+        data.files.map(f => `<option value="${esc(f.name)}">${esc(f.name)} (${f.entries})</option>`).join('');
+      sel.value = prevVal;
+
+      if (!data.files.length) {
+        box.innerHTML = '<div class="kb-file-row"><span>knowledge/ 目录暂无可解析文件</span></div>';
+        return;
+      }
+      box.innerHTML = data.files.map(f =>
+        `<div class="kb-file-row">
+          <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(f.name)}</strong> <span style="color:var(--muted);font-size:11.5px">${(f.size / 1024).toFixed(1)} KB</span></div>
+          <div style="display:flex;gap:6px;flex:none"><span class="tag gray">${esc(f.ext)}</span><span class="tag green">${f.entries} 条</span></div>
+        </div>`
+      ).join('');
+    }
+
+    function setKbItemType(t) {
+      kbiType = t;
+      kbiPage = 1;
+      document.querySelectorAll('[data-kbtype]').forEach(b => b.classList.toggle('active', b.dataset.kbtype === t));
+      loadKbItems();
+    }
+
+    async function loadKbItems() {
+      const q = document.getElementById('kbiSearch')?.value.trim() || '';
+      const file = document.getElementById('kbiFileFilter')?.value || '';
+      const params = new URLSearchParams({ type: kbiType, file, q, page: String(kbiPage), pageSize: '10' });
+      const res = await fetch('/api/kb/items?' + params.toString());
+      if (!res.ok) return;
+      const data = await res.json();
+      document.getElementById('kbiAll').textContent = data.counts.all;
+      document.getElementById('kbiDoc').textContent = data.counts.doc;
+      document.getElementById('kbiFaq').textContent = data.counts.faq;
+      document.getElementById('kbiRev').textContent = data.counts.reviewed;
+      document.getElementById('kbiCor').textContent = data.counts.correction;
+      document.getElementById('kbiTotalLabel').textContent = '共 ' + data.total + ' 条知识';
+      document.getElementById('kbiPageNum').textContent = data.page + ' / ' + data.totalPages;
+      document.getElementById('kbiPrevBtn').disabled = data.page <= 1;
+      document.getElementById('kbiNextBtn').disabled = data.page >= data.totalPages;
+
+      const list = document.getElementById('kbiList');
+      if (!data.items.length) {
+        list.innerHTML = '<div class="empty-state">没有匹配的知识库条目，试试清空筛选或更换关键词。</div>';
+        return;
+      }
+      const typeLabel = { doc: ['文档', 'green'], faq: ['问答 FAQ', ''], reviewed: ['审核案例', 'warn'], correction: ['控制台纠错', 'gray'] };
+      list.innerHTML = data.items.map(it => {
+        const [lbl, cls] = typeLabel[it.type] || ['条目', 'gray'];
+        return `
+        <div class="kb-entry">
+          <div class="kb-hit-head">
+            <span class="tag ${cls}">${lbl}</span>
+            <span class="tag gray">${esc(it.file)}</span>
+            ${it.imageCount ? `<span class="tag">${it.imageCount} 张图</span>` : ''}
+            <span style="font-size:12px;color:var(--muted);margin-left:auto">${esc(it.source)}</span>
+          </div>
+          <div class="kb-entry-q">${esc(it.question)}</div>
+          <div class="kb-entry-body">${esc(it.content)}</div>
+        </div>`;
+      }).join('');
+    }
+
+    async function handleKbFileUpload(fileList) {
+      const file = fileList && fileList[0];
+      if (!file) return;
+      const statusEl = document.getElementById('kbUploadStatus');
+      if (statusEl) statusEl.textContent = '正在上传并解析 ' + file.name + '...';
+      showToast('正在上传 ' + file.name + ' 并热重载知识库...');
+      try {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+        const res = await fetch('/api/kb/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: file.name, contentBase64: dataUrl })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          if (statusEl) statusEl.textContent = '上传失败：' + (data.error || '请检查文件格式');
+          showToast(data.error || '上传失败', true);
+          return;
+        }
+        if (statusEl) statusEl.textContent = '已上传 ' + data.filename + '，当前知识库共 ' + data.count + ' 条';
+        showToast('上传并重载成功，当前知识库共 ' + data.count + ' 条');
+        await Promise.all([refresh(), loadKnowledgeView()]);
+      } finally {
+        document.getElementById('kbUploadInput').value = '';
+      }
+    }
+
+    const dropZone = document.getElementById('kbDropZone');
+    if (dropZone) {
+      dropZone.addEventListener('dragover', (e) => { e.preventDefault(); dropZone.classList.add('dragover'); });
+      dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+      dropZone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropZone.classList.remove('dragover');
+        if (e.dataTransfer?.files?.length) handleKbFileUpload(e.dataTransfer.files);
+      });
+    }
+
+    function quickTestKbFull(q) {
+      document.getElementById('kbFullQuery').value = q;
+      testKbFull();
+    }
+    async function testKbFull() {
+      const q = document.getElementById('kbFullQuery').value.trim();
+      if (!q) return;
+      const box = document.getElementById('kbFullHits');
+      box.innerHTML = '<div style="font-size:12.5px;color:var(--muted);padding:4px 2px">正在检索知识库...</div>';
+      const res = await fetch('/api/kb/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: q }) });
+      const data = await res.json();
+      if (!data.hits || !data.hits.length) {
+        box.innerHTML = '<div class="kb-hit">未命中任何知识库资料（严格模式下将转人工或引导补充信息）。</div>';
+        return;
+      }
+      box.innerHTML = data.hits.map((h, idx) => `
+        <div class="kb-hit">
+          <div class="kb-hit-head">
+            <span class="tag gray">#${idx + 1}</span>
+            <span class="tag">相关度 ${h.score}</span>
+            <span class="tag ${h.item.isFaq ? '' : 'green'}">${h.item.isFaq ? 'FAQ' : '文档'}</span>
+            <span class="kb-hit-src">${esc(h.item.source)}</span>
+          </div>
+          <div class="kb-hit-body">${esc(h.item.content)}</div>
+        </div>`).join('');
+    }
+
+    // ==================== 视图 4：机器人配置 (/api/config) ====================
+    function applyModelPreset(preset) {
+      const map = {
+        balanced: { llm: 'deepseek-v4.1-flash', verify: 'qwen3.8-flash', vision: 'qwen3.7-plus', label: '异构极速均衡（DeepSeek回复 + Qwen质检 + Qwen3.7看图）' },
+        fast: { llm: 'qwen3.8-flash', verify: 'qwen3.8-flash', vision: 'qwen3.8-flash', label: '全极速省额度（全链路 qwen3.8-flash）' },
+        flagship: { llm: 'qwen4-max', verify: 'qwen3.8-max', vision: 'qwen4-max', label: '旗舰高精度（Qwen4-Max + Qwen3.8-Max 交叉核对）' },
+      };
+      const p = map[preset];
+      if (!p) return;
+      document.getElementById('cfgLlmModel').value = p.llm;
+      document.getElementById('cfgVerifyModel').value = p.verify;
+      document.getElementById('cfgVisionModel').value = p.vision;
+      showToast('已填入预设：' + p.label + '，请点「保存配置」生效');
+    }
+
+    async function loadConfigView() {
+      const res = await fetch('/api/config');
+      if (!res.ok) return;
+      const c = await res.json();
+      document.getElementById('cfgMode').value = c.mode;
+      document.getElementById('cfgLlmModel').value = c.ai.model || '';
+      document.getElementById('cfgVerifyModel').value = c.ai.verifyModel || '';
+      document.getElementById('cfgVisionModel').value = c.vision.model || '';
+      document.getElementById('cfgEmbedModelText').textContent = c.kb.vectorEnabled ? c.kb.embeddingModel : 'BM25 关键词检索';
+      document.getElementById('cfgDebounceMs').value = c.session.debounceMs;
+      document.getElementById('cfgStrictMode').checked = Boolean(c.kb.strictMode);
+      document.getElementById('cfgTopK').value = c.kb.topK;
+      document.getElementById('cfgMinScore').value = c.kb.minScore;
+      document.getElementById('cfgDirectFaq').value = c.kb.directFaqThreshold;
+      document.getElementById('cfgMaxImgs').value = c.kb.maxReplyImages;
+      document.getElementById('cfgSendHandoff').checked = Boolean(c.rpa.sendHandoffMessage);
+      document.getElementById('cfgAutoTransfer').checked = Boolean(c.rpa.autoTransfer);
+      document.getElementById('cfgTransferTarget').value = c.rpa.transferTarget || '';
+      latestAutoLogin = c.rpa.autoLogin !== false;
+      syncAutoLoginButtons();
+      document.getElementById('cfgHandoffText').value = c.session.handoffReplyText || '';
+      document.getElementById('cfgFallbackText').value = c.session.fallbackReplyText || '';
+      document.getElementById('cfgSystemPrompt').value = c.ai.systemPrompt || '';
+      const alertInput = document.getElementById('cfgAlertWebhook');
+      if (alertInput) alertInput.value = (c.alerts && c.alerts.webhookUrl) || '';
+      const alertMeta = document.getElementById('cfgAlertMeta');
+      if (alertMeta && c.alerts) {
+        alertMeta.textContent = c.alerts.configured
+          ? '已配置告警通道 · 累计推送 ' + (c.alerts.sentCount || 0) + ' 次' + (c.alerts.lastError ? ' · 最近错误: ' + c.alerts.lastError : '')
+          : '七鱼掉线、遇验证码、大模型不可用或浏览器异常时自动推送（同类 10 分钟冷却防刷屏）';
+      }
+      const dep = c.deployment || {};
+      const startLlmBtn = document.getElementById('cfgBtnStartLlm');
+      if (startLlmBtn) startLlmBtn.style.display = dep.isCloudLlm ? 'none' : '';
+      const logoutBtn = document.getElementById('btnLogout');
+      if (logoutBtn) logoutBtn.style.display = dep.authEnabled ? '' : 'none';
+      const persistLabel = document.getElementById('cfgPersistLabel');
+      if (persistLabel) {
+        persistLabel.innerHTML = dep.isCloudMode
+          ? '同时保存到云端持久化配置 <code>' + esc(dep.configTarget || './data/runtime-config.json') + '</code>（重启容器后依然保留）'
+          : '同时保存到本机 <code>' + esc(dep.configTarget || '.env') + '</code> 文件（重启服务后依然保留）';
+      }
+    }
+
+    async function saveConfigView() {
+      const btn = document.getElementById('btnSaveConfig');
+      btn.disabled = true;
+      btn.textContent = '保存中...';
+      try {
+        const payload = {
+          mode: document.getElementById('cfgMode').value,
+          ai: {
+            model: document.getElementById('cfgLlmModel').value.trim(),
+            verifyModel: document.getElementById('cfgVerifyModel').value.trim(),
+            systemPrompt: document.getElementById('cfgSystemPrompt').value,
+          },
+          vision: {
+            model: document.getElementById('cfgVisionModel').value.trim(),
+          },
+          kb: {
+            strictMode: document.getElementById('cfgStrictMode').checked,
+            topK: Number(document.getElementById('cfgTopK').value),
+            minScore: Number(document.getElementById('cfgMinScore').value),
+            directFaqThreshold: Number(document.getElementById('cfgDirectFaq').value),
+            maxReplyImages: Number(document.getElementById('cfgMaxImgs').value),
+          },
+          rpa: {
+            sendHandoffMessage: document.getElementById('cfgSendHandoff').checked,
+            autoTransfer: document.getElementById('cfgAutoTransfer').checked,
+            transferTarget: document.getElementById('cfgTransferTarget').value,
+            autoLogin: latestAutoLogin,
+          },
+          session: {
+            debounceMs: Number(document.getElementById('cfgDebounceMs').value),
+            handoffReplyText: document.getElementById('cfgHandoffText').value,
+            fallbackReplyText: document.getElementById('cfgFallbackText').value,
+          },
+          alerts: {
+            webhookUrl: (document.getElementById('cfgAlertWebhook')?.value || '').trim(),
+          },
+          persistEnv: document.getElementById('cfgPersistEnv').checked,
+        };
+        const res = await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) { showToast(data.error || '保存配置失败', true); return; }
+        showToast(
+          data.persisted
+            ? '配置已保存并写入 ' + (data.persistedTarget || '持久化配置') + '，立即生效'
+            : '配置已在当前进程生效',
+        );
+        await refresh();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '保存配置';
+      }
+    }
+
+    async function testAlertWebhook() {
+      const btn = document.getElementById('btnTestAlert');
+      if (btn) { btn.disabled = true; btn.textContent = '发送中...'; }
+      try {
+        const res = await fetch('/api/alerts/test', { method: 'POST' });
+        const d = await res.json();
+        if (!res.ok || !d.ok) {
+          showToast(d.error || d.skippedReason || '测试告警发送失败，请先保存 Webhook 地址', true);
+        } else {
+          showToast('测试告警已推送成功，请到群聊查收');
+          loadConfigView();
+        }
+      } catch {
+        showToast('测试告警请求失败', true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '发送测试告警'; }
+      }
+    }
+
+    // ==================== 实时轮询 (/api/status) ====================
+    async function refresh() {
+      let data;
+      try {
+        const res = await fetch('/api/status');
+        if (res.status === 401) {
+          window.location.href = '/login?next=' + encodeURIComponent(window.location.pathname + window.location.hash);
+          return;
+        }
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        data = await res.json();
+      } catch {
+        const tbody = document.getElementById('sessionsBody');
+        if (tbody) {
+          tbody.innerHTML = '<tr class="empty-row"><td colspan="5" class="empty-state">状态加载失败，请确认本机服务正常运行。<button class="xs" style="margin-left:8px" onclick="refresh()">重试</button></td></tr>';
+        }
+        return;
+      }
+
+      document.getElementById('kbCount').textContent = data.kbItemsCount;
+      document.getElementById('totalReplies').textContent = data.totalReplies;
+      document.getElementById('activeSessions').textContent = data.activeSessionsCount;
+      document.getElementById('humanCount').textContent = data.humanTakeoverCount;
+      const transEl = document.getElementById('transferredCount');
+      if (transEl) transEl.textContent = data.transferredCount || 0;
+
+      const b = data.kbBreakdown || { docs: 0, faqs: 0, reviewedCases: 0, corrections: 0, manualChapters: 0, files: [] };
+      latestKbBreakdown = b;
+      document.getElementById('kbDocsNum').textContent = b.docs;
+      document.getElementById('kbFaqsNum').textContent = b.faqs;
+      document.getElementById('kbRevNum').textContent = b.reviewedCases + b.corrections;
+      if (currentKbTab !== 'search') renderKbFileList();
+
+      document.getElementById('aiMeta').textContent = '文档 ' + b.docs + ' · 问答 ' + b.faqs + (data.kbStrictMode ? ' · 严格模式' : '');
+      document.getElementById('cfgModelSub').textContent = (data.llmModel || data.aiMode) + (data.kbStrictMode ? ' · 严格知识库' : '');
+
+      const q = data.quality || { answer: 0, clarify: 0, handoff: 0, totalMs: 0 };
+      const totalDecisions = (q.answer || 0) + (q.clarify || 0) + (q.handoff || 0);
+      document.getElementById('resolveRate').textContent = totalDecisions > 0
+        ? (((q.answer + q.clarify) / totalDecisions) * 100).toFixed(1) + '%'
+        : '—';
+      document.getElementById('avgLatency').textContent = totalDecisions > 0
+        ? (q.totalMs / totalDecisions / 1000).toFixed(1) + ' s'
+        : '—';
+
+      const modeLabels = { auto: '全自动发送', dry_run: '演练模式', paused: '已暂停' };
+      document.getElementById('statusDot').className = 'dot ' + data.mode;
+      document.getElementById('modeBadgeText').textContent = modeLabels[data.mode] || '本地测试';
+
+      const agentBadge = document.getElementById('agentBadge');
+      const statusText = data.agentStatusText || '未检测';
+      agentBadge.textContent = '坐席: ' + statusText;
+      agentBadge.className = 'pill-status ' + (data.agentStatus === 'online' ? 'online' : data.agentStatus === 'offline' ? 'offline' : '');
+
+      const statusCard = document.getElementById('agentStatusCard');
+      statusCard.textContent = statusText;
+      statusCard.style.color = data.agentStatus === 'online' ? '#16A34A' : data.agentStatus === 'offline' ? '#DC2626' : '#667085';
+      const checkedTime = data.agentStatusCheckedAt ? new Date(data.agentStatusCheckedAt).toLocaleTimeString() : '尚未检测';
+      latestAutoLogin = data.autoLogin !== false;
+      syncAutoLoginButtons();
+      document.getElementById('agentStatusMeta').textContent = checkedTime + ' · 保活' + (data.desiredAgentOnline ? '开' : '关') + (latestAutoLogin ? '' : ' · 可安全挤号');
+
+      const llmCard = document.getElementById('llmStatusCard');
+      const llmDot = document.getElementById('llmDot');
+      const pulseRing = document.getElementById('pulseRing');
+      if (data.llmAlive === true) {
+        llmCard.textContent = '运行中';
+        llmCard.className = 'kpi-val status-ok';
+        llmDot.style.background = '#16A34A';
+        pulseRing.className = 'pulse-ring';
+      } else if (data.llmAlive === false) {
+        llmCard.textContent = '未启动';
+        llmCard.className = 'kpi-val status-err';
+        llmDot.style.background = '#DC2626';
+        pulseRing.className = 'pulse-ring off';
+      } else {
+        llmCard.textContent = '检测中...';
+        llmCard.className = 'kpi-val status-wait';
+        llmDot.style.background = '#98A2B3';
+        pulseRing.className = 'pulse-ring';
+      }
+      document.getElementById('llmStatusMeta').textContent = data.llmAlive === true
+        ? formatUptime(data.startedAt)
+        : (data.llmStatusText || '点击下方机器人配置启动服务');
+
+      const rtState = document.getElementById('cfgRuntimeState');
+      if (rtState) {
+        rtState.textContent = '模型: ' + (data.llmAlive === true ? '运行中' : data.llmAlive === false ? '未启动' : '检测中') + ' · 七鱼坐席: ' + statusText;
+      }
+
+      document.getElementById('btnOnline').disabled = data.llmAlive === false;
+      const btnStartLlm = document.getElementById('btnStartLlm');
+      if (btnStartLlm && !btnStartLlm.dataset.busy) {
+        btnStartLlm.disabled = data.llmAlive === true;
+        btnStartLlm.textContent = data.llmAlive === true ? '运行中' : '启动服务';
+      }
+
+      document.getElementById('btnAuto').className = data.mode === 'auto' ? 'active-auto' : '';
+      document.getElementById('btnDry').className = data.mode === 'dry_run' ? 'active-dry' : '';
+      document.getElementById('btnPaused').className = data.mode === 'paused' ? 'active-paused' : '';
+
+      const dep = data.deployment || {};
+      const envTitle = document.getElementById('sidebarEnvTitle');
+      const envDesc = document.getElementById('sidebarEnvDesc');
+      if (envTitle && envDesc) {
+        envTitle.textContent = dep.isCloudMode ? '云端托管工作区' : '本地测试工作区';
+        envDesc.textContent = dep.isCloudMode
+          ? '配置与接管状态已持久化到云端数据卷，演练模式可直接在控制台审核发送。'
+          : '点击左侧模块可独立管理会话、上传知识文件或修改机器人参数。';
+      }
+      const startLlmBtn = document.getElementById('cfgBtnStartLlm');
+      if (startLlmBtn) startLlmBtn.style.display = dep.isCloudLlm ? 'none' : '';
+      const logoutBtn = document.getElementById('btnLogout');
+      if (logoutBtn) logoutBtn.style.display = dep.authEnabled ? '' : 'none';
+
+      const alerts = [];
+      if (data.llmAlive === false) {
+        alerts.push(dep.isCloudLlm ? '云端大模型接口检测异常，请检查 API Key 或网络状态。' : '本地大模型服务尚未启动，可在「机器人配置」中点击启动本地模型。');
+      }
+      if (data.humanTakeoverCount > 0) alerts.push('当前有 ' + data.humanTakeoverCount + ' 个待人工接管会话，请及时跟进。');
+      const warnLogs = (data.logs || []).filter(l => l.level === 'error' || l.level === 'warn').slice(0, 4);
+      for (const w of warnLogs) alerts.push('[' + new Date(w.time).toLocaleTimeString() + '] ' + w.message);
+      document.getElementById('notifDot').classList.toggle('on', alerts.length > 0);
+      document.getElementById('notifList').innerHTML = alerts.length
+        ? alerts.map(a => '<div class="popover-item">' + esc(a) + '</div>').join('')
+        : '<div class="popover-item">系统运行正常，暂无待处理告警。</div>';
+
+      // 6 维系统健康指示灯与异常告警横幅
+      const h = data.health;
+      if (h && h.checks) {
+        const setPill = (id, label, check) => {
+          const el = document.getElementById(id);
+          if (!el || !check) return;
+          el.className = 'h-pill ' + (check.status || 'unknown');
+          const shortText =
+            check.status === 'ok' ? '正常' :
+            check.status === 'error' ? '异常' :
+            check.status === 'warn' ? '提醒' : '待检';
+          el.innerHTML = '<span class="hdot"></span>' + esc(label) + ': ' + esc(shortText);
+          el.title = label + '：' + (check.detail || shortText);
+        };
+        setPill('hpBrowser', '浏览器', h.checks.browser);
+        setPill('hpLogin', '七鱼登录', h.checks.qiyuLogin);
+        setPill('hpAgent', '坐席', h.checks.agentOnline);
+        setPill('hpLlm', '大模型', h.checks.llm);
+        setPill('hpPolling', '巡检', h.checks.polling);
+        setPill('hpKb', '知识库', h.checks.knowledgeBase);
+
+        const banner = document.getElementById('healthAlertBanner');
+        const bText = document.getElementById('healthAlertText');
+        const bTag = document.getElementById('healthReadyTag');
+        if (banner && bText && bTag) {
+          const errs = (h.issues || []).filter(i => i.level === 'error');
+          const warns = (h.issues || []).filter(i => i.level === 'warn');
+          if (errs.length > 0) {
+            banner.className = 'alert-banner show';
+            bText.textContent = '🚨 发现 ' + errs.length + ' 项关键异常：' + errs.map(e => e.message).join(' ｜ ');
+            bTag.textContent = '业务未就绪 (/health/ready → 503)';
+          } else if (warns.length > 0) {
+            banner.className = 'alert-banner show warn';
+            bText.textContent = '⚠️ 运行提醒：' + warns.map(w => w.message).join(' ｜ ');
+            bTag.textContent = '已降级提醒';
+          } else {
+            banner.className = 'alert-banner';
+          }
+        }
+      }
+
+      const act = data.currentActivity;
+      const actBar = document.getElementById('aiActivityBar');
+      const actText = document.getElementById('aiActivityText');
+      const actTime = document.getElementById('aiActivityTime');
+      if (actBar && actText && actTime) {
+        const isBusy = act && (act.stage === 'debouncing' || act.stage === 'vision' || act.stage === 'thinking');
+        actBar.className = 'activity-bar' + (isBusy ? ' busy' : '');
+        const pollSec = ((data.pollIntervalMs || 1800) / 1000).toFixed(1);
+        if (data.mode === 'paused') {
+          actText.textContent = 'AI 当前处于「已暂停监听」状态，不会自动处理新进线客户（可在下方切回演练/全自动）';
+        } else if (act && act.stage && act.stage !== 'idle') {
+          const who = act.sessionTitle ? `[${act.sessionTitle}] ` : '';
+          actText.textContent = (isBusy ? 'AI 正在处理：' : '最近 AI 动作：') + who + (act.detail || '');
+        } else {
+          actText.textContent = `AI 定时巡检中（每 ${pollSec} 秒）· 等待新客户消息进入...`;
+        }
+        const pollStr = data.lastPollAt ? '最近巡检 ' + new Date(data.lastPollAt).toLocaleTimeString() : '等待首次巡检';
+        actTime.textContent = data.pollCount ? `${pollStr} · 已巡检 ${data.pollCount} 次` : pollStr;
+      }
+
+      const tbody = document.getElementById('sessionsBody');
+      const allSessions = data.sessions || [];
+      const activeSessions = allSessions.filter(s => s.status !== 'transferred');
+      const transferredSessions = allSessions.filter(s => s.status === 'transferred');
+      document.getElementById('ovActiveCount').textContent = activeSessions.length;
+      document.getElementById('ovTransferredCount').textContent = transferredSessions.length;
+      document.getElementById('ovAllCount').textContent = allSessions.length;
+
+      const visibleSessions =
+        ovSessionTab === 'transferred'
+          ? transferredSessions
+          : ovSessionTab === 'all'
+            ? allSessions
+            : activeSessions;
+
+      latestSessionIds = visibleSessions.map(s => s.sessionId);
+      latestSessionsMap = Object.fromEntries(allSessions.map(s => [s.sessionId, s]));
+      const totalPages = Math.max(1, Math.ceil(visibleSessions.length / SESSION_PAGE_SIZE));
+      if (sessionPage > totalPages) sessionPage = totalPages;
+      const startIdx = (sessionPage - 1) * SESSION_PAGE_SIZE;
+      const pageSessions = visibleSessions.slice(startIdx, startIdx + SESSION_PAGE_SIZE);
+
+      document.getElementById('sessionTotalLabel').textContent =
+        (ovSessionTab === 'transferred' ? '已转接 ' : ovSessionTab === 'active' ? '当前托管 ' : '全部 ') +
+        visibleSessions.length +
+        ' 条会话';
+      document.getElementById('sessionPageNum').textContent = String(sessionPage);
+      document.getElementById('btnPrevPage').disabled = sessionPage <= 1;
+      document.getElementById('btnNextPage').disabled = sessionPage >= totalPages;
+
+      const sessionsRenderKey = JSON.stringify({
+        tab: ovSessionTab,
+        page: sessionPage,
+        expanded: Array.from(expandedSessions).sort(),
+        sessions: pageSessions,
+      });
+
+      const editingDraftInTable =
+        document.activeElement &&
+        document.activeElement.classList &&
+        document.activeElement.classList.contains('draft-textarea') &&
+        tbody.contains(document.activeElement);
+
+      if (sessionsRenderKey !== lastSessionsRenderKey && !editingDraftInTable) {
+        const prevScrollState = {};
+        document.querySelectorAll('.ctx-list[data-sid]').forEach(el => {
+          const sid = el.getAttribute('data-sid');
+          const distToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+          prevScrollState[sid] = { atBottom: distToBottom <= 24, scrollTop: el.scrollTop };
+        });
+
+        lastSessionsRenderKey = sessionsRenderKey;
+
+        if (!pageSessions.length) {
+          const emptyMsg =
+            ovSessionTab === 'transferred'
+              ? '暂无已转接会话。成功转接至人工客服组的会话会自动归类到这里。'
+              : '暂无托管会话，新的客户咨询将在这里显示。可在下方测试知识库检索，或进入左侧「质量与学习」进行模拟客服对话。';
+          tbody.innerHTML = '<tr class="empty-row"><td colspan="5" class="empty-state">' + emptyMsg + '</td></tr>';
+        } else {
+          tbody.innerHTML = pageSessions.map(s => {
+            const msgs = s.messages || [];
+            const isOpen = expandedSessions.has(s.sessionId);
+            const ctxHtml = isOpen
+              ? `<tr class="ctx-row"><td colspan="5">
+                  <div class="ctx-list" data-sid="${esc(s.sessionId)}">${
+                    msgs.length
+                      ? msgs.map((m, idx) => {
+                          const t = new Date(m.time).toLocaleTimeString();
+                          const roleLabel = m.role === 'visitor' ? '客户' : m.role === 'staff' ? '人工客服' : m.role === 'ai' ? 'AI 客服' : '系统/转接';
+                          const cls = m.role === 'visitor' ? 'ctx-visitor' : m.role === 'staff' ? 'ctx-staff' : m.role === 'ai' ? 'ctx-ai' : 'ctx-system';
+                          const adoptBtn = (m.role === 'staff' || m.role === 'visitor')
+                            ? `<button class="primary xs" type="button" onclick="adoptFromSession('${esc(s.sessionId)}', ${idx})">采纳入库</button>`
+                            : '';
+                          const imgsHtml = (m.images && m.images.length)
+                            ? `<div class="ctx-imgs">${m.images.map(u => {
+                                const src = u.startsWith('data:image/') ? u : '/api/img?url=' + encodeURIComponent(u);
+                                return `<a href="${esc(src)}" target="_blank" rel="noopener"><img src="${esc(src)}" loading="lazy" alt="聊天截图" /></a>`;
+                              }).join('')}</div>`
+                            : '';
+                          return `<div class="ctx-msg ${cls}"><div class="ctx-meta"><span>${roleLabel} · ${t}${m.meta ? ' · ' + esc(m.meta) : ''}</span>${adoptBtn}</div><div>${esc(m.text)}</div>${imgsHtml}</div>`;
+                        }).join('')
+                      : '<div style="color:var(--muted);font-size:12.5px">暂无上下文记录（等待新消息进线）</div>'
+                  }</div>
+                  ${renderDraftCard(s, 'ov')}
+                </td></tr>`
+              : '';
+
+            const isHuman = s.status === 'human';
+            const isTransferred = s.status === 'transferred';
+            const hasDraft = Boolean(s.pendingDraft);
+            return `
+            <tr>
+              <td>
+                <div class="sess-cell">
+                  <span class="sess-avatar" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                  </span>
+                  <div>
+                    <div class="sess-title">${esc(s.title)}</div>
+                    <div class="sess-id">会话 ${esc(s.sessionId)}</div>
+                  </div>
+                </div>
+              </td>
+              <td>${renderStatusBadge(s)}</td>
+              <td>
+                <div class="clamp-2">${esc(s.lastVisitorText || '-')}</div>
+                ${s.diagnosis ? '<div class="diag-note">' + esc(s.diagnosis) + '</div>' : ''}
+              </td>
+              <td>
+                ${hasDraft
+                  ? `<span class="draft-pill">待确认发送${s.pendingDraft.replyImages && s.pendingDraft.replyImages.length ? ' · 含' + s.pendingDraft.replyImages.length + '图' : ''}</span><div class="clamp-2">${esc(s.pendingDraft.text)}</div>`
+                  : `<div class="clamp-2">${esc(s.lastReplyText || '-')}</div>`}
+                ${s.lastSource ? '<div class="src-note">来源: ' + esc(s.lastSource) + '</div>' : ''}
+              </td>
+              <td>
+                <div class="op-btns">
+                  ${hasDraft ? `<button class="primary xs" type="button" onclick="sendDraftQuick('${esc(s.sessionId)}', ${s.pendingDraft.createdAt})">确认发送</button><button class="xs" type="button" onclick="openDraftEditor('${esc(s.sessionId)}')">编辑草稿</button>` : ''}
+                  <button class="xs" type="button" onclick="toggleContext('${esc(s.sessionId)}')">${isOpen ? '收起上下文' : '查看上下文'}</button>
+                  ${isTransferred
+                    ? `<button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
+                    : isHuman
+                      ? `<button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
+                      : `<button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
+                </div>
+              </td>
+            </tr>${ctxHtml}`;
+          }).join('');
+
+          document.querySelectorAll('.ctx-list[data-sid]').forEach(el => {
+            const sid = el.getAttribute('data-sid');
+            const st = prevScrollState[sid];
+            if (!st || st.atBottom) el.scrollTop = el.scrollHeight;
+            else el.scrollTop = st.scrollTop;
+          });
+        }
+      }
+
+      if (!logsPaused) {
+        const logBox = document.getElementById('logBox');
+        const logsRenderKey = data.logs.length ? (data.logs[0].id + ':' + data.logs.length) : 'empty';
+        if (logsRenderKey !== lastLogsRenderKey) {
+          const prevLogTop = logBox.scrollTop;
+          lastLogsRenderKey = logsRenderKey;
+          logBox.innerHTML = data.logs.length
+            ? data.logs.map(l => {
+                const t = new Date(l.time).toLocaleTimeString();
+                const lvl = l.level === 'error' ? 'ERROR' : l.level === 'warn' ? 'WARN' : 'INFO';
+                const cls = l.level === 'error' ? 'log-lvl-error' : l.level === 'warn' ? 'log-lvl-warn' : 'log-lvl-info';
+                return `<div class="log-line"><span class="log-ts">[${t}]</span> <span class="${cls}">[${lvl}]</span> ${esc(l.message)}</div>`;
+              }).join('')
+            : '<div class="log-line"><span class="log-ts">[系统]</span> 暂无运行日志</div>';
+          logBox.scrollTop = prevLogTop;
+        }
+      }
+    }
+
+    async function startLlmService() {
+      const btn = document.getElementById('btnStartLlm');
+      btn.dataset.busy = '1';
+      btn.disabled = true;
+      btn.textContent = '启动中...';
+      try {
+        const res = await fetch('/api/llm/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const data = await res.json();
+        showToast(data.ok ? (data.message || 'AI 服务已启动') : (data.message || '启动失败'), !data.ok);
+      } finally {
+        delete btn.dataset.busy;
+        await refresh();
+      }
+    }
+    async function setAgentOnline(online) {
+      const btn = document.getElementById(online ? 'btnOnline' : 'btnOffline');
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = online ? '上线中...' : '下线中...';
+      try {
+        const res = await fetch('/api/agent/online', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ online })
+        });
+        const data = await res.json();
+        if (!data.ok) showToast((online ? '上线' : '下线') + '未确认成功，当前状态: ' + (data.statusText || '未知'), true);
+        else showToast(online ? '坐席已切换为在线' : '坐席已切换为离线');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
+        await refresh();
+      }
+    }
+    async function setMode(mode) {
+      await fetch('/api/mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) });
+      const labels = { auto: '全自动发送', dry_run: '仅填草稿（演练）', paused: '暂停监听' };
+      showToast('已切换运行模式：' + (labels[mode] || mode));
+      await refresh();
+      if (currentView === 'config') await loadConfigView();
+    }
+    let latestAutoLogin = true;
+    function syncAutoLoginButtons() {
+      const label = latestAutoLogin ? '自动登录：已开启（点此关闭）' : '自动登录：已关闭（可安全挤号）';
+      for (const id of ['btnToggleAutoLogin', 'cfgBtnAutoLogin']) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        el.textContent = label;
+        el.className = latestAutoLogin ? 'xs' : 'soft-primary xs';
+      }
+    }
+    async function toggleAutoLogin() {
+      const next = !latestAutoLogin;
+      const res = await fetch('/api/agent/auto-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) { showToast('切换自动登录失败', true); return; }
+      latestAutoLogin = Boolean(data.autoLogin);
+      syncAutoLoginButtons();
+      showToast(
+        latestAutoLogin
+          ? '已开启自动登录：云端会在登录页自动尝试重登'
+          : '已关闭自动登录：现在可在自己电脑安全挤号，云端不会抢号',
+      );
+      await refresh();
+    }
+    async function logoutQiyuAgent() {
+      if (!confirm('确认退出云端七鱼登录并关闭自动登录？\n退出后可在自己电脑安全登录接管，云端不会再抢号顶下线。')) return;
+      showToast('正在退出云端七鱼账号并关闭自动登录...');
+      const res = await fetch('/api/agent/logout', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        showToast('退出七鱼失败：' + (data.statusText || '请查看日志'), true);
+      } else {
+        latestAutoLogin = false;
+        syncAutoLoginButtons();
+        showToast(data.statusText || '已退出七鱼并关闭自动登录');
+      }
+      await refresh();
+    }
+    async function logoutConsole() {
+      if (!confirm('确认退出控制台登录？')) return;
+      try {
+        await fetch('/api/auth/logout', { method: 'POST' });
+      } finally {
+        window.location.href = '/login';
+      }
+    }
+    async function transferSessionNow(sessionId) {
+      showToast('正在七鱼工作台执行会话转接...');
+      try {
+        const res = await fetch('/api/session/transfer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '转接失败，请查看运行日志', true);
+        } else {
+          showToast('已在七鱼成功转接至人工客服组');
+        }
+      } catch (err) {
+        showToast('转接请求异常：' + (err.message || err), true);
+      }
+      await refresh();
+      if (currentView === 'sessions') await loadSessionsView();
+    }
+    async function toggleTakeover(sessionId, takeover) {
+      if (takeover && !confirm('确认将该会话切换为人工接管并转接客服组？')) return;
+      showToast(takeover ? '正在转人工并转接七鱼客服组...' : '正在恢复 AI 托管...');
+      try {
+        const res = await fetch('/api/session/takeover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId, takeover }) });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || '操作失败，请稍后重试', true);
+        } else if (takeover && data.transferResult && !data.transferResult.ok) {
+          showToast('已标记人工接管，但七鱼转接未完成：' + (data.transferResult.error || '请查看日志'), true);
+        } else {
+          showToast(takeover ? '已切换为人工接管并转接客服组' : '已恢复 AI 托管');
+        }
+      } catch (err) {
+        showToast('操作请求异常：' + (err.message || err), true);
+      }
+      await refresh();
+      if (currentView === 'sessions') await loadSessionsView();
+    }
+    async function reloadKb() {
+      showToast('正在热重载知识库...');
+      const res = await fetch('/api/kb/reload', { method: 'POST' });
+      const data = await res.json();
+      showToast('知识库已重载，共 ' + data.count + ' 条记录');
+      await refresh();
+    }
+    function quickTestKb(q) {
+      switchKbTab('search');
+      document.getElementById('kbQuery').value = q;
+      testKb();
+    }
+    async function testKb() {
+      const q = document.getElementById('kbQuery').value.trim();
+      if (!q) return;
+      const box = document.getElementById('kbHits');
+      box.innerHTML = '<div style="font-size:12.5px;color:var(--muted);padding:4px 2px">正在检索知识库...</div>';
+      const res = await fetch('/api/kb/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query: q }) });
+      const data = await res.json();
+      if (!data.hits || !data.hits.length) {
+        box.innerHTML = '<div class="kb-hit">未命中任何知识库资料（严格模式下将转人工或引导补充信息）。</div>';
+        return;
+      }
+      box.innerHTML = data.hits.map((h, idx) => `
+        <div class="kb-hit">
+          <div class="kb-hit-head">
+            <span class="tag gray">#${idx + 1}</span>
+            <span class="tag">相关度 ${h.score}</span>
+            <span class="tag ${h.item.isFaq ? '' : 'green'}">${h.item.isFaq ? 'FAQ' : '文档'}</span>
+            <span class="kb-hit-src">${esc(h.item.source)}</span>
+          </div>
+          <div class="kb-hit-body">${esc(h.item.content)}</div>
+        </div>`).join('');
+    }
+
+    switchView(resolveHashView(location.hash), true);
+    refresh();
+    setInterval(() => {
+      refresh();
+      if (currentView === 'sessions') loadSessionsView();
+    }, 2500);
+  </script>
+</body>
+</html>

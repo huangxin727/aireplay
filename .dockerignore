@@ -1,0 +1,12 @@
+node_modules
+.git
+.env
+.env.*
+!.env.cloud.example
+.rpa-profile
+sessions_data
+drafts
+data
+*.log
+verify_*.mjs
+tmp*

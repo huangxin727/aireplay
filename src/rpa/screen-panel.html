@@ -1,0 +1,38 @@
+<section id="screenPanel" hidden>
+<style>
+#screenPanel{margin-bottom:18px}#screenPanel h2{margin-bottom:3px}
+#screenPanel .screenGrid{display:grid;grid-template-columns:1fr 1.15fr;gap:24px;margin-top:14px}
+#screenPanel .screenGrid>div{min-width:0}
+#screenPanel select,#screenPanel input:not([type=checkbox]){width:100%;box-sizing:border-box}
+#screenPanel .preview{width:100%;max-height:360px;object-fit:contain;background:#f8fafc;border:1px solid #e5e7eb}
+#screenPanel .chips{display:flex;flex-wrap:wrap;gap:5px;margin:10px 0}
+#screenPanel .chips button{padding:3px 8px;font-size:12px;color:#4b5563}
+#screenPanel .chips button[aria-pressed=true]{background:#eff6ff;color:#1d4ed8;border-color:#93c5fd}
+#screenPanel .screenResult{padding:14px;margin-top:12px;background:#f8fbff;border:1px solid #bfdbfe;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere}
+#screenPanel small{display:block;line-height:1.6;margin:5px 0;color:#6b7280}
+#screenPanel .row{margin-top:10px}#screenPanel label{margin:10px 0 4px}
+@media(max-width:800px){#screenPanel .screenGrid{grid-template-columns:1fr}}
+</style>
+<h2>截图定位与审核</h2>
+<small id="screenStats">正在读取本机图文索引…</small>
+<div class="screenGrid">
+<div>
+<label for="screenAsk">客户问题</label>
+<textarea rows="2" id="screenAsk" maxlength="2000" placeholder="例如，药师帮订单里的商品匹配不上怎么办？"></textarea>
+<label for="screenFiles">选择一至两张已脱敏的截图</label>
+<input type="file" id="screenFiles" accept="image/png,image/jpeg" multiple>
+<small>本机中文 OCR，只提取预设界面词。截图不写入审核记录，不发送至七鱼。多图按选择顺序比较。</small>
+<div class="row"><button id="screenRun" class="primary">识别截图</button><button id="screenSample">用右侧原图演练</button><button id="screenFollow" disabled>仅补充文字</button><button id="screenReset">新对话</button></div>
+<small id="screenHistory">同一客户可连续发图或补充文字。更换客户请点新对话，10 分钟后上下文失效。</small>
+<div class="screenResult" id="screenResult" role="status">选图后查看页面线索、候选步骤和判断依据。手册原图演练只检查索引，不代表客户截图准确率。</div>
+<div id="screenDraft" hidden><strong>回复草稿 · 仅供坐席核对</strong><p></p></div>
+<button hidden id="screenJump">对照候选原图</button>
+</div>
+<div>
+<label for="screenMode">审核范围</label>
+<select id="screenMode"><option value="pilot">首批试点</option><option value="all">全部截图</option><option value="empty">待补充界面词</option><option value="approved">已核准</option><option value="disabled">已停用</option></select>
+<label for="screenPick">章节与截图</label><select id="screenPick"></select>
+<div id="screenCard"></div>
+</div>
+</div>
+</section>

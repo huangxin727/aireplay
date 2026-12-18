@@ -1,0 +1,35 @@
+services:
+  ai-rpa:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: guangpu-ai-rpa
+    restart: unless-stopped
+    env_file:
+      - .env.cloud
+    # 针对 2核 2GiB（已占用约 46% 内存）的 ECS 做好资源硬隔离，避免拖垮宿主机原有服务
+    shm_size: '256m'
+    mem_limit: 950m
+    memswap_limit: 1800m
+    cpus: '1.5'
+    ports:
+      # 控制台与 API 统一单端口（建议在阿里云安全组仅放行公司/办公 IP）
+      - "${CONSOLE_PORT:-3000}:3000"
+      # 仅绑定在服务器本机 127.0.0.1，需登录/过验证码时用 SSH 隧道访问，不暴露公网
+      - "127.0.0.1:6080:6080"
+    volumes:
+      - ./knowledge:/app/knowledge
+      - ./drafts:/app/drafts
+      - ./data:/app/data
+      - ./.rpa-profile:/app/.rpa-profile
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
