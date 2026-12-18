@@ -432,6 +432,7 @@ function drawLab(){
   add(tools,'button','15 组长对话').onclick=()=>startLab('smoke');
   add(tools,'button','50 条历史问法').onclick=()=>startLab('history');
   add(tools,'button','9 组追问跟进').onclick=()=>startLab('followups');
+  add(tools,'button','8 组改口与换题').onclick=()=>startLab('dialogue');
   add(tools,'button','试点对照').onclick=()=>{tab='口语学习';$('filter').value='';render()};
   add(box,'small','评测使用独立词法索引，不发送七鱼消息。截图识别为模拟结果。历史问法需要本机历史导出，最多 150 次模型调用。','muted');
  }
@@ -478,7 +479,7 @@ function drawLab(){
  const selector=add(tools,'select','');selector.setAttribute('aria-label','选择历史报告');
  lab.ids.forEach((id,i)=>selector.add(new Option('第 '+(lab.ids.length-i)+' 份 · '+id.slice(0,8),id)));
  selector.value=run.id;selector.onchange=()=>{labId=selector.value;readLab()};
- add(box,'p',({pilot:'口语对照',history:'历史问法回归',smoke:'长对话',followups:'追问跟进'})[run.kind]+' · '+new Date(run.at).toLocaleString('zh-CN')+' · '+run.model+' · '+(run.env===e.env?'当前配置':'旧配置')+' · 样本 '+run.sample.slice(0,8));
+ add(box,'p',({pilot:'口语对照',history:'历史问法回归',smoke:'长对话',followups:'追问跟进',dialogue:'改口与换题'})[run.kind]+' · '+new Date(run.at).toLocaleString('zh-CN')+' · '+run.model+' · '+(run.env===e.env?'当前配置':'旧配置')+' · 样本 '+run.sample.slice(0,8));
  const grid=add(box,'div','','labStats');
  for(const [label,arm] of [['A 现有流程',r.a],['B 候选流程',r.b]]){
   if(!arm)continue;
@@ -558,6 +559,10 @@ function render(){
   if(t==='图文手册'&&!data.manual)continue;
   add($('tabs'),'button',t+' '+rows(t).length,t===tab?'on':'').onclick=()=>{focusStep=null;tab=t;$('filter').value='';render();if(labTabs.includes(t))readLab()}
  }
+ if(tab==='现场核对'){
+  const count=rows(tab).filter(v=>v.feedback).length;
+  add($('list'),'p','近期有 '+count+' 条客户更正或未解决反馈。仅供核对，客户改口不代表上一轮答错。带入后请先核对内容，再手动测试。','muted');
+ }
  if(tab==='回放复核'&&data.replay){
   const failedTotal=data.replay.failed?data.replay.failed.length:(data.replay.total-data.replay.pass);
   const bar=add($('list'),'div','','row');
@@ -610,6 +615,29 @@ function render(){
   const card=add($('list'),'article','');
   if(labTabs.includes(tab)){labCard(card,v);continue}
   if((tab==='现场核对'||tab==='AI 回复')&&v.sources?.length)add(card,'small','来源　'+v.sources.join(' / '),'muted');
+  if(tab==='现场核对'&&v.feedback){
+   add(card,'span',v.reason,'chip warn');
+   for(const t of v.feedback){
+    add(card,'p','客户　'+t.question);
+    add(card,'p',(t.clarification?'追问':'答复')+'　'+t.answer,'muted');
+   }
+   add(card,'strong','客户补充　'+v.question);
+   const actions=add(card,'div','','row');
+   add(actions,'button','带入多轮测试').onclick=()=>{
+    question(v.question);turns.push(...v.feedback);nextTurn(v.question);$('simulation').open=true;
+   };
+   if(v.reason!=='客户更正信息'){
+    const disputed=v.feedback.at(-1),prior=v.feedback.at(-2);
+    const context=prior?{previous:prior.question,prior:prior.answer,clarification:prior.clarification}:undefined;
+    const enabled=data.corrections.some(c=>c.enabled&&c.question===disputed.question&&
+     c.context?.previous===context?.previous&&c.context?.prior===context?.prior&&c.context?.clarification===context?.clarification);
+    if(enabled)add(actions,'span','已有关联纠正，请复测','chip');
+    else if(context||disputed.question.length>=4)
+     add(actions,'button','纠正上轮答复').onclick=()=>edit(disputed.question,'',context);
+   }
+   add(card,'small','客户补充仅供参考。请核对原问和适用条件，近期反馈不会自动生效。','muted');
+   continue;
+  }
   if(tab==='发送异常'){add(card,'strong',v.reason);add(card,'p',v.question);add(card,'small',v.answer);continue}
   if(tab==='图文手册'){drawManual(card,v);continue}
   if(tab==='长对话评测'){

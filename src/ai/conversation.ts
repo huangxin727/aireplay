@@ -1,3 +1,4 @@
+import {leavesPrompt,revisedOperation} from './targetedQuestions.js';
 import {taskTtlMs, type ChatMessage, type SessionDiagnosisState} from '../store/memoryStore.js';
 
 export function rejectsScreenshot(text: string) {
@@ -21,6 +22,7 @@ export function startsNewTask(messages: ChatMessage[], current: string, now = Da
   if (switchesTask(current) || correctedOrder(current) || rejectsScreenshot(current)) return true;
   if (!staff) return false;
   if (now - staff.timestamp >= taskTtlMs || staff.timestamp > now) return true;
+  if(staff.role==='assistant'&&leavesPrompt(staff.content,current))return true;
   // 独立提问且业务对象明显变化。涉及两项业务或引用上一轮时保留上下文。
   const groups = [/入库|库存|盘点|报损/, /打印机|打印设置|打印预览/, /医保/, /挂号|排班/, /报表|导出/];
   const topic = (s:string) => groups.filter(re=>re.test(s));
@@ -35,6 +37,14 @@ export function startsNewTask(messages: ChatMessage[], current: string, now = Da
     && !/还是不行|仍然|刚才|上面|上一个|刚刚|没解决/.test(current)) return true;
   return /^(还有|另外|再问).{0,10}药师帮/.test(current.trim()) && /入库|导入库存/.test(current) &&
     previous?.role === 'user' && !/药师帮|采购|入库|库存|码上放心/.test(previous.content);
+}
+
+// 决策与发送成功后的状态提交共用同一范围。未发送的草稿不修改历史。
+export function conversationRevision(messages:ChatMessage[],state:SessionDiagnosisState|undefined,current:string,now=Date.now()){
+  const last=messages.at(-1),prev=messages.at(-2);
+  if(!state||state.pendingTopics?.length||state.fromStaff||last?.role!=='assistant'||prev?.role!=='user'||
+    prev.hadImage||state.editButton==='未显示'||state.editButton==='灰色'||prev.timestamp>last.timestamp||last.timestamp>now||now-prev.timestamp>=taskTtlMs||last.content.slice(0,240)!==state.lastReply)return;
+  return revisedOperation(last.content,state.workflowId,current);
 }
 
 // 只从业务词表提取目标，避免把人名、联系方式或指令带出滚动窗口。

@@ -141,7 +141,7 @@ test('现场发送确认数不足与错误操作单独排队，控制台评测�
 import {getAllWorkflows} from '../src/domain/workflows.js';
 import {targetedQuestion} from '../src/ai/targetedQuestions.js';
 
-function serviceConversation(){
+function serviceSetup(){
  const config=cfg();
  config.vision.enabled=true;
  const sources:Record<string,string>={
@@ -159,8 +159,12 @@ function serviceConversation(){
   return {id,source:w.source??'光谱云诊标准常见回复库(图文版).docx > '+w.title,
     isFaq:!!w.source,question:w.title,answer,content:w.title+'\n'+answer};
  });
+ return {config,kbRetriever:new KnowledgeBaseRetriever([doc,...items])};
+}
+
+function serviceConversation(){
  const store=new InMemorySessionStore();
- const bot=new ReplyOrchestrator({config,store,kbRetriever:new KnowledgeBaseRetriever([doc,...items]),
+ const bot=new ReplyOrchestrator({...serviceSetup(),store,
   replyGenerator:{async generateReply(){return '[NEED_HANDOFF]'}},
   visionAnalyzer:{async analyze(){throw Error('文本不应触发视觉请求')}}});
  return async(sessionId:string,userText:string)=>{
@@ -268,4 +272,88 @@ test('控制台追问评测集离线逐轮校验动作、流程与答复',async(
    if(e.blocked)assert.doesNotMatch(d.replyText,e.blocked,s.title);
   }
  }
+});
+
+import {DIALOGUE_SCENARIOS} from '../src/evaluation/dialogueSet.js';
+import {runLongDialogEvaluation} from '../src/evaluation/longDialogMetrics.js';
+import {reviewSignal} from '../src/learning/reviewSignals.js';
+import {conversationRevision} from '../src/ai/conversation.js';
+import type {SessionMessageEntry} from '../src/rpa/runtimeState.js';
+
+test('连续补充、换题及纠正的 8 组回归，首次明确有效期时必须附带可用图文和视频',async()=>{
+ const report=await runLongDialogEvaluation({...serviceSetup(),offline:true,scenarios:DIALOGUE_SCENARIOS,
+   replyGenerator:{async generateReply(){return '[NEED_HANDOFF]'}}});
+ assert.equal(report.totalCheckpoints,22);
+ assert.equal(report.passedCheckpoints,22,JSON.stringify(report.scenarios.flatMap(s=>s.turns.filter(t=>!t.passed).map(t=>[s.id,t.failReason]))));
+ const media=report.scenarios.find(s=>s.id==='revise-expiry')!.turns.at(-1)!.media;
+ assert.deepEqual(media,{expectedImages:1,presentImages:1,expectedVideo:true,presentVideo:true});
+});
+
+test('改口必须有已发送的同题上下文，不能把假设、附加风险或旧消息转换成简单修改',async()=>{
+ const prior=targetedQuestion('入库多录了怎么办').ask!;
+ const h=[{role:'user' as const,content:'入库多录了怎么办',timestamp:10},{role:'assistant' as const,content:prior,timestamp:15}];
+ const state={lastReply:prior,updatedAt:15};
+ const answer='不是重复入库，是数量填多了';
+ assert.match(conversationRevision(h,state,answer,20)!,/入库单数量/);
+ assert.equal(conversationRevision(h,state,answer,900010),undefined);
+ assert.equal(conversationRevision(h,{...state,editButton:'灰色'},answer,20),undefined);
+ assert.equal(conversationRevision(h,{...state,fromStaff:true},answer,20),undefined);
+ assert.equal(conversationRevision(h,{...state,lastReply:'新回复'},answer,20),undefined);
+ assert.equal(conversationRevision(h,{...state,pendingTopics:[{goal:'打印',query:'打印机',status:'answered'}]},answer,20),undefined);
+ for(const text of ['如果'+answer,answer+'吗？',answer+'已经卖了',answer+'，另外退费怎么操作','不是重复入库'])
+   assert.equal(conversationRevision(h,state,text,20),undefined,text);
+ const ask=serviceConversation();
+ await ask('x',h[0].content);
+ assert.equal((await ask('x',answer+'，已经卖了')).action,'handoff');
+ await ask('y',h[0].content);
+ const price=await ask('y','不是重复入库，是进价填错了');
+ assert.equal(price.action,'reply');assert.match(price.replyText,/修改进价/);
+});
+
+test('现场核对只提取相邻纯文本反馈，跳过超时、隐私、图片和人工插话',()=>{
+ const v:SessionMessageEntry={role:'visitor',text:'库存有药，收费选不到',time:1};
+ const a:SessionMessageEntry={role:'ai',text:'请问怎么查找药品？',time:2,evidence:{
+   source:'clarify',workflows:[],sources:[],expectedImages:0,sentImages:0,hasVideo:false}};
+ const f:SessionMessageEntry={role:'visitor',text:'不是扫码，是提示库存不足',time:8};
+ assert.equal(reviewSignal([v,a,f],2)?.reason,'客户澄清意图');
+ assert.equal(reviewSignal([v,a,{...f,text:'说错了，是扫码'}],2)?.reason,'客户更正信息');
+ assert.equal(reviewSignal([v,a,{...f,text:'好的，解决了'}],2),undefined);
+ for(const m of [{...f,time:900020},{...f,text:'还是不行，电话13800000000'},{...f,images:['demo']}])
+  assert.equal(reviewSignal([v,a,m],2),undefined);
+ assert.equal(reviewSignal([v,a,{...a,role:'staff'},f],3),undefined);
+ assert.equal(reviewSignal([v,{...a,evidence:{...a.evidence!,hasVideo:true}},f],2),undefined);
+});
+
+test('现场核对可复原上轮问答和业务流程，查看不发布任何口语',async t=>{
+ const c=cfg();c.kb.dir=await temp(t);
+ const runtime=new RpaRuntimeController(c,new InMemorySessionStore(),new KnowledgeBaseRetriever([doc]));
+ const app=Fastify();app.register(qualityRoutes,{runtime});t.after(()=>app.close());
+ const visit=(text:string)=>runtime.appendSessionMessage('s','test',{role:'visitor',text});
+ visit('入库多录了怎么办');
+ runtime.recordReply('s','test','入库多录了怎么办',targetedQuestion('入库多录了怎么办').ask!,'clarify');
+ visit('做了两次');
+ runtime.recordReply('s','test','做了两次','采购入库找到对应单据进行退货','kb_faq_direct',undefined,0,0,['重复入库退货']);
+ visit('说错了，只有一张单，数量填错了');
+ const data=(await app.inject({url:'/quality/data'})).json();
+ const row=data.queue.find((x:{feedback?:unknown})=>x.feedback);
+ assert.equal(row.group,'现场核对');assert.equal(row.feedback.length,2);assert.equal(row.feedback[0].clarification,true);
+ assert.deepEqual(row.feedback[1].workflowIds,['重复入库退货']);
+ const resp=await app.inject({url:'/quality/test',method:'POST',headers:{'x-quality':'local'},payload:{text:row.question,turns:row.feedback}});
+ assert.equal(resp.statusCode,200);assert.match(resp.json().text,/修改入库数量/);
+ assert.deepEqual(data.corrections,[]);assert.equal(data.evaluation.groups[0].percent,0);
+});
+
+test('客户只回答字段名称时沿用刚确认的入库原单，不能跨会话推断',async()=>{
+ const ask=serviceConversation();
+ for(const field of ['有效期','数量','进价']){
+  await ask(field,'入库多录了怎么办');
+  const follow=await ask(field,'不是重复入库');
+  assert.equal(follow.action,'reply');assert.equal(follow.source,'clarify');
+  const d=await ask(field,field);
+  assert.equal(d.action,'reply');assert.deepEqual(d.workflowIds,['采购入库纠错']);
+  assert.match(d.replyText,new RegExp('修改.*'+field));
+  if(field==='有效期')assert.deepEqual(d.replyImages,['demo.png']);
+ }
+ const isolated=await ask('other','数量');
+ assert.equal(isolated.action==='reply'&&isolated.workflowIds?.includes('采购入库纠错')===true,false);
 });

@@ -126,6 +126,8 @@ export const workflows: Workflow[] = [
     id:'采购入库纠错', matches:t=>stockEdit(t)==='edit',
     ask:t=>!/入库|采购单/.test(t)?'老师您好，想确认一下是采购入库单上的信息录错了，还是要修改药品档案呢？':undefined,
     draft:t=>{
+      if(t==='采购入库单进价填错了怎么修改')
+        return '老师您好，请在【采购入库】打开对应的采购入库单。如果右侧有“修改”按钮，点击后核对并修改进价，再保存。';
       // “之前有一张”仅描述原单，仍保留已售、权限、审核等限制条件。
       t=t.replace(/^之前有(?:一张|个|一笔)(?=采购入库单)/,'');
       if(!simpleOperation(t)||!(editRequest.test(t)||quantityMistake(t))||/零售|销售价|过期|批量|批号|删除|作废|有效期预警|供应商|生产日期|进价|入库前|未入库|保质期|锁定|审核|灰色|不允许/.test(t))return;

@@ -3,12 +3,12 @@ import {readRules,resolveRule} from '../learning/guideRules.js';
 import type { AppConfig } from '../config/env.js';
 import type { KnowledgeBaseRetriever, KnowledgeHit } from '../kb/retriever.js';
 import { buildGreetingReply, isGreetingQuery, isVagueUserQuery } from '../kb/synonyms.js';
-import {correctedOrder, customerFacts, goalTerms, startsNewTask, switchesTask, taskSummary} from './conversation.js';
+import {conversationRevision, correctedOrder, customerFacts, goalTerms, startsNewTask, switchesTask, taskSummary} from './conversation.js';
 import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQuestion.js';
 import { InMemorySessionStore, mergeDiagnosis, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
 import { interpretScreenshot, screenshotData } from './screenshot.js';
 import { exactQuestion, rankCandidates } from '../kb/rerank.js';
-import {afterTargetedQuestion,confirmsOldPrescription,isTargetedQuestion,targetedQuestion} from './targetedQuestions.js';
+import {afterTargetedQuestion,linkedPrompts,confirmsOldPrescription,isTargetedQuestion,targetedQuestion} from './targetedQuestions.js';
 import {confirmedVisitRemoval,missingDetail,wasDetailQuestion} from './operationFollowUp.js';
 import {checkOperationContext} from './clinicIntent.js';
 import {reviewKey} from '../kb/corrections.js';
@@ -135,13 +135,15 @@ export class ReplyOrchestrator {
     const kbRetriever = this.deps.getKbRetriever ? this.deps.getKbRetriever() : this.deps.kbRetriever;
     const { sessionId, uid, images } = input;
     const messages=store.getHistory(sessionId);
-    const topicReset = startsNewTask(messages, input.userText);
+    const saved=store.getDiagnosisState?.(sessionId);
+    const revision=!images?.length&&!input.expectedImages ? conversationRevision(messages,saved,input.userText) : undefined;
+    const topicReset = !!revision || startsNewTask(messages, input.userText);
     const history = topicReset ? [] : messages.map(({role, content, timestamp})=>({role, content, timestamp}));
     const lastCustomer = topicReset ? undefined : messages.at(-2);
     const previous = history.at(-2);
     const lastStaff = history.at(-1);
-    if (topicReset && !input.deferState && !store.isHumanTakeover(sessionId)) store.clearTask(sessionId);
-    const storedDiagnosis = topicReset ? undefined : store.getDiagnosisState?.(sessionId);
+    if (topicReset && !revision && !input.deferState && !store.isHumanTakeover(sessionId)) store.clearTask(sessionId);
+    const storedDiagnosis = topicReset ? undefined : saved;
     // 若上一轮复合多问题留下了挂起子主题，优先用当前客户追问匹配对应子主题，隔离另一道已答完的题目
     const pendingList = storedDiagnosis?.pendingTopics ?? [];
     // 新截图不能携带上一张的页面或错误提示。
@@ -155,8 +157,8 @@ export class ReplyOrchestrator {
     const original=detailReply?history.at(-4):undefined;
     const originalText=original?.role==='user'&&Date.now()-original.timestamp<15*60_000?original.content:'';
     const followUpBase = previous?.content ?? '';
-    const userText = followUp ? [originalText, followUpBase, input.userText].filter(Boolean).join('\n') : input.userText;
-    const diagText = correctedOrder(input.userText) ?? input.userText;
+    const userText = revision ?? (followUp ? [originalText, followUpBase, input.userText].filter(Boolean).join('\n') : input.userText);
+    const diagText = revision ?? correctedOrder(input.userText) ?? input.userText;
     const facts = customerFacts(diagText);
     const answerFollowUp = !pendingList.length && !followUp && !images?.length && !input.expectedImages
       && ((previous?.role === 'user' && lastStaff?.role === 'assistant') || prevDiagnosis?.fromStaff)
@@ -193,6 +195,11 @@ export class ReplyOrchestrator {
         parts.push(`【已检参考】${matchedHits.slice(0, 2).map(h => h.item.question || h.item.source).join('；')}`);
       }
       if(followUp&&isTargetedQuestion(history.at(-1)!.content)){
+        const first=history.at(-4),prompt=history.at(-3);
+        if(first?.role==='user'&&prompt?.role==='assistant'&&Date.now()-first.timestamp<15*60_000&&
+            linkedPrompts(prompt.content,history.at(-1)!.content)){
+          parts.push('【最初问题】'+first.content.slice(0,120));
+        }
         parts.push('【之前的问题】'+followUpBase.slice(0,120),'【已追问】'+history.at(-1)!.content);
       }
       if(detailReply)parts.push('【已追问】'+history.at(-1)!.content);
@@ -240,7 +247,7 @@ export class ReplyOrchestrator {
       // 仅为明确回应历史处方补录的短答补上操作名，完整保留客户原话进行风险检查。
       const confirmedHistory=followUp&&!images?.length&&!input.expectedImages&&
         confirmsOldPrescription(history.at(-1)!.content,input.userText);
-      const guard = evaluateMessageGuard(confirmedRemoval
+      const guard = evaluateMessageGuard(revision ? input.userText : confirmedRemoval
         ? userText.replace(/病历和处方已写了[，,]已保存/,'病历已保存') : confirmedHistory ? '补录以前的处方记录 '+userText : userText);
       if (guard.shouldHandoff) {
         return handoff(guard.reason ?? '命中转人工规则');
@@ -1146,11 +1153,12 @@ export class ReplyOrchestrator {
   ): void {
     const now = Date.now();
     const store=this.deps.store;
-    const current = correctedOrder(userText) ?? userText;
-    const patch = {...(hadImage ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(current,vision), ...customerFacts(current)};
     const messages = store.getHistory(sessionId);
     const before = store.getDiagnosisState?.(sessionId);
-    if (((messages.length || before?.fromStaff) && startsNewTask(messages,userText,now)) ||
+    const revision=!hadImage&&!vision ? conversationRevision(messages,before,userText,now) : undefined;
+    const current = revision ?? correctedOrder(userText) ?? userText;
+    const patch = {...(hadImage ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(current,vision), ...customerFacts(current)};
+    if (revision || ((messages.length || before?.fromStaff) && startsNewTask(messages,userText,now)) ||
         (before?.pendingTopics?.length && !meta?.pendingTopics?.length)) store.clearTask(sessionId);
     const prior = store.getDiagnosisState?.(sessionId);
     const progress = sentProgress(assistantText);

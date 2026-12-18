@@ -1,4 +1,5 @@
 import {benchmark} from '../evaluation/benchmark.js';
+import {reviewSignal} from '../learning/reviewSignals.js';
 import {conflicts} from '../learning/conflicts.js';
 import {EvaluationLab,recordCheck,autoCheck,correctionStatus,reasons,type LabCommand} from '../evaluation/lab.js';
 import {environment} from '../learning/phrases.js';
@@ -170,7 +171,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
   app.get('/quality/data',async()=>{
     const index=runtime.getKbRetriever();
     const {sessions,quality}=runtime.getSnapshot();
-    const queue:{context?:Exchange;second?:boolean;key?:string;index?:number;expected?:string;actualAction?:string;failReason?:string;reference?:string;actualText?:string;sources?:string[];ms?:number;resolved?:boolean;question:string;answer:string;reason:string;summary?:string;group:string}[]=[];
+    const queue:{feedback?:SimulationTurn[];context?:Exchange;second?:boolean;key?:string;index?:number;expected?:string;actualAction?:string;failReason?:string;reference?:string;actualText?:string;sources?:string[];ms?:number;resolved?:boolean;question:string;answer:string;reason:string;summary?:string;group:string}[]=[];
     const handoffItems: Array<{ question: string; reason: string; summary?: string }> = [];
     for(const s of sessions){
       let question='';
@@ -179,8 +180,12 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
         queue.push({question:s.lastVisitorText,answer:'',reason,summary:s.handoffSummary,group:'待处理'});
         handoffItems.push({question:s.lastVisitorText,reason,summary:s.handoffSummary});
       }
-      for(const m of s.messages) {
-        if(m.role==='visitor')question=m.text;
+      for(const [i,m] of s.messages.entries()) {
+        if(m.role==='visitor'){
+          question=m.text;
+          const signal=reviewSignal(s.messages,i);
+          if(signal)queue.push(signal);
+        }
         if(m.role==='ai'){
           const info=m.evidence;
           if(info&&info.sentImages<info.expectedImages)

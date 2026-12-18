@@ -11,6 +11,7 @@ const questions = {
   paper:'老师您好，您想打印的是小票、处方、标签还是医疗收费票据？也请告诉我打印机型号，方便核对适用的纸张规格。',
   paperType:'老师您好，您要打印的是小票、处方、标签还是医疗收费票据？',
   paperModel:'老师您好，请问打印机的品牌和型号是什么？我帮您核对适用的打印纸规格。',
+  orderField:'明白了。请问是采购入库单上的哪个信息录错了？比如数量、有效期或进价。',
   duplicate:'老师您好，是同一笔采购做了两次入库，还是只做了一张入库单、数量填多了？',
 } as const;
 type Next={route?:string;reason?:string;ask?:string};
@@ -75,7 +76,7 @@ export function afterTargetedQuestion(prior:string,current:string):Next{
   const q=current.trim().replace(/[\s，,。！!？?~～]/g,'');
   if(!q||q.length>55||/另外|顺便|换个|再问|顺带|还有个|医保|追溯码上传|工单|投诉/.test(q))return {};
   if(prior===questions.reBillStatus||prior===questions.reBillButton){
-    if(prior===questions.reBillStatus&&/^(?:我|现在|目前|就|只|在药房|药房)*(?:退了药|已经退药了?|退药了)(?:还没退费|还没有退费|没有退费|未退费|没退费)$/.test(q))
+    if(prior===questions.reBillStatus&&/^(?:不是已退费是)?(?:我)?(?:刚才|刚刚)?(?:看错了|说错了)?(?:我|现在|目前|就|只|在药房|药房)*(?:退了药|已(?:经)?退药了?|退药了)(?:还没退费|还没有退费|没有退费|未退费|没退费)$/.test(q))
       return {route:'已在药房完成退药但还未退费，怎么操作退费'};
     if(/没退费|未退费|未退款|没退钱|只退了?药|退费失败|还没退|待退费|没成功|没退完|退费中/.test(q))
       return {reason:'尚未确认完成退费，需核实原收费单状态，避免重复退费或收款'};
@@ -116,10 +117,61 @@ export function afterTargetedQuestion(prior:string,current:string):Next{
   }
   if([questions.wireless,questions.model,questions.device].some(v=>v===prior)&&
       (terminal.test(q)||model.test(q)))return {reason:fallbackDevice};
+  if(prior===questions.orderField)return {reason:'已排除重复入库，仍需核对原单字段和修改条件'};
   if(prior===questions.duplicate){
+    if(/已售|已出库|已经卖|发药|锁定|审核|权限|没法修改|无法修改|不能修改/.test(q))
+      return {reason:'单据存在后续业务或修改限制，需核实状态，不能直接建议退货或修改'};
+    if(/^(?:不是|没有|并非)(?:重复入库|入库重复|做了两次)$/.test(q))return {ask:questions.orderField};
     if(/数量.{0,5}(?:填多|多填|多录|录多|错)|只.{0,4}一张/.test(q)&&!/已售|出库|没有修改|权限|审核|不是|不能|显示|卖了|删|退货/.test(q))return {route:'采购入库单数量填错了怎么修改'};
     if(/^(?:是|同一笔|同一张|重复|做了|入了|入库了|两次|两遍|多了一张|多做了一张|的)+$/.test(q)&&/两次|两遍|多.{0,3}一张/.test(q))
       return {route:'采购重复入库了怎么办'};
   }
   return {};
+}
+
+// 只识别有完整新问题的换题，避免上一轮的“已经问过”阻止新问题追问。
+export function leavesPrompt(prior:string,current:string){
+  if(!isTargetedQuestion(prior)||/刚才|上面|那张|还是|不是|第[一二三123]|这个问题/.test(current))return false;
+  const q=current.replace(/\s/g,'');
+  if(!/怎么|如何|哪里|哪儿|在哪|要不要|需要|必须|一定要|吗|[?？]/.test(q))return false;
+  const topics:[RegExp,string[]][]=[
+    [/打印机|打印纸|小票机/,[questions.wireless,questions.model,questions.device,questions.paper,questions.paperType,questions.paperModel]],
+    [/采购入库|入库单|重复入库|新到货/,[questions.duplicate,questions.orderField]],
+    [/退费|退了?药|重新收费/,[questions.reBillStatus,questions.reBillButton]],
+    [/接诊人|补录.{0,5}(?:接诊|处方|病历)/,[questions.clinician,questions.pastVisit]],
+    [/库存.{0,8}(?:收费|收款)|(?:收费|收款).{0,8}库存/,[questions.stock]],
+  ];
+  const matches=topics.filter(([re])=>re.test(q));
+  return matches.length===1&&!matches[0][1].includes(prior);
+}
+
+// 只有在相关业务的追问或答复后，客户明确改口且完整说出新事实，才替换旧判断。
+// 整句匹配，附带“已售”“退费失败”等条件时不能丢掉条件并自动给步骤。
+export function revisedOperation(prior:string,workflow:string|undefined,text:string){
+  if(text.length>80)return;
+  const q=text.replace(/[\s，,。！!；;]/g,'');
+  const restated=q.replace(/^(?:我)?(?:刚才|刚刚)?(?:说错了|看错了|讲错了|搞错了|弄错了)/,'');
+  if(prior===questions.duplicate||prior===questions.orderField||
+      (workflow==='重复入库退货'||workflow==='采购入库纠错')&&/采购入库/.test(prior)){
+    const field=restated.replace(/^(?:并非|不是)(?:重复入库|入库重复|做了两次|多入了一张|数量填错了?|有效期填错了?)/,'');
+    if(field!==q||prior===questions.orderField){
+      const match=field.match(/^(?:而?是|其实是|我说的是)?(?:只(?:有|做了|录了)一张(?:入库)?单)?(?:入库单上|单上|采购入库单上)?(?:把)?(数量|有效期|效期|进价)(?:填错|写错|录错|输错|填多|多填|多录|录多)了?$/);
+      const name=match?.[1]??(prior===questions.orderField ? field.match(/^(?:是|就是)?(数量|有效期|效期|进价)$/)?.[1] : undefined);
+      if(name)return '采购入库单'+(name==='效期'?'有效期':name)+'填错了怎么修改';
+    }
+    if(/^(?:不是数量(?:填错|填多|多填)了?|不是有效期填错了?)(?:而?是)?(?:同一笔|同一张单)?(?:做了两次|录了两次|入了两次|重复入库了?)$/.test(restated))
+      return '采购重复入库了怎么办';
+  }
+  if(prior===questions.stock||workflow==='收费扫码识别药品'||workflow==='有库存提示库存不足'){
+    if(/^(?:不是扫码|不是扫不出来|不是搜不到)(?:而?是)?(?:系统)?(?:显示|提示)?库存不足$/.test(restated))
+      return '库存有货但收费提示库存不足';
+    if(/^(?:不是库存不足|不是输入药名)(?:而?是)?扫码(?:识别不了|扫不出来|找不到药|没反应)$/.test(restated))
+      return '收费时扫条形码识别不出药品';
+  }
+}
+
+export function linkedPrompts(first:string,second:string){
+  return first===questions.wireless&&(second===questions.model||second===questions.device)||
+    first===questions.paper&&(second===questions.paperModel||second===questions.paperType)||
+    first===questions.duplicate&&second===questions.orderField;
 }
