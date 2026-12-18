@@ -6,7 +6,7 @@ export function rejectsScreenshot(text: string) {
 }
 
 export function switchesTask(text: string) {
-  return /换(?:一)?个问题|另外问|另一个问题|另外.{0,5}(?:打印|入库|库存|收费|问诊|处方|医保|导出)|(?:好了|已解决|解决了)[，,。 ]*(?:另外|再问|还有)/.test(text);
+  return /换(?:一)?个问题|另外问|另一个问题|另外.{0,5}(?:打印|入库|库存|收费|问诊|处方|医保|导出)|(?:好了|搞定了|弄好了|弄完了|可以了|可以用了|找到了|已解决|解决了|改好了|打出来了|成功了)[，,。！!\s~～]*(?:(?:谢谢|感谢|好的)[，,。！!\s~～]*)?(?:另外|再问|还有|顺便)/.test(text);
 }
 
 // 仅在客户明确否定新增、又指出原单填错时转换操作。安全检查始终读取完整原话。
@@ -54,22 +54,92 @@ export function goalTerms(text: string) {
   return words.slice(0, 12).join('');
 }
 
+const MODEL_STOPWORDS = /^(?:IOS|MAC|WIN|PC|USB|APP|GSP|API|PDF|HTTP|HTTPS|WIFI|MB|GB|KB|24H)$/i;
+
+function extractPrinterModel(part: string): string | undefined {
+  if (/型号(?:是|为)?(?:什么|哪|多少)/.test(part)) return undefined;
+  const brandMatch = part.match(/(?:惠普|得力|佳能|爱普生|联想|兄弟|汉印|佳博|斑马|富士通|映美|得实|奔图|芯烨)\s*([A-Za-z]{0,5}-?\d{2,5}[A-Za-z0-9]{0,4})/i);
+  if (brandMatch?.[1]) {
+    const code = brandMatch[1].toUpperCase();
+    if (!MODEL_STOPWORDS.test(code) && !/^\d{7,}$/.test(code)) return code;
+  }
+  const explicitMatch = part.match(/(?:型号|机型)(?:是|为|[:：])?\s*([A-Za-z]{1,6}-?\d{2,5}[A-Za-z0-9]{0,4})/i);
+  if (explicitMatch?.[1]) {
+    const code = explicitMatch[1].toUpperCase();
+    if (!MODEL_STOPWORDS.test(code)) return code;
+  }
+  const codeMatch = part.match(/(?<![A-Za-z0-9])([A-Za-z]{1,6}-\d{2,5}[A-Za-z0-9]{0,4}|[A-Za-z]{1,3}\d{3,5}[A-Za-z]?)(?![A-Za-z0-9])/);
+  if (codeMatch?.[1]) {
+    const code = codeMatch[1].toUpperCase();
+    if (!MODEL_STOPWORDS.test(code)) return code;
+  }
+  return undefined;
+}
+
+function extractDocType(part: string, orderOpenedInPart: boolean): SessionDiagnosisState['docType'] {
+  if (/还是|或者|哪种|哪一种|什么单据|什么纸/.test(part)) return undefined;
+  const candidates: Array<[NonNullable<SessionDiagnosisState['docType']>, RegExp]> = [
+    ['医疗收费票据', /医疗(?:收费)?票据/],
+    ['处方单', /处方单|处方笺|(?:打印|打)处方/],
+    ['收费单', /收费单/],
+    ['小票', /小票/],
+    ['标签', /标签(?:纸|打印)?/],
+    ['病历', /病历/],
+    ...(orderOpenedInPart ? [] : [['采购入库单', /(?:打印|打|纸张|单据类型.{0,3})采购入库单/] as [NonNullable<SessionDiagnosisState['docType']>, RegExp]]),
+  ];
+  const hits = candidates.filter(([, re]) => re.test(part));
+  if (hits.length === 1) return hits[0][0];
+  return undefined;
+}
+
 export function customerFacts(text: string): Partial<SessionDiagnosisState> {
   const facts: Partial<SessionDiagnosisState> = {};
   for (const part of text.split(/[，,。\n；;]/)) {
-    if (/如果|假如|是不是|能不能|可能|吗|[?？]|并非|不是|别人的/.test(part)) continue;
-    const status = !/未显示|没显示|不显示|没有显示/.test(part) &&
-      part.match(/(?:单据|入库单|状态|显示)(?:上|显示|为|的是|是|：|\s)*(已完成|已审核|未审核|已入库)/)?.[1];
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (!/如果|假如|并非|不是|别人的/.test(trimmed)) {
+      const model = extractPrinterModel(trimmed);
+      if (model) facts.printerModel = model;
+      if (!/有线.{0,6}无线|无线.{0,6}有线|蓝牙.{0,6}(?:有线|无线)|(?:有线|无线).{0,6}蓝牙/.test(trimmed)) {
+        if (/(?:用的?是?|是|插的?)(?:有线|USB)|有线(?:扫码枪|打印机|连接)/i.test(trimmed) && !/需不需要|要不要|用不用|需要.+吗|必须.+吗/.test(trimmed)) {
+          facts.connectionType = '有线';
+        } else if (/(?:用的?是?|是)(?:无线|Wi-?Fi)|无线(?:扫码枪|打印机|连接)/i.test(trimmed) && !/需不需要|要不要|用不用|需要.+吗|必须.+吗/.test(trimmed)) {
+          facts.connectionType = '无线';
+        } else if (/(?:用的?是?|是|连的?|通过)蓝牙|蓝牙(?:连不上|连接失败|断开|打印机|小票机|扫码枪)/.test(trimmed) && !/需不需要|要不要|用不用|需要用?蓝牙吗|必须用?蓝牙吗|要连蓝牙吗|支持蓝牙吗|可以连蓝牙吗/.test(trimmed)) {
+          facts.connectionType = '蓝牙';
+        }
+      }
+      const openedNow = /(?:已经|已|刚刚|我)打开.{0,8}(?:入库单|原单)|(?:入库单|原单).{0,4}打开了|打开的是.{0,10}那张单/.test(trimmed)
+        && !/没|未|不/.test(trimmed);
+      const docType = extractDocType(trimmed, openedNow);
+      if (docType && !/请问|是不是|能不能/.test(trimmed)) facts.docType = docType;
+    }
+
+    if (/如果|假如|是不是|能不能|可能|吗|[?？]|并非|不是|别人的/.test(trimmed)) continue;
+    const status = !/未显示|没显示|不显示|没有显示/.test(trimmed) &&
+      trimmed.match(/(?:单据|入库单|状态|显示)(?:上|显示|为|的是|是|：|\s)*(已完成|已审核|未审核|已入库)/)?.[1];
     if (status === '已完成' || status === '已审核' || status === '未审核' || status === '已入库') facts.orderStatus = status;
-    const role = part.match(/(?:我(?:这边|现在)?(?:用的?)?是|当前是|用的是|^)(店员|管理员|医生)(?:账号|帐号|账户)/)?.[1];
+    const role = trimmed.match(/(?:我(?:这边|现在)?(?:用的?)?是|当前是|用的是|登录的是|^(?:是)?)(店员|管理员|医生)(?:账号|帐号|账户|号)?(?=$|[，,。！!、\s]|登录|操作|权限|的)/)?.[1];
     if (role === '店员' || role === '管理员' || role === '医生') facts.account = role;
-    if (/(?:已经|已|刚刚|我)打开.{0,8}(?:入库单|原单)|(?:入库单|原单).{0,4}打开了|打开的是.{0,10}那张单/.test(part)
-        && !/没|未|不/.test(part)) facts.orderOpened = true;
-    if (/(?:找不到|看不到|没有|没看到|未显示|不显示)(?:这个|那个)?修改(?:按钮|入口|选项)?|(?:右侧|右边)只有查看和打印|修改按钮.{0,2}(?:不显示|没有)/.test(part)) facts.editButton = '未显示';
-    else if (!/没|未|不/.test(part) && /修改按钮.{0,3}灰/.test(part)) facts.editButton = '灰色';
-    else if (!/没|未|不/.test(part) && /(?:看到|找到|出现)修改按钮了/.test(part)) facts.editButton = '可见';
-    if (/(?:没有|看不到|没看到|不显示)打印预览/.test(part)) facts.preview = '未显示';
-    else if (!/没|未|不/.test(part) && /(?:能看到|可以看到|已打开)打印预览/.test(part)) facts.preview = '可见';
+    if (/(?:已经|已|刚刚|我)打开.{0,8}(?:入库单|原单)|(?:入库单|原单).{0,4}打开了|打开的是.{0,10}那张单/.test(trimmed)
+        && !/没|未|不/.test(trimmed)) facts.orderOpened = true;
+    if (/(?:找不到|看不到|没有|没看到|未显示|不显示)(?:这个|那个)?修改(?:按钮|入口|选项)?|(?:右侧|右边)只有查看和打印|修改按钮.{0,2}(?:不显示|没有)/.test(trimmed)) facts.editButton = '未显示';
+    else if (!/没|未|不/.test(trimmed) && /修改按钮.{0,3}灰/.test(trimmed)) facts.editButton = '灰色';
+    else if (!/没|未|不/.test(trimmed) && /(?:看到|找到|出现)修改按钮了/.test(trimmed)) facts.editButton = '可见';
+    if (/(?:没有|看不到|没看到|不显示)打印预览/.test(trimmed)) facts.preview = '未显示';
+    else if (!/没|未|不/.test(trimmed) && /(?:能看到|可以看到|已打开)打印预览/.test(trimmed)) facts.preview = '可见';
+
+    if (!/未显示|没显示|不显示|没有显示/.test(trimmed)) {
+      if (/(?:显示|状态|已经|已|确实)(?:是|为)?(?:已退费|退费成功|退费完成|退完费)|^已退费$/.test(trimmed)) facts.billStatus = '已退费';
+      else if (/(?:还没|还没有|未|没)退费|只退了?药/.test(trimmed)) facts.billStatus = '未退费';
+      else if (!facts.billStatus && /(?:已经|已|药房已?)(?:完成)?退药|退了药/.test(trimmed)) facts.billStatus = '已退药';
+      else if (!facts.billStatus && /(?:已经|已)发药/.test(trimmed)) facts.billStatus = '已发药';
+      else if (!facts.billStatus && /(?:已经|已)执行/.test(trimmed)) facts.billStatus = '已执行';
+      else if (!facts.billStatus && /(?:还没|还没有|未|没)收费/.test(trimmed)) facts.billStatus = '未收费';
+      else if (!facts.billStatus && (/(?:已经|已)收费|已收款/.test(trimmed))) facts.billStatus = '已收费';
+      else if (!facts.billStatus && /(?:已经|已)(?:完成)?接诊|已完诊/.test(trimmed)) facts.billStatus = '已接诊';
+      else if (!facts.billStatus && /(?:已经|已)保存/.test(trimmed)) facts.billStatus = '已保存';
+    }
   }
   return facts;
 }
@@ -80,10 +150,15 @@ export function taskSummary(state?: SessionDiagnosisState) {
     state.goal && '目标关键词：'+state.goal,
     state.terminal && '终端：'+state.terminal,
     state.account && '自述账号：'+state.account,
+    state.docType && '单据类型：'+state.docType,
+    state.actionGoal && '操作目标：'+state.actionGoal,
     state.orderOpened && '客户已打开原单',
     state.orderStatus && '客户反馈单据状态：'+state.orderStatus,
+    state.billStatus && '业务状态：'+state.billStatus,
     state.editButton && '修改入口：'+state.editButton,
     state.preview && '打印预览：'+state.preview,
+    state.connectionType && '连接方式：'+state.connectionType,
+    state.printerModel && '打印机型号：'+state.printerModel,
     state.progress && '客服上轮进度：'+state.progress,
   ].filter(Boolean).join('，');
 }

@@ -37,7 +37,7 @@
     "start": "node dist/index.js",
     "rpa:start": "node dist/rpa/index.js",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/qiyu.test.ts tests/kb.test.ts tests/cases.test.ts tests/replay.test.ts tests/quality.test.ts tests/cloud.test.ts tests/next-stage.test.ts tests/business-lab.test.ts tests/workflow-specs.test.ts tests/handoff-learner.test.ts"
+    "test": "tsx --test tests/qiyu.test.ts tests/kb.test.ts tests/cases.test.ts tests/replay.test.ts tests/quality.test.ts tests/cloud.test.ts tests/next-stage.test.ts tests/business-lab.test.ts tests/workflow-specs.test.ts tests/handoff-learner.test.ts tests/question-planner.test.ts tests/resolution-tracker.test.ts"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

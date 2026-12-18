@@ -23,19 +23,34 @@ import {
   type WorkflowProcessSpec,
 } from '../domain/workflowSpecs.js';
 import { analyzeClinicTurn, extractDiagnosisPatch } from './clinicIntent.js';
+import {
+  inferPrimarySlotFromQuestion,
+  isSearchPlanMissingSuppressed,
+  mapSearchPlanMissingToSlot,
+  planNextQuestion,
+} from './questionPlanner.js';
 import { evaluateMessageGuard } from './guard.js';
 import { HANDOFF_MARKER, type ReplyGenerator } from './llm.js';
 import { runReadOnlyLookups, type ReadOnlyLookupTool } from './readOnlyTools.js';
 import type { VisionAnalysis, VisionAnalyzer } from './vision.js';
 
 export type OrchestratorDecision =
-  | { action: 'silent'; reason: string; resolved?:boolean }
+  | {
+      action: 'silent';
+      reason: string;
+      resolved?: boolean;
+      feedbackKind?: 'explicit_confirmed' | 'thanks' | 'checking';
+    }
   | {
       action: 'reply';
       replyText: string;
       workflowIds?: string[];
       pendingTopics?: PendingTopic[];
-      guideScope?:string;
+      guideScope?: string;
+      /** 本轮追问命中的诊断槽位（用于防重复追问） */
+      askedSlot?: string;
+      /** 若本轮换题附带确认上一题已解决（如“好了，另外问…”），通知外层先结算上一题 */
+      prevResolved?: boolean;
       /** 附带发送的操作手册截图本地路径列表 */
       replyImages?: string[];
       source: 'kb_faq_direct' | 'kb_rag_llm' | 'vision_rag_llm' | 'clarify' | 'greeting' | 'llm_general' | 'fallback';
@@ -46,6 +61,8 @@ export type OrchestratorDecision =
       action: 'handoff';
       replyText: string;
       reason: string;
+      /** 若本轮换题附带确认上一题已解决，通知外层先结算上一题 */
+      prevResolved?: boolean;
       /** 给人工坐席的结构化交接摘要（已确认的模块/终端/报错/排查原因） */
       handoffSummary?: string;
       hits: KnowledgeHit[];
@@ -128,6 +145,40 @@ export class ReplyOrchestrator {
   constructor(private readonly deps: OrchestratorDeps) {}
 
   async decide(input: {
+    sessionId: string;
+    uid: string;
+    userText: string;
+    images?: string[];
+    expectedImages?: number;
+    /** 网页端在复核会话与消息后才提交接管、追问状态。 */
+    deferState?: boolean;
+    /** 内部复合问题拆解子调用标记，避免递归拆分 */
+    subCall?: boolean;
+  }): Promise<OrchestratorDecision> {
+    const messages = this.deps.store.getHistory(input.sessionId);
+    const saved = this.deps.store.getDiagnosisState?.(input.sessionId);
+    const revision =
+      !input.images?.length && !input.expectedImages
+        ? conversationRevision(messages, saved, input.userText)
+        : undefined;
+    const prevResolved =
+      !input.images?.length &&
+      !input.expectedImages &&
+      !revision &&
+      startsNewTask(messages, input.userText) &&
+      messages.at(-1)?.role === 'assistant' &&
+      Date.now() - messages.at(-1)!.timestamp < 15 * 60_000 &&
+      /^(?:我|我已经|已经|刚才|刚刚)?(?:好了|搞定了|弄好了|弄完了|可以了|可以用了|找到了|已解决|解决了|改好了|打出来了|成功了)(?:[，,。！!\s~～]|谢谢|感谢|好的)*(?:另外|再问|还有|顺便|想问|请问|换个问题)/.test(
+        input.userText.trim(),
+      );
+    const decision = await this.decideInternal(input);
+    if (prevResolved && (decision.action === 'reply' || decision.action === 'handoff')) {
+      return { ...decision, prevResolved: true };
+    }
+    return decision;
+  }
+
+  private async decideInternal(input: {
     sessionId: string;
     uid: string;
     userText: string;
@@ -248,19 +299,54 @@ export class ReplyOrchestrator {
       };
     };
 
+    const recordClarifySlot = (slot?: string) => {
+      if (!input.deferState) {
+        store.incrementClarificationCount?.(sessionId);
+        if (slot) store.mergeDiagnosisState?.(sessionId, { askedSlots: [slot] });
+      }
+    };
+
     if (store.isHumanTakeover(sessionId)) {
       return { action: 'silent', reason: '会话已由人工接管' };
     }
 
-    if(!images?.length&&!input.expectedImages&&history.at(-1)?.role==='assistant'&&
-      Date.now()-history.at(-1)!.timestamp<15*60_000&&
-      (/^(?:我|我已经|已经)?(?:好了|找到了|弄好了|已解决|解决了|可以用了|我看看啊|我先看看|我看一下)(?:[，,。！!\s]|谢谢|好的|有其他[再在]问你们|有问题再问)*$/.test(input.userText.trim()) ||
-       /^(?:我(?:先)?(?:看看|看一下|看下|去看看|去看下|查一下|查下)|稍等(?:一下|会|哈)?|等一下)(?:.{0,12}(?:上面|单据|状态|页面|写了啥字?|写了什么|什么字|什么状态|怎么样|再说|哈|啊|哦))?[，,。！!\s]*$/.test(input.userText.trim()))){
-      const resolved=/^(?:我|我已经|已经)?(?:好了|找到了|弄好了|已解决|解决了|可以用了)/.test(input.userText.trim());
-      if(resolved&&!input.deferState){
-        store.clearTask(sessionId);
+    if (
+      !images?.length &&
+      !input.expectedImages &&
+      history.at(-1)?.role === 'assistant' &&
+      Date.now() - history.at(-1)!.timestamp < 15 * 60_000
+    ) {
+      const trimmedInput = input.userText.trim();
+      const explicitConfirmed =
+        /^(?:我|我已经|已经|刚才|刚刚)?(?:好了|搞定了|找到了|弄好了|弄完了|可以了|可以用了|已解决|解决了|改好了|打出来了|成功了)(?:[，,。！!\s~～啊哈哦啦]|谢谢|感谢|辛苦了?|好的|好哒|明白[了啦]?|收到[了啦]?|懂了|有其他[再在]问你们|有问题再问)*$/.test(
+          trimmedInput,
+        );
+      const pureThanks =
+        !followUp &&
+        /^(?:(?:好的|好哒|好滴|行|嗯|明白[了啦]?|收到[了啦]?|懂了|知道了)[，,。！!\s~～]*)*(?:谢谢(?:老师|您|你|啦|哈|啊)?|多谢|感谢(?:老师|您|你)?|辛苦了?)(?:[，,。！!\s~～]|好的|明白[了啦]?|收到[了啦]?|有问题再问|有其他[再在]问你们)*$/.test(
+          trimmedInput,
+        );
+      const checkingSelf =
+        /^(?:我看看啊|我先看看|我看一下)(?:[，,。！!\s]|谢谢|好的)*$/.test(trimmedInput) ||
+        /^(?:我(?:先)?(?:看看|看一下|看下|去看看|去看下|查一下|查下)|稍等(?:一下|会|哈)?|等一下)(?:.{0,12}(?:上面|单据|状态|页面|写了啥字?|写了什么|什么字|什么状态|怎么样|再说|哈|啊|哦))?[，,。！!\s]*$/.test(
+          trimmedInput,
+        );
+      if (explicitConfirmed || pureThanks || checkingSelf) {
+        const resolved = explicitConfirmed || pureThanks;
+        if (resolved && !input.deferState) {
+          store.clearTask(sessionId);
+        }
+        return {
+          action: 'silent',
+          resolved,
+          feedbackKind: explicitConfirmed ? 'explicit_confirmed' : pureThanks ? 'thanks' : 'checking',
+          reason: explicitConfirmed
+            ? '客户已自行解决'
+            : pureThanks
+              ? '客户致谢确认，结束本轮'
+              : '客户正在自行查看，等待补充',
+        };
       }
-      return {action:'silent',resolved,reason:resolved?'客户已自行解决':'客户正在自行查看，等待补充'};
     }
 
     const confirmedRemoval=followUp && !images?.length && !input.expectedImages &&
@@ -364,10 +450,12 @@ export class ReplyOrchestrator {
 
     const hasImages = Boolean(images?.length);
     let vision: VisionAnalysis | undefined;
-    const clarifyImage = (replyText: string): OrchestratorDecision => {
+    const prevVisual = !topicReset ? storedDiagnosis?.visualTrail?.at(-1) : undefined;
+    const hasReusableVisual = Boolean(prevVisual && (prevVisual.page || prevVisual.errorText));
+    const clarifyImage = (replyText: string, askedSlot?: string): OrchestratorDecision => {
       if (asked) return {...handoff('补充后仍无法核实截图信息'), vision};
-      if (!input.deferState) store.incrementClarificationCount?.(sessionId);
-      return { action:'reply', source:'clarify', replyText, hits:[], vision };
+      recordClarifySlot(askedSlot);
+      return { action:'reply', source:'clarify', replyText, askedSlot, hits:[], vision };
     };
     const askScreenshotOrHandoff = (
       reason: string,
@@ -379,18 +467,19 @@ export class ReplyOrchestrator {
         !hasImages &&
         !input.expectedImages &&
         !asked &&
+        !hasReusableVisual &&
+        !activeDiagnosis?.askedSlots?.includes('screenshot') &&
         config.vision.enabled &&
         Boolean(visionAnalyzer) &&
         canBenefitFromScreenshot(userText)
       ) {
         return clarifyImage(
           '老师您好，仅凭文字暂时还不太好确认页面的具体情况，方便发一张完整的页面或报错截图给我看看吗？我先帮您核对一下~',
+          'screenshot',
         );
       }
       return handoff(reason, matchedHits, v);
     };
-    const prevVisual = !topicReset ? storedDiagnosis?.visualTrail?.at(-1) : undefined;
-    const hasReusableVisual = Boolean(prevVisual && (prevVisual.page || prevVisual.errorText));
     const visualFollowUpQuery =
       !hasImages &&
       !input.expectedImages &&
@@ -551,11 +640,17 @@ export class ReplyOrchestrator {
          prevDiagnosis?.workflowId==='采购入库纠错' && !!prevDiagnosis?.orderOpened)) && entryMissing){
         if (activeDiagnosis.orderOpened && activeDiagnosis.editButton && activeDiagnosis.orderStatus)
           return handoff('已打开原单并反馈单据状态，需核实修改权限');
-        const question = activeDiagnosis.orderOpened
-          ? '老师您好，您已经打开原单了，请告诉我单据上显示的状态，或者发一张完整的单据页面截图，我帮您核对修改入口~'
-          : '老师您好，麻烦看下您现在打开的是对应的采购入库单详情页吗？请告诉我单据显示的状态，或者直接发一张完整的单据页面截图给我看看~';
-        if(!input.deferState)store.incrementClarificationCount?.(sessionId);
-        return {action:'reply',source:'clarify',hits:[],workflowIds:['采购入库纠错'],
+        const plannedEdit = planNextQuestion(routingText, activeDiagnosis);
+        if (plannedEdit.action === 'handoff') return handoff(plannedEdit.reason);
+        const slot = plannedEdit.action === 'ask' ? plannedEdit.slot : activeDiagnosis.orderOpened ? 'orderStatus' : 'orderOpened';
+        const question =
+          plannedEdit.action === 'ask'
+            ? plannedEdit.question
+            : activeDiagnosis.orderOpened
+              ? '老师您好，您已经打开原单了，请告诉我单据上显示的状态，或者发一张完整的单据页面截图，我帮您核对修改入口~'
+              : '老师您好，麻烦看下您现在打开的是对应的采购入库单详情页吗？请告诉我单据显示的状态，或者直接发一张完整的单据页面截图给我看看~';
+        recordClarifySlot(slot);
+        return {action:'reply',source:'clarify',hits:[],workflowIds:['采购入库纠错'],askedSlot:slot,
           replyText:question};
       }
       if(progress==='待确认入库单状态'&&(entryMissing||facts.orderStatus||facts.account||/^(?:是的?|对|不知道|不清楚|按钮是灰的)$/.test(short)))
@@ -651,9 +746,13 @@ export class ReplyOrchestrator {
       const context=checkOperationContext(routingText);
       if(context.reason)return handoff(context.reason);
       if(context.ask){
-        if(asked)return handoff('上轮补充后仍需核实业务状态');
-        if(!input.deferState)store.incrementClarificationCount?.(sessionId);
-        return {action:'reply',source:'clarify',replyText:context.ask,hits:[]};
+        const planned = planNextQuestion(routingText, activeDiagnosis, context.ask);
+        if (planned.action === 'handoff') return handoff(planned.reason);
+        if (planned.action === 'ask' || (planned.action === 'passthrough' && planned.question)) {
+          if(asked)return handoff('上轮补充后仍需核实业务状态');
+          recordClarifySlot(planned.slot);
+          return {action:'reply',source:'clarify',replyText:planned.question!,askedSlot:planned.slot,hits:[]};
+        }
       }
     }
     const localCoverage = /医保/.test(routingText) &&
@@ -738,9 +837,21 @@ export class ReplyOrchestrator {
         return handoff('追问后仍缺少排查信息');
       }
       if (question) {
-        if (asked) return handoff('追问后仍无法确认操作场景');
-        if (!input.deferState) store.incrementClarificationCount?.(sessionId);
-        return { action: 'reply', source: 'clarify', replyText: question, hits: [], vision,workflowIds:workflow.rules.map(r=>r.id) };
+        const planned = planNextQuestion(routingText, activeDiagnosis, question);
+        if (planned.action === 'handoff') return handoff(planned.reason);
+        if (planned.action === 'ask' || (planned.action === 'passthrough' && planned.question)) {
+          if (asked) return handoff('追问后仍无法确认操作场景');
+          recordClarifySlot(planned.slot);
+          return {
+            action: 'reply',
+            source: 'clarify',
+            replyText: planned.question!,
+            askedSlot: planned.slot,
+            hits: [],
+            vision,
+            workflowIds: workflow.rules.map(r=>r.id),
+          };
+        }
       }
     }
 
@@ -852,9 +963,14 @@ export class ReplyOrchestrator {
       });
       if (plan?.escalate) return handoff('业务分析建议人工处理');
       if (plan?.question) {
-        if (asked) return handoff('缺少进一步排查所需信息');
-        if (!input.deferState) store.incrementClarificationCount?.(sessionId);
-        return { action: 'reply', source: 'clarify', replyText: plan.question, hits: [], vision };
+        if (plan.missing && isSearchPlanMissingSuppressed(activeDiagnosis, plan.missing)) {
+          // 该槽位已在诊断状态/视觉记录中确认或已追问过，服务端硬拦截，不发给客户
+        } else {
+          if (asked) return handoff('缺少进一步排查所需信息');
+          const slot = mapSearchPlanMissingToSlot(plan.missing);
+          recordClarifySlot(slot);
+          return { action: 'reply', source: 'clarify', replyText: plan.question, askedSlot: slot, hits: [], vision };
+        }
       }
       if(options.length && plan?.business && kbRetriever && !hits.some(h=>exactQuestion(userText,h))){
         const branch=supportedChoice(input.userText,plan.business);
@@ -1185,7 +1301,7 @@ export class ReplyOrchestrator {
     screenshotUrls?: string[],
     hadImage = Boolean(screenshotUrls?.length),
     vision?: VisionAnalysis,
-    meta?: { workflowIds?: string[]; clarification?: boolean; pendingTopics?: PendingTopic[] },
+    meta?: { workflowIds?: string[]; clarification?: boolean; pendingTopics?: PendingTopic[]; askedSlot?: string },
   ): void {
     const now = Date.now();
     const store=this.deps.store;
@@ -1224,8 +1340,11 @@ export class ReplyOrchestrator {
       };
       nextTrail = [...(nextTrail ?? []), entry].slice(-3);
     }
+    const askedSlot =
+      meta?.askedSlot ?? (meta?.clarification ? inferPrimarySlotFromQuestion(assistantText) : undefined);
     store.mergeDiagnosisState?.(sessionId, {
       ...patch, progress, fromStaff:false,
+      ...(askedSlot ? { askedSlots: [askedSlot] } : {}),
       ...(prior?.pendingTopics?.length && nextPending ? {outcome:prior.outcome} : {}),
       startedAt:base?.startedAt ?? now, turn:(base?.turn ?? 0)+1,
       goal:base?.goal ?? goalTerms(current),

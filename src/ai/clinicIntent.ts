@@ -1,6 +1,7 @@
 import { parseChoice, type BusinessChoice } from '../domain/business.js';
 import {bindingCheck,expiryField} from '../domain/workflows.js';
 import { buildClarifyingQuestion, isVagueUserQuery } from '../kb/synonyms.js';
+import type { DiagnosisActionGoal } from '../store/memoryStore.js';
 
 const drugSearch = /(?:药.*(?:搜不到|找不到|查不到|搜索不到)|(?:搜不到|找不到|查不到|搜索不到).*药)/;
 const stockReturn = /退费|钱.*退|退了钱|退过钱|退了款/;
@@ -14,13 +15,56 @@ export function isSoftwarePrescription(text: string): boolean {
   );
 }
 
+const PAGE_WHITELIST_PATTERNS: Array<[string, RegExp]> = [
+  ['发货单导入', /发货单导入/],
+  ['码上放心入库', /码上放心入库/],
+  ['采购入库', /采购入库/],
+  ['库存信息', /库存信息/],
+  ['临时盘点', /临时盘点/],
+  ['全量盘点', /全量盘点/],
+  ['报损出库', /报损出库|新增报损/],
+  ['零售收费', /零售收费/],
+  ['医保对码', /医保对码/],
+  ['打印设置', /打印设置/],
+  ['问诊设置', /问诊设置/],
+  ['收费设置', /收费设置/],
+  ['数据权限', /数据权限/],
+  ['GSP验收记录', /gsp.*验收|验收记录/i],
+  ['患者管理', /患者管理/],
+  ['预约挂号', /预约挂号/],
+  ['卡项管理', /卡项管理/],
+  ['药房', /(?:在|进|进入|到)药房|药房(?:页面|菜单|里)/],
+];
+
+function extractSafeQuotedError(text: string): string | undefined {
+  const m = text.match(/(?:提示|报错|显示错误|弹出)(?:了|为|内容为)?[：:\s]*[“"「『]([^”"」』\r\n]{2,50})[”"」』]/)
+    ?? text.match(/(?:报错|错误提示|错误码)[：:]\s*([^\r\n，,。！？?!]{2,50})/);
+  const candidate = m?.[1]?.trim();
+  if (!candidate) return undefined;
+  // 过滤手机号、身份证号、链接与邮箱，避免隐私进入诊断槽
+  if (/1[3-9]\d{9}|\d{15,18}[xX]?|https?:\/\/|\S+@\S+\.\S+/.test(candidate)) return undefined;
+  return candidate.slice(0, 60);
+}
+
 /** 从本轮客户文本和视觉识别结果中提取可确认的结构化诊断槽位 */
 export function extractDiagnosisPatch(
   text: string,
   vision?: { module?: string; page?: string; terminal?: string; errorText?: string },
-): { terminal?: '电脑' | '手机' | '网页'; module?: string; page?: string; errorText?: string } {
+): {
+  terminal?: '电脑' | '手机' | '网页';
+  module?: string;
+  page?: string;
+  errorText?: string;
+  actionGoal?: DiagnosisActionGoal;
+} {
   const compact = text.replace(/\s/g, '');
-  const patch: { terminal?: '电脑' | '手机' | '网页'; module?: string; page?: string; errorText?: string } = {};
+  const patch: {
+    terminal?: '电脑' | '手机' | '网页';
+    module?: string;
+    page?: string;
+    errorText?: string;
+    actionGoal?: DiagnosisActionGoal;
+  } = {};
 
   const isGsp = /验收记录|gsp/i.test(compact) || vision?.page === 'GSP验收记录';
   // 明确纠正终端时以肯定的后半句为准，保留全文用于业务和安全判断。
@@ -53,8 +97,43 @@ export function extractDiagnosisPatch(
     }
   }
 
-  if (vision?.page && vision.page !== '未知') patch.page = vision.page;
-  if (vision?.errorText?.trim()) patch.errorText = vision.errorText.trim().slice(0, 120);
+  if (vision?.page && vision.page !== '未知') {
+    patch.page = vision.page;
+  } else {
+    for (const [pageName, re] of PAGE_WHITELIST_PATTERNS) {
+      if (re.test(compact)) {
+        patch.page = pageName;
+        break;
+      }
+    }
+  }
+
+  if (vision?.errorText?.trim()) {
+    patch.errorText = vision.errorText.trim().slice(0, 120);
+  } else {
+    const quotedErr = extractSafeQuotedError(text);
+    if (quotedErr) patch.errorText = quotedErr;
+  }
+
+  const goalMatches: Array<[DiagnosisActionGoal, RegExp]> = [
+    ['重新收费', /重新收费|重收/],
+    ['退费', /退费|部分退/],
+    ['退药', /退药/],
+    ['修改原单', /(?:采购入库单|入库单|原单).{0,10}(?:修改|填错|录错|写错|输错|改错)/],
+    ['新增入库', /(?:新到货|刚到货|补货|新进货).{0,8}入库|手动入库|一键入库/],
+    ['盘点核对', /临时盘点|全量盘点|盘点/],
+    ['删除', /删(?:除|掉)?(?:接诊|就诊|病历|处方|档案)/],
+    ['打印', /打印|打不出/],
+    ['扫码', /扫码|扫追溯码|扫条形码|扫条码/],
+    ['绑定', /绑定(?:码上放心|药师帮)|(?:码上放心|药师帮).{0,6}绑定/],
+  ];
+  for (const [goal, re] of goalMatches) {
+    if (re.test(compact)) {
+      patch.actionGoal = goal;
+      break;
+    }
+  }
+
   return patch;
 }
 
@@ -123,7 +202,14 @@ const prompts = {
   document: '老师您好，请问涉及的是哪一种单据呀（比如处方单、收费单、采购入库单或病历）？',
   action: '老师您好，想确认一下您这边具体想完成什么操作呢？比如新增录入、修改原单还是退费退药呀？',
 };
-export type SearchPlan = { business?: BusinessChoice; queries: string[]; question?: string; escalate?: boolean };
+export type SearchPlanMissing = keyof typeof prompts;
+export type SearchPlan = {
+  business?: BusinessChoice;
+  queries: string[];
+  question?: string;
+  missing?: SearchPlanMissing;
+  escalate?: boolean;
+};
 
 // 模型只能选择预设问题，不能将自由生成的文本直接发给客户。
 export function parseSearchPlan(raw: string): SearchPlan | undefined {
@@ -131,7 +217,8 @@ export function parseSearchPlan(raw: string): SearchPlan | undefined {
     const data = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ''));
     if (data.action === 'handoff') return { queries: [], escalate: true };
     if (data.action === 'ask' && typeof data.missing === 'string' && Object.hasOwn(prompts, data.missing)) {
-      return { queries: [], question: prompts[data.missing as keyof typeof prompts] };
+      const missing = data.missing as SearchPlanMissing;
+      return { queries: [], question: prompts[missing], missing };
     }
     if (data.action !== 'search' || !Array.isArray(data.queries)) return;
     const queries = data.queries.filter((q: unknown) =>

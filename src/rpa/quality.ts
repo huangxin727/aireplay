@@ -312,7 +312,8 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       return {...node,title:rule?.title,ready:!!rule?.ready,examples:examples.filter(id=>id===node.id).length};
     });
     const handoffLearnings=runtime.listHandoffLearnings();
-    return {correctionVersion:3,business,evaluation,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,handoffLearnings,rules,playbooks,corrections};
+    const resolutionStats=runtime.getResolutionStats(7);
+    return {correctionVersion:3,business,evaluation,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,resolutionStats,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,handoffLearnings,rules,playbooks,corrections};
   });
   type SimulationTurn = {
     question: string;

@@ -9,6 +9,7 @@ import type { VisionAnalysis } from '../ai/vision.js';
 import type { AppConfig } from '../config/env.js';
 import type { PendingTopic, SessionStore } from '../store/memoryStore.js';
 import type { RpaRuntimeController } from './runtimeState.js';
+import { classifyResolutionFeedback } from './resolutionTracker.js';
 import { DEFAULT_QIYU_SELECTORS, type QiyuWorkbenchSelectors } from './selectors.js';
 
 export interface WorkbenchRpaDeps {
@@ -1203,7 +1204,14 @@ export class QiyuWorkbenchRpa {
 
     if (decision.action === 'silent') {
       if(decision.resolved){
-        this.deps.runtime.recordCustomerConfirmation(sessionId,cleanText);
+        const silentMeta = decision as { resolved?: boolean; feedbackKind?: string };
+        const forceKind =
+          silentMeta.feedbackKind === 'thanks'
+            ? 'ack_thanks'
+            : silentMeta.feedbackKind === 'explicit_confirmed'
+              ? 'explicit_confirmed'
+              : undefined;
+        this.deps.runtime.recordCustomerConfirmation(sessionId,cleanText,forceKind);
         this.deps.store.clearTask(sessionId);
         this.deps.runtime.clearPendingDraft(sessionId);
         this.pendingDraftMeta.delete(sessionId);
@@ -1217,6 +1225,12 @@ export class QiyuWorkbenchRpa {
       );
       this.deps.runtime.addLog('info', `会话 [${sessionTitle}] 静默跳过: ${decision.reason}`, sessionId);
       return false;
+    }
+
+    if ((decision as { prevResolved?: boolean }).prevResolved) {
+      this.deps.runtime.recordCustomerConfirmation(sessionId, cleanText, 'explicit_confirmed');
+    } else if (classifyResolutionFeedback(cleanText) === 'explicit_unresolved') {
+      this.deps.runtime.recordCustomerUnresolved(sessionId, cleanText);
     }
 
     this.deps.runtime.recordDecision(

@@ -958,6 +958,7 @@
             </div>
             <div class="kpi-mid"><div class="kpi-val" id="resolveRate">—</div></div>
             <div class="kpi-foot">待人工接管 <span class="warn" id="humanCount">0</span> · 已转接 <span id="transferredCount">0</span></div>
+            <div class="kpi-foot" id="resolveLayers" style="margin-top:4px;font-size:11.5px;color:#667085">显式确认 — · 静默疑似解决 0 · 未解决/升级 0 · 重开 0</div>
           </div>
 
           <div class="card kpi-card">
@@ -2407,10 +2408,20 @@
       document.getElementById('cfgModelSub').textContent = (data.llmModel || data.aiMode) + (data.kbStrictMode ? ' · 严格知识库' : '');
 
       const q = data.quality || { answer: 0, clarify: 0, handoff: 0, totalMs: 0 };
+      const rs = data.resolutionStats || (data.dailyMetrics && data.dailyMetrics.resolutionStats) || null;
       const totalDecisions = (q.answer || 0) + (q.clarify || 0) + (q.handoff || 0);
       const resolveRate = document.getElementById('resolveRate');
-      resolveRate.textContent = q.resolutionRate == null ? '—' : q.resolutionRate + '%';
-      resolveRate.title = '今日首次发出回复的问题中，客户明确确认解决 '+(q.confirmed||0)+' / '+(q.served||0)+'。未发送的演练草稿不计入。';
+      const displayRate = rs && rs.explicitResolutionRate != null ? rs.explicitResolutionRate : q.resolutionRate;
+      resolveRate.textContent = displayRate == null ? '—' : displayRate + '%';
+      resolveRate.title = rs
+        ? '7日三层解决率：显式确认 ' + (rs.confirmed || 0) + '/' + (rs.served || 0) + '（' + (rs.explicitResolutionRate == null ? '—' : rs.explicitResolutionRate + '%') + '）· 静默疑似解决 ' + (rs.silentResolved || 0) + '（综合估算 ' + (rs.estimatedResolutionRate == null ? '—' : rs.estimatedResolutionRate + '%') + '）· 未解决 ' + (rs.unresolved || 0) + ' · 回复后升级 ' + (rs.escalatedAfterReply || 0) + ' · 重开 ' + (rs.reopened || 0)
+        : '今日首次发出回复的问题中，客户明确确认解决 ' + (q.confirmed || 0) + ' / ' + (q.served || 0) + '。未发送的演练草稿不计入。';
+      const resolveLayers = document.getElementById('resolveLayers');
+      if (resolveLayers && rs) {
+        const expTxt = rs.explicitResolutionRate == null ? '—' : rs.explicitResolutionRate + '%';
+        const unresTotal = (rs.unresolved || 0) + (rs.escalatedAfterReply || 0);
+        resolveLayers.textContent = '显式确认 ' + expTxt + ' · 静默疑似解决 ' + (rs.silentResolved || 0) + ' · 未解决/升级 ' + unresTotal + ' · 重开 ' + (rs.reopened || 0);
+      }
       document.getElementById('avgLatency').textContent = totalDecisions > 0
         ? (q.totalMs / totalDecisions / 1000).toFixed(1) + ' s'
         : '—';

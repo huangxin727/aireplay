@@ -21,6 +21,11 @@ import { createHash } from 'node:crypto';
 import { taskTtlMs, type SessionStore, type SessionDiagnosisState } from '../store/memoryStore.js';
 import { customerFacts, switchesTask } from '../ai/conversation.js';
 import { AlertNotifier, isValidAlertWebhookUrl, type AlertSeverity } from './alertNotifier.js';
+import {
+  ResolutionTracker,
+  classifyResolutionFeedback,
+  type ResolutionStatsSummary,
+} from './resolutionTracker.js';
 
 export type RpaRunMode = 'auto' | 'dry_run' | 'paused';
 export type AgentOnlineState = 'online' | 'offline' | 'unknown';
@@ -143,6 +148,7 @@ export interface DailyMetricsSummary {
     avgMs: number;
     topHandoffReasons: Array<{ category: string; count: number }>;
   };
+  resolutionStats: ResolutionStatsSummary;
 }
 
 function localDateKey(now = Date.now()): string {
@@ -221,6 +227,8 @@ export class RpaRuntimeController {
   private llmCheckedAt = 0;
   private readonly alertNotifier: AlertNotifier;
   private readonly handoffLearningStore: HandoffLearningStore;
+  private readonly resolutionTracker: ResolutionTracker;
+  private lastResolutionSweepAt = 0;
   private kbRetriever?: KnowledgeBaseRetriever;
   private totalReplies = 0;
   private readonly dailyMetrics = new Map<string, DailyQualityBucket>();
@@ -324,8 +332,16 @@ export class RpaRuntimeController {
     this.scheduleMetricsFlush();
   }
 
-  recordCustomerConfirmation(sessionId:string, text:string) {
-    // 仅“找到了”可能是找到某个页面，不能据此确认整项问题已解决。
+  recordCustomerConfirmation(
+    sessionId: string,
+    text: string,
+    forceKind?: 'explicit_confirmed' | 'ack_thanks',
+  ) {
+    const feedback = forceKind ?? classifyResolutionFeedback(text);
+    if (feedback === 'explicit_confirmed' || feedback === 'ack_thanks') {
+      this.resolutionTracker.recordConfirmed(sessionId, feedback);
+    }
+    // 仅“找到了”可能是找到某个页面，不能据此确认整项问题已解决（保留既有 outcomes 兼容口径）。
     if (!/^(?:我|我已经|已经)?(?:好了|弄好了|已解决|解决了|可以用了)(?:[，,。！!\s]|谢谢|好的|有其他[再在]问你们|有问题再问)*$/.test(text.trim())) return;
     const state=this.store.getDiagnosisState?.(sessionId);
     const o=state?.outcome;
@@ -336,6 +352,22 @@ export class RpaRuntimeController {
     if (o.sent===1) bucket.firstResolved++;
     this.store.mergeDiagnosisState?.(sessionId,{outcome:{...o,confirmed:true}},state?.updatedAt);
     this.scheduleMetricsFlush();
+  }
+
+  recordCustomerUnresolved(sessionId: string, text?: string, module?: string): void {
+    if (text !== undefined && classifyResolutionFeedback(text) !== 'explicit_unresolved') return;
+    const diagState = this.store.getDiagnosisState?.(sessionId);
+    this.resolutionTracker.recordUnresolved(sessionId, {
+      module: module || diagState?.module,
+    });
+  }
+
+  sweepResolutionSilent(now = Date.now(), quietMs?: number): number {
+    return this.resolutionTracker.sweepSilentResolved(now, quietMs);
+  }
+
+  getResolutionStats(daysCount = 7): ResolutionStatsSummary {
+    return this.resolutionTracker.getSummary(daysCount);
   }
 
   getDailyMetricsSummary(daysCount = 7): DailyMetricsSummary {
@@ -399,6 +431,7 @@ export class RpaRuntimeController {
         avgMs: total > 0 ? Math.round(totalMs / total) : 0,
         topHandoffReasons,
       },
+      resolutionStats: this.resolutionTracker.getSummary(daysCount),
     };
   }
   private getTodayQuality(){
@@ -441,6 +474,12 @@ export class RpaRuntimeController {
       ? path.join(path.dirname(path.resolve(process.cwd(), stateFile)), 'handoff-learning-queue.json')
       : undefined;
     this.handoffLearningStore = new HandoffLearningStore(handoffQueueFile);
+    const metricsFile = (config.console.metricsFile ?? '').trim();
+    const ledgerBase = metricsFile || stateFile;
+    const resolutionLedgerFile = ledgerBase
+      ? path.join(path.dirname(path.resolve(process.cwd(), ledgerBase)), 'resolution-ledger.json')
+      : undefined;
+    this.resolutionTracker = new ResolutionTracker(resolutionLedgerFile);
     this.loadMetricsFromDisk();
   }
 
@@ -1053,8 +1092,13 @@ export class RpaRuntimeController {
   private pollCount = 0;
 
   recordPollHeartbeat(): void {
-    this.lastPollAt = Date.now();
+    const now = Date.now();
+    this.lastPollAt = now;
     this.pollCount += 1;
+    if (now - this.lastResolutionSweepAt >= 10_000) {
+      this.lastResolutionSweepAt = now;
+      this.resolutionTracker.sweepSilentResolved(now);
+    }
   }
 
   setSessionAiStage(
@@ -1139,6 +1183,14 @@ export class RpaRuntimeController {
     sources:string[]=[],
   ): void {
     this.recordDelivery(sessionId,source,expectedImages,sentImages);
+    const diagState = this.store.getDiagnosisState?.(sessionId);
+    this.resolutionTracker.recordAiReply(sessionId, {
+      source,
+      module: diagState?.module || workflows[0] || undefined,
+      workflowId: workflows[0],
+      isClarify: source.startsWith('clarify'),
+      isUnresolvedFeedback: classifyResolutionFeedback(visitorText) === 'explicit_unresolved',
+    });
     this.totalReplies += 1;
     const prevCount = this.sessions.get(sessionId)?.replyCount ?? 0;
     const now = Date.now();
@@ -1200,6 +1252,9 @@ export class RpaRuntimeController {
       takeover ? `会话 [${sessionId}] 已切为人工接管${reason ? `（${reason}）` : ''}` : `会话 [${sessionId}] 已恢复 AI 托管`,
       sessionId,
     );
+    if (takeover) {
+      this.resolutionTracker.recordEscalated(sessionId);
+    }
     if (takeover && updated.messages.some((m) => m.role === 'staff')) {
       this.tryIngestHandoffLearning(updated);
     }
@@ -1223,6 +1278,7 @@ export class RpaRuntimeController {
       role: 'system',
       text: `已成功转接至人工客服组：${targetGroup}`,
     });
+    this.resolutionTracker.recordEscalated(sessionId, now);
     this.ensureTodayBucket(now).transferred += 1;
     this.scheduleMetricsFlush();
   }
@@ -1728,6 +1784,7 @@ export class RpaRuntimeController {
       totalReplies: this.totalReplies,
       quality: this.getTodayQuality(),
       dailyMetrics: this.getDailyMetricsSummary(7),
+      resolutionStats: this.getResolutionStats(7),
       activeSessionsCount: activeCount,
       humanTakeoverCount: humanCount,
       transferredCount,

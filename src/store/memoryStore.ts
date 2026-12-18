@@ -37,6 +37,49 @@ export interface PendingTopic {
   status: 'clarifying' | 'answered' | 'handoff' | 'resolved';
 }
 
+export type DiagnosisDocType = '处方单' | '收费单' | '采购入库单' | '病历' | '小票' | '医疗收费票据' | '标签';
+export type DiagnosisActionGoal = '新增入库' | '修改原单' | '盘点核对' | '退费' | '退药' | '重新收费' | '删除' | '打印' | '扫码' | '绑定';
+export type DiagnosisBillStatus = '未收费' | '已收费' | '已退费' | '未退费' | '已退药' | '已发药' | '已执行' | '已保存' | '已接诊';
+export type DiagnosisConnectionType = '有线' | '无线' | '蓝牙';
+
+const SAFE_DOC_TYPES = new Set<string>(['处方单', '收费单', '采购入库单', '病历', '小票', '医疗收费票据', '标签']);
+const SAFE_ACTION_GOALS = new Set<string>(['新增入库', '修改原单', '盘点核对', '退费', '退药', '重新收费', '删除', '打印', '扫码', '绑定']);
+const SAFE_BILL_STATUSES = new Set<string>(['未收费', '已收费', '已退费', '未退费', '已退药', '已发药', '已执行', '已保存', '已接诊']);
+const SAFE_CONNECTION_TYPES = new Set<string>(['有线', '无线', '蓝牙']);
+const SAFE_ASKED_SLOTS = new Set<string>([
+  'terminal',
+  'module',
+  'page',
+  'docType',
+  'actionGoal',
+  'orderOpened',
+  'orderStatus',
+  'editButton',
+  'billStatus',
+  'errorText',
+  'preview',
+  'printerModel',
+  'connectionType',
+  'account',
+  'screenshot',
+]);
+
+function sanitizePrinterModel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const clean = value.trim();
+  if (clean.length < 2 || clean.length > 24) return undefined;
+  if (!/^[A-Za-z0-9][A-Za-z0-9\- ]{1,23}$/.test(clean)) return undefined;
+  // 排除纯长数字（如手机号/单号/身份证片段）
+  if (/^\d{7,}$/.test(clean.replace(/[\-\s]/g, ''))) return undefined;
+  return clean;
+}
+
+function sanitizeAskedSlots(slots: unknown): string[] | undefined {
+  if (!Array.isArray(slots)) return undefined;
+  const safe = [...new Set(slots.filter((s): s is string => typeof s === 'string' && SAFE_ASKED_SLOTS.has(s)))].slice(-12);
+  return safe.length ? safe : undefined;
+}
+
 export interface SessionDiagnosisState {
   startedAt?: number;
   /** 仅记录七鱼已确认发送的问题，按首次发送日期归属。 */
@@ -47,6 +90,14 @@ export interface SessionDiagnosisState {
   account?: '店员' | '管理员' | '医生';
   orderOpened?: boolean;
   orderStatus?: '已完成' | '已审核' | '未审核' | '已入库';
+  docType?: DiagnosisDocType;
+  actionGoal?: DiagnosisActionGoal;
+  billStatus?: DiagnosisBillStatus;
+  connectionType?: DiagnosisConnectionType;
+  /** 受控打印机型号编码（仅字母/数字/连字符，不含隐私） */
+  printerModel?: string;
+  /** 本任务已追问过的槽位名白名单（防重复追问同一槽位） */
+  askedSlots?: string[];
   fromStaff?: boolean;
   editButton?: '未显示' | '灰色' | '可见';
   preview?: '可见' | '未显示';
@@ -73,7 +124,21 @@ export function mergeDiagnosis(
   patch: Partial<Omit<SessionDiagnosisState, 'updatedAt'>>,
   now = Date.now(),
 ): SessionDiagnosisState {
-  return { ...prev, ...patch, updatedAt: now };
+  const mergedAskedSlots =
+    patch.askedSlots === undefined
+      ? prev?.askedSlots
+      : patch.askedSlots.length === 0
+        ? undefined
+        : sanitizeAskedSlots([...(prev?.askedSlots ?? []), ...patch.askedSlots]);
+  const next: SessionDiagnosisState = { ...prev, ...patch, updatedAt: now };
+  if (mergedAskedSlots?.length) next.askedSlots = mergedAskedSlots;
+  else delete next.askedSlots;
+  if (next.printerModel !== undefined) {
+    const cleanModel = sanitizePrinterModel(next.printerModel);
+    if (cleanModel) next.printerModel = cleanModel;
+    else delete next.printerModel;
+  }
+  return next;
 }
 
 export interface SessionStore {
@@ -321,11 +386,26 @@ export class FileBackedSessionStore extends InMemorySessionStore {
         histories[item.sid] = item.msgs;
         const state = this.getDiagnosisState(item.sid, now);
         if (state && state.updatedAt === item.lastTs) {
-          // 原话已有历史记录，避免另存错误提示、截图报错和客户原句。
+          // 原话已有历史记录，避免另存错误提示、截图报错和客户原句；仅持久化受控枚举和白名单槽位名。
           const {lastQuestion, lastReply, errorText, pendingTopics, ...compact} = state;
           const safeTrail = compact.visualTrail?.map(({ errorText: _dropErr, ...v }) => v);
+          const safeDocType = compact.docType && SAFE_DOC_TYPES.has(compact.docType) ? compact.docType : undefined;
+          const safeActionGoal = compact.actionGoal && SAFE_ACTION_GOALS.has(compact.actionGoal) ? compact.actionGoal : undefined;
+          const safeBillStatus = compact.billStatus && SAFE_BILL_STATUSES.has(compact.billStatus) ? compact.billStatus : undefined;
+          const safeConn = compact.connectionType && SAFE_CONNECTION_TYPES.has(compact.connectionType) ? compact.connectionType : undefined;
+          const safeModel = sanitizePrinterModel(compact.printerModel);
+          const safeAsked = sanitizeAskedSlots(compact.askedSlots);
           tasks[item.sid] = {
-            state: { ...compact, ...(safeTrail?.length ? { visualTrail: safeTrail } : {}) },
+            state: {
+              ...compact,
+              docType: safeDocType,
+              actionGoal: safeActionGoal,
+              billStatus: safeBillStatus,
+              connectionType: safeConn,
+              printerModel: safeModel,
+              askedSlots: safeAsked,
+              ...(safeTrail?.length ? { visualTrail: safeTrail } : {}),
+            },
             asked: this.getClarificationCount(item.sid) > 0,
           };
         }
@@ -386,8 +466,15 @@ export class FileBackedSessionStore extends InMemorySessionStore {
           if (last && last.timestamp <= now && now-last.timestamp < taskTtlMs && !this.isHumanTakeover(sid)) {
             const task = parsed.tasks?.[sid];
             if (task?.state?.updatedAt === last.timestamp && last.role === 'assistant') {
+              const restored = task.state;
               super.mergeDiagnosisState(sid, {
-                ...task.state,
+                ...restored,
+                docType: restored.docType && SAFE_DOC_TYPES.has(restored.docType) ? restored.docType : undefined,
+                actionGoal: restored.actionGoal && SAFE_ACTION_GOALS.has(restored.actionGoal) ? restored.actionGoal : undefined,
+                billStatus: restored.billStatus && SAFE_BILL_STATUSES.has(restored.billStatus) ? restored.billStatus : undefined,
+                connectionType: restored.connectionType && SAFE_CONNECTION_TYPES.has(restored.connectionType) ? restored.connectionType : undefined,
+                printerModel: sanitizePrinterModel(restored.printerModel),
+                askedSlots: sanitizeAskedSlots(restored.askedSlots),
                 lastQuestion:clean.at(-2)?.content.slice(0,120),
                 lastReply:last.content.slice(0,240),
               }, last.timestamp);

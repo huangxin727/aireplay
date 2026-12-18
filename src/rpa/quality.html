@@ -828,12 +828,22 @@ async function refresh(){
   }
  }
  $('meta').textContent='前四项统计当日持久化决策（含演练、重启保留，不含模拟测试）。长对话检查点优先显示最近的模型实测，可在评测页切换查看离线模拟。';
- const dm=data.dailyMetrics,tc=$('trendCard');
+ const dm=data.dailyMetrics,tc=$('trendCard'),rs=data.resolutionStats||dm?.resolutionStats;
  if(tc && dm && dm.summary7d){
   const s7=dm.summary7d;
   const tr=$('trendReasons');tr.replaceChildren();
   const rowsEl=$('trendRows');rowsEl.replaceChildren();
   const pct=v=>v==null?'—':v+'%';
+  if(rs && rs.served>0){
+   const resBox=add(rowsEl,'div','','replay-box');
+   resBox.style.margin='0 0 6px';
+   const tags=add(resBox,'div','','row');
+   add(tags,'span',`显式确认解决率 ${pct(rs.explicitResolutionRate)} (${rs.confirmed}/${rs.served})`,'chip');
+   add(tags,'span',`静默疑似解决 ${rs.silentResolved} (综合估算 ${pct(rs.estimatedResolutionRate)})`,'chip neutral');
+   add(tags,'span',`未解决/回复后升级 ${rs.unresolved+rs.escalatedAfterReply} (未解决 ${rs.unresolved} · 升级 ${rs.escalatedAfterReply} · ${pct(rs.unresolvedRate)})`,(rs.unresolved+rs.escalatedAfterReply)>0?'chip warn':'chip neutral');
+   add(tags,'span',`重开次数 ${rs.reopened}`,rs.reopened>0?'chip warn':'chip neutral');
+   add(resBox,'small','三层口径隔离统计：显式确认仅计客户明确确认/答复后感谢；静默疑似解决指 AI 实质答复后 20 分钟无追问且未转人工（绝不混入显式确认）；24h 内同模块再次反馈未解决自动回退确认并计入重开。','muted');
+  }
   if(s7.total>0 || s7.transferred>0 || s7.served>0){
    $('trendSummary').textContent=`7 日累计 ${s7.total} 次决策 · 客户确认解决 ${s7.confirmed}/${s7.served}（${pct(s7.resolutionRate)}） · 转人工率 ${s7.handoffRate}% · 均耗时 ${s7.avgMs} ms · 已转接 ${s7.transferred} 次`;
    add(rowsEl,'p',`首次回复后确认解决 ${pct(s7.firstResolutionRate)} · 连续追问占比 ${pct(s7.continuedClarificationRate)} · 截图上传确认 ${s7.sentImages}/${s7.expectedImages}（${pct(s7.imageDeliveryRate)}）`,'muted');
@@ -846,9 +856,11 @@ async function refresh(){
     row.style.margin='0';
     add(row,'div',`${day.date} ｜ 总计 ${day.total} 次（回答 ${day.answer} · 追问 ${day.clarify} · 转人工 ${day.handoff} · 已转接 ${day.transferred}）｜ 客户确认解决 ${day.confirmed}/${day.served}（${pct(day.resolutionRate)}） ｜ 均耗时 ${day.avgMs} ms`);
    }
-  }else{
+  }else if(!(rs && rs.served>0)){
    $('trendSummary').textContent='等待首批真实客户决策数据';
    add(rowsEl,'p','近 7 天暂无真实线上 AI 决策记录（模拟测试不计入）。坐席上线并处理真实客户咨询或转接后，会自动按自然日持久化统计到云端数据卷，重启容器不丢失。','muted');
+  }else{
+   $('trendSummary').textContent=`7 日三层解决率：显式确认 ${pct(rs.explicitResolutionRate)} · 静默疑似解决 ${rs.silentResolved} · 未解决/升级 ${rs.unresolved+rs.escalatedAfterReply} · 重开 ${rs.reopened}`;
   }
  }
  if(data.correctionVersion<3)add($('meta'),'p','当前进程仍为旧版，多轮纠正和剧本预览需新版服务。','error');
