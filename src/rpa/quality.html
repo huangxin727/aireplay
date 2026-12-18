@@ -205,7 +205,7 @@ article button{padding:4px 10px;font-size:12.5px}
     </div>
   </aside>
   <div class="app-main">
-<main><div class="page-head"><div><h1 class="page-title">质量与学习</h1><p class="page-sub">模拟客服对话验证、标准口径纠正、规则核对与离线回放</p></div><div><button class="primary" id="refresh">刷新数据</button></div></div><div id="metrics" class="metrics"></div><div class="muted" id="meta">正在读取本地数据…</div>
+<main><div class="page-head"><div><h1 class="page-title">质量与学习</h1><p class="page-sub">模拟客服对话验证、标准口径纠正、规则核对、长对话评测与质量趋势</p></div><div><button class="primary" id="refresh">刷新数据</button></div></div><div id="metrics" class="metrics"></div><div class="muted" id="meta">正在读取运行数据…</div><section id="trendCard" style="margin-top:12px;display:none"><div class="sec-head"><h2>近 7 天质量趋势（持久化不丢失）</h2><span class="muted" id="trendSummary"></span></div><div id="trendReasons" class="row" style="margin:6px 0 10px"></div><div id="trendRows" style="display:grid;gap:6px"></div></section>
 <div class="layout"><div class="stack"><section><div class="sec-head"><h2>模拟客服</h2><div class="row"><button id="stock">新到货</button><button id="inventory">库存差异</button><button id="reset">清空本轮</button></div></div>
 <details id="contrasts"><summary>相似问题对照测试</summary>
 <p class="muted">点选场景带入模拟客服，查看不同条件下的处理方式。</p>
@@ -216,7 +216,7 @@ article button{padding:4px 10px;font-size:12.5px}
 <details><summary>添加测试截图（最多两张）</summary><input id="files" type="file" accept="image/png,image/jpeg,image/webp" multiple><small>支持上传完整的页面或报错截图，将发送至当前配置的视觉模型进行识别测试。</small></details>
 <div class="row"><button class="primary" id="test">模拟回复</button><button id="edit">用本轮问题纠正</button></div>
 <div class="row"><button id="continueTurn" disabled>继续下一轮</button><button id="undoTurn" disabled>回退一轮</button></div>
-<small>可连续模拟 20 轮文字对话。仅使用脱敏内容，截图只用于本轮测试。清空本轮会一并清除历史。</small>
+<small>可连续模拟 20 轮文字与跨轮截图对话。仅使用脱敏内容。清空本轮会一并清除历史。</small>
 <div id="manualLink"></div><div id="result" aria-live="polite">点击模拟回复，查看回答、追问或转人工原因。</div>
 </section>
 <section id="editor"><h2>审核与纠正</h2><p class="muted">普通问题按完整问法匹配，审核后可直接回复。专项规则下的纠正作为候选，仍需模型复核。新到货口径已锁定。仅录入通用、无隐私的内容。</p>
@@ -533,7 +533,25 @@ async function refresh(){
    };
   }
  }
- $('meta').textContent='前四项统计本进程已复核的网页端决策，含演练，不含模拟测试。回放采用上次离线结果。';
+ $('meta').textContent='前四项统计当日持久化决策（含演练、重启保留，不含模拟测试）。回放与长对话评测采用上次离线结果。';
+ const dm=data.dailyMetrics,tc=$('trendCard');
+ if(tc && dm && dm.summary7d && dm.summary7d.total>0){
+  tc.style.display='';
+  const s7=dm.summary7d;
+  $('trendSummary').textContent=`7 日累计 ${s7.total} 次决策 · 解决率 ${s7.resolutionRate}% · 转人工率 ${s7.handoffRate}% · 均耗时 ${s7.avgMs} ms · 已转接 ${s7.transferred} 次`;
+  const tr=$('trendReasons');tr.replaceChildren();
+  for(const item of s7.topHandoffReasons||[]){
+   add(tr,'span',`${item.category} (${item.count})`,'chip warn');
+  }
+  const rowsEl=$('trendRows');rowsEl.replaceChildren();
+  for(const day of [...(dm.days||[])].reverse()){
+   const row=add(rowsEl,'div','','replay-box');
+   row.style.margin='0';
+   add(row,'div',`${day.date} ｜ 总计 ${day.total} 次（回答 ${day.answer} · 追问 ${day.clarify} · 转人工 ${day.handoff} · 已转接 ${day.transferred}）｜ 解决率 ${day.resolutionRate}% ｜ 均耗时 ${day.avgMs} ms`);
+  }
+ }else if(tc){
+  tc.style.display='none';
+ }
  if(data.correctionVersion<3)add($('meta'),'p','当前进程仍为旧版，多轮纠正和剧本预览需新版服务。','error');
  if(!data.correctionVersion && location.hostname==='127.0.0.1' && location.port==='3011'){
    const tip=add($('meta'),'p','当前为旧版服务。','error');

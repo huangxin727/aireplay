@@ -73,6 +73,7 @@ export interface AppConfig {
     authPassword: string;
     allowRemote: boolean;
     stateFile: string;
+    metricsFile: string;
     runtimeConfigFile: string;
     enableCaseDesk: boolean;
     alertWebhookUrl: string;
@@ -235,6 +236,11 @@ export function loadConfig(): AppConfig {
       authPassword: consoleAuthPassword,
       allowRemote: parseBool(env('CONSOLE_ALLOW_REMOTE'), Boolean(consoleAuthPassword)),
       stateFile: (env('STATE_FILE_PATH') ?? '').trim(),
+      metricsFile:
+        (env('METRICS_FILE_PATH') ?? '').trim() ||
+        ((env('STATE_FILE_PATH') ?? '').trim()
+          ? path.join(path.dirname((env('STATE_FILE_PATH') ?? '').trim()), 'metrics-daily.json')
+          : ''),
       runtimeConfigFile,
       enableCaseDesk: parseBool(env('ENABLE_CASE_DESK'), true),
       alertWebhookUrl: (env('ALERT_WEBHOOK_URL') ?? '').trim(),

@@ -665,3 +665,40 @@ test('AlertNotifier 校验 Webhook 安全地址、按编码冷却防刷屏，且
   assert.equal(testNoUrl.statusCode, 200);
   assert.equal(testNoUrl.json().ok, false);
 });
+
+test('每日质量指标持久化到 metrics-daily.json，重启后恢复当日数据并汇总 7 日趋势', async (t) => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'daily-metrics-'));
+  const metricsPath = path.join(tmpDir, 'metrics-daily.json');
+  const cfg = loadConfig();
+  cfg.console.authPassword = '';
+  cfg.console.allowRemote = false;
+  cfg.console.enableCaseDesk = false;
+  cfg.console.metricsFile = metricsPath;
+  cfg.kb.vectorEnabled = false;
+
+  const r1 = new RpaRuntimeController(cfg, new FileBackedSessionStore(path.join(tmpDir, 's1.json')));
+  r1.recordDecision('answer', 800);
+  r1.recordDecision('clarify', 600);
+  r1.recordDecision('handoff', 1000, '已审核单据无修改入口，需核实权限');
+  r1.markSessionTransferred('sess-t1', '光谱云诊/客服组', '测试诊所');
+  r1.flushMetricsNow();
+
+  // 模拟容器重启，重新加载同一个 metrics-daily.json
+  const r2 = new RpaRuntimeController(cfg, new FileBackedSessionStore(path.join(tmpDir, 's2.json')));
+  const snap = r2.getSnapshot();
+  assert.equal(snap.quality.answer, 1);
+  assert.equal(snap.quality.clarify, 1);
+  assert.equal(snap.quality.handoff, 1);
+  assert.equal(snap.dailyMetrics.summary7d.total, 3);
+  assert.equal(snap.dailyMetrics.summary7d.transferred, 1);
+  assert.equal(snap.dailyMetrics.summary7d.resolutionRate, 66.7);
+  assert.equal(snap.dailyMetrics.summary7d.topHandoffReasons[0]?.category, '单据状态与权限核实');
+
+  const app = await startConsoleServer(r2, 0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+  const qRes = await app.inject({ method: 'GET', url: '/quality/data' });
+  assert.equal(qRes.statusCode, 200);
+  assert.equal(qRes.json().dailyMetrics.summary7d.total, 3);
+});

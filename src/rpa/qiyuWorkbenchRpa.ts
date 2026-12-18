@@ -1207,7 +1207,11 @@ export class QiyuWorkbenchRpa {
       return false;
     }
 
-    this.deps.runtime.recordDecision(decision.action==='handoff'?'handoff':decision.source==='clarify'?'clarify':'answer',Date.now()-decisionStart);
+    this.deps.runtime.recordDecision(
+      decision.action === 'handoff' ? 'handoff' : decision.source === 'clarify' ? 'clarify' : 'answer',
+      Date.now() - decisionStart,
+      decision.action === 'handoff' ? decision.reason : undefined,
+    );
     const diagnosisText = decision.vision
       ? `视觉诊断[${decision.vision.page || decision.vision.module} / ${decision.vision.terminal || '终端未知'} | ${decision.vision.issueType === 'system_bug' ? '疑似系统Bug' : decision.vision.issueType === 'user_operation' ? '操作问题' : '待确认'}]: ${decision.vision.summary}`
       : undefined;

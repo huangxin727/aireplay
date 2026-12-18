@@ -271,7 +271,8 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       longEval = JSON.parse(await fs.readFile('drafts/long-eval-run.json', 'utf8')) as LongEvalReport;
     } catch { /* 尚未执行长对话评测 */ }
     const handoffClusters=clusterHandoffs(handoffItems);
-    return {correctionVersion:3,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,replay,longEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,rules,playbooks,corrections};
+    const dailyMetrics=runtime.getDailyMetricsSummary(7);
+    return {correctionVersion:3,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,replay,longEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,rules,playbooks,corrections};
   });
   type SimulationTurn = {
     question: string;

@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import OpenAI from 'openai';
+import {loadConfig} from '../config/env.js';
 import {KnowledgeBaseRetriever} from '../kb/retriever.js';
 import type {KnowledgeItem} from '../kb/loader.js';
 import {unsafe,type Candidate} from './cases.js';
@@ -8,7 +10,33 @@ import {hints} from './reviewHints.js';
 import {atomicWrite} from './queue.js';
 import {conflicts} from './conflicts.js';
 
-const model='qwen2.5:7b';
+function resolveStudyModelConfig() {
+  const ai = loadConfig().ai;
+  const isLocalOllama =
+    /127\.0\.0\.1:11434|localhost:11434/i.test(ai.baseUrl) || !ai.apiKey;
+  const modelName = isLocalOllama
+    ? (ai.model || 'qwen2.5:7b')
+    : (ai.verifyModel || ai.model || 'qwen3.8-flash');
+  return {
+    isLocalOllama,
+    baseUrl: ai.baseUrl,
+    apiKey: ai.apiKey,
+    model: modelName,
+  };
+}
+
+function parseJsonLoose(raw: string): unknown {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) {
+    throw Error('模型未返回合法 JSON 对象');
+  }
+  return JSON.parse(candidate.slice(start, end + 1));
+}
+
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
 type Source={title:string;body:string};
 type Input=Candidate&{revision:string};
@@ -24,7 +52,7 @@ export function qualify<T extends {issue:string;scope:string;steps:string;quote:
  if(missing)return {...v,verdict:'待核对',reason:'资料与问题的适用条件未对齐，请核对“'+missing+'”。'};
  return v;
 }
-export function checkStudy(raw:unknown,sources:Source[],c:Candidate){
+export function checkStudy(raw:unknown,sources:Source[],c:Candidate,modelName?:string){
  const data=raw as Record<string,unknown>;
  const field=(k:string)=>{
   const v=data?.[k];
@@ -39,14 +67,15 @@ export function checkStudy(raw:unknown,sources:Source[],c:Candidate){
  const supported=verified&&data.verdict==='支持'&&issue&&scope&&steps&&!c.images;
  const verdict=conflict?'疑似冲突':supported?'有资料佐证':'待核对';
  return qualify({issue,steps,scope,verdict,reason:rules.join(' ')||reason,quote:verified?quote:'',
-  evidence:verified?doc.title:'',model});
+  evidence:verified?doc.title:'',model:modelName??resolveStudyModelConfig().model});
 }
 export type Study=ReturnType<typeof checkStudy>;
 export function studyIndex(items:KnowledgeItem[],folder:string){
+ const modelCfg=resolveStudyModelConfig();
  const docs=items.filter(d=>!d.reviewedCase&&!d.correction&&/^(光谱云诊系统操作手册|光谱云诊标准常见回复库|七鱼官方常用语知识库)/.test(d.source));
  const kb=new KnowledgeBaseRetriever(docs);
  const cache=path.join(folder,'case-study');
- const version=hash(JSON.stringify([prompt,model,docs.map(d=>[d.source,d.question,d.content])]));
+ const version=hash(JSON.stringify([prompt,modelCfg.model,docs.map(d=>[d.source,d.question,d.content])]));
  const file=(c:Input)=>path.join(cache,hash(version+c.revision+JSON.stringify(hints[c.id]))+'.json');
  async function read(c:Input):Promise<Study|undefined>{
   try{return qualify(JSON.parse(await fs.readFile(file(c),'utf8')))}
@@ -67,12 +96,36 @@ export function studyIndex(items:KnowledgeItem[],folder:string){
    sources.push({title:[d.source,d.question].filter(Boolean).join(' · ').slice(0,250),body});
    if(sources.length>=3)break;
   }
-  const response=await fetch('http://127.0.0.1:11434/api/generate',{method:'POST',redirect:'error',
-   signal:AbortSignal.timeout(60000),headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({model,stream:false,format:schema,options:{temperature:0,num_predict:600,num_ctx:4096},
-    prompt:prompt+JSON.stringify({conversation:c.conversation.slice(-1800),images:c.images,sources})})});
-  if(!response.ok)throw Error('本机模型不可用');
-  const value=checkStudy(JSON.parse((await response.json()).response),sources,c);
+  const userPayload=JSON.stringify({conversation:c.conversation.slice(-1800),images:c.images,sources});
+  let parsedRaw:unknown;
+  if(modelCfg.isLocalOllama){
+   const ollamaRoot=modelCfg.baseUrl.replace(/\/+$/,'').replace(/\/v1$/i,'')||'http://127.0.0.1:11434';
+   const response=await fetch(ollamaRoot+'/api/generate',{method:'POST',redirect:'error',
+    signal:AbortSignal.timeout(60000),headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({model:modelCfg.model,stream:false,format:schema,options:{temperature:0,num_predict:600,num_ctx:4096},
+     prompt:prompt+userPayload})});
+   if(!response.ok)throw Error('本机模型不可用');
+   parsedRaw=JSON.parse((await response.json()).response);
+  }else{
+   const client=new OpenAI({apiKey:modelCfg.apiKey,baseURL:modelCfg.baseUrl,timeout:60000,maxRetries:0});
+   const extra=/(?:dashscope|maas)\.aliyuncs\.com/i.test(modelCfg.baseUrl)&&/^(?:qwen[34]|deepseek-v4)/i.test(modelCfg.model)
+    ?{enable_thinking:false}:{};
+   const completion=await client.chat.completions.create({
+    model:modelCfg.model,
+    temperature:0,
+    max_tokens:700,
+    response_format:{type:'json_object'},
+    messages:[
+     {role:'system',content:prompt+' 请严格返回包含 issue, scope, steps, verdict, source, quote, reason 的 JSON 对象。'},
+     {role:'user',content:userPayload},
+    ],
+    ...extra,
+   });
+   const rawText=completion.choices[0]?.message?.content?.trim()??'';
+   if(!rawText)throw Error('云端模型返回为空');
+   parsedRaw=parseJsonLoose(rawText);
+  }
+  const value=checkStudy(parsedRaw,sources,c,modelCfg.model);
   await fs.mkdir(cache,{recursive:true});await atomicWrite(file(c),JSON.stringify(value));
   return value;
  }

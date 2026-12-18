@@ -114,7 +114,7 @@ jobs:
             SCP_CMD="sshpass -e scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P ${ECS_PORT}"
           fi
 
-          $SSH_CMD "mkdir -p ${REMOTE_DIR}/data ${REMOTE_DIR}/drafts ${REMOTE_DIR}/.rpa-profile ${REMOTE_DIR}/backups"
+          $SSH_CMD "mkdir -p ${REMOTE_DIR}/data ${REMOTE_DIR}/drafts ${REMOTE_DIR}/.rpa-profile ${REMOTE_DIR}/backups ${REMOTE_DIR}/sessions_data"
           $SCP_CMD app.tar.gz "${ECS_USER}@${ECS_HOST}:${REMOTE_DIR}/app.tar.gz"
 
           $SSH_CMD "bash -s" <<EOF

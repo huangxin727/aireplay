@@ -136,7 +136,7 @@ if (-not $workbenchUrl) { $workbenchUrl = "https://ysb08.qiyukf.com/chat/" }
 
 $sizeMb = [Math]::Round((Get-Item $ArchivePath).Length / 1MB, 2)
 Write-Host "3/4 上传部署包 (${sizeMb} MB) 到 ${User}@${ServerIp}:${RemoteDir}..." -ForegroundColor Cyan
-ssh "${User}@${ServerIp}" "mkdir -p ${RemoteDir}/data ${RemoteDir}/drafts ${RemoteDir}/.rpa-profile ${RemoteDir}/backups"
+ssh "${User}@${ServerIp}" "mkdir -p ${RemoteDir}/data ${RemoteDir}/drafts ${RemoteDir}/.rpa-profile ${RemoteDir}/backups ${RemoteDir}/sessions_data"
 if ($LASTEXITCODE -ne 0) { throw "SSH 创建目录失败" }
 
 scp $ArchivePath "${User}@${ServerIp}:${RemoteDir}/app.tar.gz"

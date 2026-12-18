@@ -26,9 +26,12 @@ export async function impact(kbDir:string,folder:string,cases:Queue['cases'],pre
  const config=loadConfig();
  const data=await loadReplayData();
  if(hash(JSON.stringify(data))!=='9b79ea124d4a17f0752b8f62a6f2b3020dd7defa2b36c4e02419ee26c5a36a14')throw Error('冻结样本已变更');
- const base='http://127.0.0.1:11434';
- const models=await (await fetch(base+'/api/tags',{redirect:'error',signal:AbortSignal.timeout(4000)})).json();
- if(!models.models.some((m:{name:string})=>m.name===config.ai.model))throw Error('模型未就绪');
+ const isLocalOllama=/127\.0\.0\.1:11434|localhost:11434/i.test(config.ai.baseUrl)||!config.ai.apiKey;
+ const ollamaRoot=config.ai.baseUrl.replace(/\/+$/,'').replace(/\/v1$/i,'')||'http://127.0.0.1:11434';
+ if(isLocalOllama){
+  const models=await (await fetch(ollamaRoot+'/api/tags',{redirect:'error',signal:AbortSignal.timeout(4000)})).json();
+  if(!models.models.some((m:{name:string})=>m.name===config.ai.model))throw Error('模型未就绪');
+ }
  await initializePlaybooks(kbDir);
  const docs=await loadKnowledgeDirectory(kbDir);
  const version=fingerprint(docs);
@@ -41,7 +44,9 @@ export async function impact(kbDir:string,folder:string,cases:Queue['cases'],pre
  for(const d of baseline)if(d.keywords)d.keywords=d.keywords.filter(k=>!queries.has(canon(k)));
  const a=new KnowledgeBaseRetriever(baseline),b=new KnowledgeBaseRetriever([...baseline,...added]);
  config.ai.mode='llm';
- const generator=new AiReplyGenerator({...config.ai,baseUrl:base+'/v1',apiKey:'ollama'});
+ const generator=new AiReplyGenerator(
+  isLocalOllama ? {...config.ai,baseUrl:ollamaRoot+'/v1',apiKey:'ollama'} : {...config.ai}
+ );
  async function run(kbRetriever:KnowledgeBaseRetriever,key:string,t:string[]):Promise<Point>{
   const store=new InMemorySessionStore();
   let used:string|undefined;

@@ -1,3 +1,4 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
@@ -82,6 +83,61 @@ export interface ConsoleLogEntry {
   message: string;
 }
 
+export interface DailyQualityBucket {
+  date: string;
+  answer: number;
+  clarify: number;
+  handoff: number;
+  transferred: number;
+  totalMs: number;
+  handoffReasons: Record<string, number>;
+}
+
+export interface DailyMetricsSummary {
+  days: Array<{
+    date: string;
+    answer: number;
+    clarify: number;
+    handoff: number;
+    transferred: number;
+    total: number;
+    resolutionRate: number;
+    handoffRate: number;
+    avgMs: number;
+  }>;
+  summary7d: {
+    total: number;
+    answer: number;
+    clarify: number;
+    handoff: number;
+    transferred: number;
+    resolutionRate: number;
+    handoffRate: number;
+    avgMs: number;
+    topHandoffReasons: Array<{ category: string; count: number }>;
+  };
+}
+
+function localDateKey(now = Date.now()): string {
+  const d = new Date(now);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function classifyHandoffReason(raw?: string): string {
+  const s = (raw || '').trim();
+  if (!s) return '其他需人工核实';
+  if (/系统Bug|500|接口|白屏/.test(s)) return '疑似系统Bug/接口异常';
+  if (/权限|已审核|修改入口|单据状态/.test(s)) return '单据状态与权限核实';
+  if (/医保|追溯码|码上放心/.test(s)) return '医保与追溯码业务';
+  if (/知识库未检索|未找到已核对|超出知识库|复核未通过/.test(s)) return '知识库未覆盖/复核拦截';
+  if (/用药|处方|退费|投诉|人工/.test(s)) return '安全红线/高危直转';
+  if (/截图|未变化/.test(s)) return '截图核对/卡死升级';
+  return '其他需人工核实';
+}
+
 export type HealthCheckLevel = 'ok' | 'warn' | 'error' | 'unknown';
 
 export interface HealthIssue {
@@ -140,9 +196,151 @@ export class RpaRuntimeController {
   private kbRetriever?: KnowledgeBaseRetriever;
   private totalReplies = 0;
   private readonly quality = {answer:0,clarify:0,handoff:0,totalMs:0};
-  recordDecision(kind:'answer'|'clarify'|'handoff',ms:number){
+  private readonly dailyMetrics = new Map<string, DailyQualityBucket>();
+  private metricsFlushTimer?: NodeJS.Timeout;
+
+  private ensureTodayBucket(now = Date.now()): DailyQualityBucket {
+    const key = localDateKey(now);
+    let b = this.dailyMetrics.get(key);
+    if (!b) {
+      b = { date: key, answer: 0, clarify: 0, handoff: 0, transferred: 0, totalMs: 0, handoffReasons: {} };
+      this.dailyMetrics.set(key, b);
+    }
+    return b;
+  }
+
+  private loadMetricsFromDisk(): void {
+    const file = this.config.console.metricsFile;
+    if (!file) return;
+    try {
+      const resolved = path.resolve(process.cwd(), file);
+      if (!fsSync.existsSync(resolved)) return;
+      const parsed = JSON.parse(fsSync.readFileSync(resolved, 'utf8')) as { days?: DailyQualityBucket[] };
+      if (!Array.isArray(parsed.days)) return;
+      for (const b of parsed.days.slice(-30)) {
+        if (!b || typeof b.date !== 'string') continue;
+        this.dailyMetrics.set(b.date, {
+          date: b.date,
+          answer: Number(b.answer) || 0,
+          clarify: Number(b.clarify) || 0,
+          handoff: Number(b.handoff) || 0,
+          transferred: Number(b.transferred) || 0,
+          totalMs: Number(b.totalMs) || 0,
+          handoffReasons: b.handoffReasons && typeof b.handoffReasons === 'object' ? { ...b.handoffReasons } : {},
+        });
+      }
+      const today = this.dailyMetrics.get(localDateKey());
+      if (today) {
+        this.quality.answer = today.answer;
+        this.quality.clarify = today.clarify;
+        this.quality.handoff = today.handoff;
+        this.quality.totalMs = today.totalMs;
+      }
+    } catch {
+      // 指标文件损坏时不阻断启动
+    }
+  }
+
+  flushMetricsNow(): void {
+    if (this.metricsFlushTimer) {
+      clearTimeout(this.metricsFlushTimer);
+      this.metricsFlushTimer = undefined;
+    }
+    const file = this.config.console.metricsFile;
+    if (!file) return;
+    try {
+      const resolved = path.resolve(process.cwd(), file);
+      const sorted = Array.from(this.dailyMetrics.values())
+        .sort((a, b) => a.date.localeCompare(b.date))
+        .slice(-30);
+      fsSync.mkdirSync(path.dirname(resolved), { recursive: true });
+      const tmp = `${resolved}.tmp`;
+      fsSync.writeFileSync(tmp, JSON.stringify({ version: 1, savedAt: Date.now(), days: sorted }, null, 2), 'utf8');
+      fsSync.renameSync(tmp, resolved);
+    } catch {
+      // 落盘失败不阻断客服回复
+    }
+  }
+
+  private scheduleMetricsFlush(): void {
+    if (!this.config.console.metricsFile || this.metricsFlushTimer) return;
+    this.metricsFlushTimer = setTimeout(() => {
+      this.metricsFlushTimer = undefined;
+      this.flushMetricsNow();
+    }, 600);
+    this.metricsFlushTimer.unref();
+  }
+
+  recordDecision(kind: 'answer' | 'clarify' | 'handoff', ms: number, handoffReason?: string) {
+    const safeMs = Math.max(0, ms);
     this.quality[kind]++;
-    this.quality.totalMs+=Math.max(0,ms);
+    this.quality.totalMs += safeMs;
+    const bucket = this.ensureTodayBucket();
+    bucket[kind] += 1;
+    bucket.totalMs += safeMs;
+    if (kind === 'handoff') {
+      const cat = classifyHandoffReason(handoffReason);
+      bucket.handoffReasons[cat] = (bucket.handoffReasons[cat] ?? 0) + 1;
+    }
+    this.scheduleMetricsFlush();
+  }
+
+  getDailyMetricsSummary(daysCount = 7): DailyMetricsSummary {
+    const sorted = Array.from(this.dailyMetrics.values())
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .slice(-daysCount);
+    const days = sorted.map((b) => {
+      const total = b.answer + b.clarify + b.handoff;
+      return {
+        date: b.date,
+        answer: b.answer,
+        clarify: b.clarify,
+        handoff: b.handoff,
+        transferred: b.transferred,
+        total,
+        resolutionRate: total > 0 ? Number((((b.answer + b.clarify) / total) * 100).toFixed(1)) : 0,
+        handoffRate: total > 0 ? Number(((b.handoff / total) * 100).toFixed(1)) : 0,
+        avgMs: total > 0 ? Math.round(b.totalMs / total) : 0,
+      };
+    });
+
+    let total = 0;
+    let answer = 0;
+    let clarify = 0;
+    let handoff = 0;
+    let transferred = 0;
+    let totalMs = 0;
+    const reasonTotals = new Map<string, number>();
+    for (const b of sorted) {
+      answer += b.answer;
+      clarify += b.clarify;
+      handoff += b.handoff;
+      transferred += b.transferred;
+      totalMs += b.totalMs;
+      for (const [k, v] of Object.entries(b.handoffReasons)) {
+        reasonTotals.set(k, (reasonTotals.get(k) ?? 0) + v);
+      }
+    }
+    total = answer + clarify + handoff;
+    const topHandoffReasons = Array.from(reasonTotals.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([category, count]) => ({ category, count }));
+
+    return {
+      days,
+      summary7d: {
+        total,
+        answer,
+        clarify,
+        handoff,
+        transferred,
+        resolutionRate: total > 0 ? Number((((answer + clarify) / total) * 100).toFixed(1)) : 0,
+        handoffRate: total > 0 ? Number(((handoff / total) * 100).toFixed(1)) : 0,
+        avgMs: total > 0 ? Math.round(totalMs / total) : 0,
+        topHandoffReasons,
+      },
+    };
   }
   getSettings(){return this.config;}
   private logSeq = 1;
@@ -174,6 +372,7 @@ export class RpaRuntimeController {
       () => this.config.console.alertWebhookUrl,
       () => this.config.console.alertCooldownMs,
     );
+    this.loadMetricsFromDisk();
   }
 
   updateBrowserStatus(alive: boolean, detail: string): void {
@@ -850,6 +1049,8 @@ export class RpaRuntimeController {
       role: 'system',
       text: `已成功转接至人工客服组：${targetGroup}`,
     });
+    this.ensureTodayBucket(now).transferred += 1;
+    this.scheduleMetricsFlush();
   }
 
   isSessionOrTitleHandedOff(sessionIdOrTitle: string): boolean {
@@ -1352,6 +1553,7 @@ export class RpaRuntimeController {
       kbStrictMode: this.config.kb.strictMode,
       totalReplies: this.totalReplies,
       quality:{...this.quality},
+      dailyMetrics: this.getDailyMetricsSummary(7),
       activeSessionsCount: activeCount,
       humanTakeoverCount: humanCount,
       transferredCount,
