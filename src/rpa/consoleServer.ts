@@ -242,7 +242,9 @@ export async function startConsoleServer(
   host: string,
   debugHooks?: {
     inspectSidebarDom?: () => Promise<unknown>;
-    transferSession?: (sessionId: string) => Promise<{ ok: boolean; error?: string } | void>;
+    transferSession?: (
+      sessionId: string,
+    ) => Promise<{ ok: boolean; alreadyGone?: boolean; message?: string; error?: string } | void>;
     sendDraft?: (
       sessionId: string,
       text?: string,
@@ -613,7 +615,7 @@ export async function startConsoleServer(
     if (res && !res.ok) {
       return reply.code(400).send(res);
     }
-    return { ok: true };
+    return { ok: true, alreadyGone: Boolean(res?.alreadyGone), message: res?.message };
   });
 
   app.post<{ Body: { sessionId: string; takeover: boolean } }>(

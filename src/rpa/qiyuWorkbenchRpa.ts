@@ -80,6 +80,7 @@ export class QiyuWorkbenchRpa {
     }
   >();
   private sidebarInitialized = false;
+  private consecutiveEmptySidebarPolls = 0;
   /** 自动登录冷却与次数控制（防止出现验证码时反复点击） */
   private lastAutoLoginAt = 0;
   private autoLoginAttempts = 0;
@@ -2050,6 +2051,7 @@ export class QiyuWorkbenchRpa {
       this.attachedChatAt = 0;
       this.hadNoActiveChat = false;
       this.sidebarInitialized = false;
+      this.consecutiveEmptySidebarPolls = 0;
       this.sidebarRowSnapshots.clear();
       this.deps.runtime.updateAgentStatus('offline', '已退出七鱼(自动登录已关)');
       this.deps.runtime.addLog(
@@ -2070,7 +2072,9 @@ export class QiyuWorkbenchRpa {
    * 供 Web 控制台手动触发（即使在演练模式或暂停模式下也会真实执行转接）：
    * 自动在左侧栏切到目标会话，然后转接给目标客服组。
    */
-  async triggerTransferCurrentSession(sessionId: string): Promise<{ ok: boolean; error?: string }> {
+  async triggerTransferCurrentSession(
+    sessionId: string,
+  ): Promise<{ ok: boolean; alreadyGone?: boolean; message?: string; error?: string }> {
     const page = this.resolveWorkbenchPage();
     if (!page) {
       return { ok: false, error: '未检测到七鱼工作台页面，请先登录七鱼' };
@@ -2098,9 +2102,10 @@ export class QiyuWorkbenchRpa {
         savedTitle,
       );
       if (!switched) {
-        const err = `未能在七鱼左侧栏切到会话 [${savedTitle}]，可能已结束或已被转接`;
-        this.deps.runtime.addLog('warn', err, sessionId);
-        return { ok: false, error: err };
+        this.archiveExternalTransferredSession(sessionId, savedTitle);
+        const message = `会话 [${savedTitle}] 已不在七鱼当前列表中（已在七鱼端转接或结束），已自动归入「已转接」`;
+        this.deps.runtime.addLog('info', message, sessionId);
+        return { ok: true, alreadyGone: true, message };
       }
       for (let i = 0; i < 8 && !chat; i += 1) {
         chat = await this.resolveChatFrame(page);
@@ -2114,6 +2119,16 @@ export class QiyuWorkbenchRpa {
     } finally {
       this.processingLock = false;
     }
+  }
+
+  private archiveExternalTransferredSession(sessionId: string, sessionTitle: string): void {
+    this.transferredSessionIds.add(sessionId);
+    this.lastVisitorFingerprint.delete(sessionId);
+    this.lastStaffMessageCount.delete(sessionId);
+    this.sessionBaselineAt.delete(sessionId);
+    this.sidebarRowSnapshots.delete(sessionTitle);
+    this.pendingDraftMeta.delete(sessionId);
+    this.deps.runtime.markSessionTransferred(sessionId, '已在七鱼端转接/结束', sessionTitle);
   }
 
   /**
@@ -2457,8 +2472,27 @@ export class QiyuWorkbenchRpa {
     if (sidebarRows.length === 0) {
       // 初始工作台为空（0 个会话）时，立刻标记侧边栏已完成初始化，确保后续第一位新进线客户不会被误当历史基线跳过
       this.sidebarInitialized = true;
+      if (noActiveChat) {
+        this.consecutiveEmptySidebarPolls += 1;
+        // 连续 2 次巡检确认七鱼左侧会话栏和右侧聊天区均为空：将在七鱼端手动转接/结束的残留会话自动归入「已转接」
+        if (this.consecutiveEmptySidebarPolls >= 2) {
+          const activeList = this.deps.runtime.querySessions({ status: 'active', page: 1, pageSize: 50 }).items;
+          const now = Date.now();
+          for (const s of activeList) {
+            if (now - s.updatedAt >= 10_000) {
+              this.archiveExternalTransferredSession(s.sessionId, s.title);
+              this.deps.runtime.addLog(
+                'info',
+                `检测到七鱼会话列表已清空，已将残留会话 [${s.title}] 自动归入「已转接」`,
+                s.sessionId,
+              );
+            }
+          }
+        }
+      }
       return false;
     }
+    this.consecutiveEmptySidebarPolls = 0;
 
     // 首次扫描左侧栏：仅在刚进入在线页的前 15 秒且右侧非空窗期时记录基线，避免把启动前旧会话全点一遍
     const isStartupSidebarBaseline =

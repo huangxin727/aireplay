@@ -2818,7 +2818,7 @@
         if (!res.ok || !data.ok) {
           showToast(data.error || '转接失败，请查看运行日志', true);
         } else {
-          showToast('已在七鱼成功转接至人工客服组');
+          showToast(data.message || '已在七鱼成功转接至人工客服组');
         }
       } catch (err) {
         showToast('转接请求异常：' + (err.message || err), true);

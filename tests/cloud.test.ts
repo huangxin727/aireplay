@@ -702,3 +702,28 @@ test('每日质量指标持久化到 metrics-daily.json，重启后恢复当日�
   assert.equal(qRes.statusCode, 200);
   assert.equal(qRes.json().dailyMetrics.summary7d.total, 3);
 });
+
+test('已在七鱼端手动转接或结束的会话点击转接时自动归入「已转接」列表', async () => {
+  const { QiyuWorkbenchRpa } = await import('../src/rpa/qiyuWorkbenchRpa.js');
+  const cfg = loadConfig();
+  cfg.kb.vectorEnabled = false;
+  const store = new InMemorySessionStore();
+  const runtime = new RpaRuntimeController(cfg, store);
+  runtime.upsertSession('session-ext-1', { title: '南昌承红医疗服务有限公司-光谱云诊', status: 'ai' });
+
+  const rpa = new QiyuWorkbenchRpa({ config: cfg, store, runtime } as any);
+  Object.assign(rpa, {
+    resolveWorkbenchPage: () => ({ url: () => 'https://ysb08.qiyukf.com/chat/', mainFrame: () => ({}) }),
+    resolveChatFrame: async () => null,
+    activateSessionInSidebar: async () => false,
+  });
+
+  const res = await rpa.triggerTransferCurrentSession('session-ext-1');
+  assert.equal(res.ok, true);
+  assert.equal(res.alreadyGone, true);
+  assert.match(res.message || '', /已自动归入「已转接」/);
+
+  const detail = runtime.getSessionDetail('session-ext-1');
+  assert.equal(detail?.status, 'transferred');
+  assert.equal(detail?.transferredTo, '已在七鱼端转接/结束');
+});
