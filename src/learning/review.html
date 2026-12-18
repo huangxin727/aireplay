@@ -83,7 +83,7 @@ pre{background:#f5f8f9;max-height:360px;overflow:auto}button:hover{filter:bright
 </div></header>
 <div id="overview"><div id="summary"></div></div>
 <div class="workspace"><nav aria-label="案例筛选">
-<div class="filtersTitle"><strong>筛选案例</strong><button type="button" id="resetFilters">重置</button></div><select id="gap"><option value="">全部补核建议</option></select><select id="coverage"><option value="">全部资料匹配</option></select><select id="filter"><option value="">全部模块</option></select><select id="pics"><option value="">全部证据</option><option value="no">纯文字</option><option value="yes">涉及图片</option></select><select id="stage"><option value="">全部状态</option><option value="audit">未确认抽查</option><option value="confirmed">客户已确认</option></select><select id="priority"><option value="">全部优先级</option><option value="0">优先核对</option><option value="1">需补资料</option><option value="2">需核对原图</option><option value="3">抽查</option></select><select hidden id="progress"><option value="pending">待审核</option><option value="approved">已发布</option><option value="reject">不采用</option><option value="disabled">已停用</option><option value="">全部进度</option></select><select id="risk" hidden><option value="">全部核对结果</option><option>疑似冲突</option><option>待核对</option><option>有资料佐证</option><option>未整理</option><option>回放需关注</option></select><span id="counter" aria-live="polite"></span><div class="pager" id="pageTop"></div><button id="save">保存进度</button><button id="load">恢复进度</button><input hidden type="file" id="file" accept=".json"><button id="export">导出通过项</button></nav>
+<div class="filtersTitle"><strong>筛选案例</strong><button type="button" id="resetFilters">重置</button></div><select id="businessFilter"><option value="">全部学习建议</option></select><select id="gap"><option value="">全部补核建议</option></select><select id="coverage"><option value="">全部资料匹配</option></select><select id="filter"><option value="">全部模块</option></select><select id="pics"><option value="">全部证据</option><option value="no">纯文字</option><option value="yes">涉及图片</option></select><select id="stage"><option value="">全部状态</option><option value="audit">未确认抽查</option><option value="confirmed">客户已确认</option></select><select id="priority"><option value="">全部优先级</option><option value="0">优先核对</option><option value="1">需补资料</option><option value="2">需核对原图</option><option value="3">抽查</option></select><select hidden id="progress"><option value="pending">待审核</option><option value="approved">已发布</option><option value="reject">不采用</option><option value="disabled">已停用</option><option value="">全部进度</option></select><select id="risk" hidden><option value="">全部核对结果</option><option>疑似冲突</option><option>待核对</option><option>有资料佐证</option><option>未整理</option><option>回放需关注</option></select><span id="counter" aria-live="polite"></span><div class="pager" id="pageTop"></div><button id="save">保存进度</button><button id="load">恢复进度</button><input hidden type="file" id="file" accept=".json"><button id="export">导出通过项</button></nav>
 <main><div id="deskInfo"></div><p id="intro">历史反馈只代表当时的对话。请核对现行手册、适用终端和操作前提，剔除个人信息。涉及图片的案例需补核原图。关页前请保存进度，导出包含所有筛选范围内外的通过项。</p><details id="report" hidden><summary>学习效果与回放 <small id="reportCount"></small></summary><div id="learning"></div></details>
 <details id="guideList" hidden></details>
 <p id="empty" hidden>没有符合当前条件的案例。<button type="button" class="secondary" id="showAll">清除筛选</button></p>
@@ -102,7 +102,11 @@ window.addEventListener('beforeunload',event=>{
  if(dirty.size){event.preventDefault();event.returnValue=''}
 });
 el('jumpTop').onclick=()=>window.scrollTo(0,0);
-const filters={gap:'补核建议',coverage:'资料匹配情况',filter:'业务模块',pics:'证据类型',stage:'客户确认状态',priority:'复核优先级',progress:'审核进度',risk:'资料核对结果'};
+for(const stage of ['核对章节','补充场景','核对原图','核对冲突']){
+ const n=data.cases.filter(c=>c.learning?.stage===stage).length;
+ if(n)el('businessFilter').add(new Option(stage+' · '+n+' 条',stage));
+}
+const filters={businessFilter:'业务学习建议',gap:'补核建议',coverage:'资料匹配情况',filter:'业务模块',pics:'证据类型',stage:'客户确认状态',priority:'复核优先级',progress:'审核进度',risk:'资料核对结果'};
 for(const [id,label] of Object.entries(filters))el(id).setAttribute('aria-label',label);
 el('resetFilters').onclick=el('showAll').onclick=()=>{
  page=1;for(const id of Object.keys(filters))el(id).value='';
@@ -403,6 +407,11 @@ const box=make('section',el('list')),title=make('h2',box,c.module+'　·　'+c.t
 make(c.images||c.unconfirmed?'em':'strong',title,c.unconfirmed?'未确认 · 不可发布':c.images?'需核对截图':'纯文字');make('small',title,'　#'+c.id);
 box.addEventListener('input',()=>dirty.add(c.id));
 const grid=make('article',box),left=make('div',grid),right=make('div',grid);
+if(c.learning){
+ const info=c.learning;
+ make('strong',left,[info.domain,info.id,info.stage].filter(Boolean).join(' · '));
+ if(info.distinguish)make('p',left,info.distinguish);
+}
 make('strong',left,['优先核对 · 纯文字草稿完整','需补资料 · 纯文字','需核对原图','未确认抽查'][c.priority]);
 if(c.reference)make('p',left,'相关资料（待核对）　'+c.reference+' · '+c.referenceSource);
 if(c.trial&&!c.saved)make('small',right,c.trial);
@@ -541,9 +550,17 @@ const pagers=['pageTop','pageBottom'].map(id=>{
  return {root,prev,next,select};
 });
 function update(){
- const eligible=rows.filter(r=>!((el('risk').value&&(el('risk').value==='回放需关注'?!flags.has(r.c.id):riskOf(r.c)!==el('risk').value))||(data.token&&el('progress').value&&r.c.stage!==el('progress').value)||(el('priority').value&&String(r.c.priority)!==el('priority').value)||(el('stage').value&&el('stage').value!==(r.c.unconfirmed?'audit':'confirmed'))||(el('filter').value&&el('filter').value!==r.c.module)||(el('pics').value&&el('pics').value!==(r.c.images?'yes':'no'))));
+ const base=rows.filter(r=>!((el('risk').value&&(el('risk').value==='回放需关注'?!flags.has(r.c.id):riskOf(r.c)!==el('risk').value))||(data.token&&el('progress').value&&r.c.stage!==el('progress').value)||(el('priority').value&&String(r.c.priority)!==el('priority').value)||(el('stage').value&&el('stage').value!==(r.c.unconfirmed?'audit':'confirmed'))||(el('filter').value&&el('filter').value!==r.c.module)||(el('pics').value&&el('pics').value!==(r.c.images?'yes':'no'))));
  const matchesGap=r=>!el('gap').value||gapLabel(r.c)===el('gap').value;
  const matchesCoverage=r=>!el('coverage').value||coverage(r.c)===el('coverage').value;
+ const businessFilter=el('businessFilter');
+ const filtered=base.filter(r=>matchesGap(r)&&matchesCoverage(r));
+ for(const option of businessFilter.options){
+  if(!option.value)continue;
+  const count=filtered.filter(r=>r.c.learning?.stage===option.value).length;
+  option.textContent=option.value+' · '+count+' 条';
+ }
+ const eligible=base.filter(r=>!businessFilter.value||r.c.learning?.stage===businessFilter.value);
  if(data.token&&data.catalog){
   countCoverage(eligible.filter(matchesGap).map(r=>r.c));
   countGaps(eligible.filter(matchesCoverage).map(r=>r.c));
@@ -562,7 +579,7 @@ function update(){
   select.value=String(page);
  }
 el('empty').hidden=n>0;el('counter').textContent=(n?(start+1)+'–'+Math.min(start+pageSize,n)+' / '+n+' 条':'0 条')+(data.token?'　已发布 '+rows.filter(r=>r.c.stage==='approved').length:'　已通过 '+rows.filter(r=>r.status.value==='approved').length)}
-el('gap').onchange=el('coverage').onchange=el('risk').onchange=el('progress').onchange=el('priority').onchange=el('stage').onchange=el('filter').onchange=el('pics').onchange=()=>{page=1;update();window.scrollTo(0,0)};update();
+el('businessFilter').onchange=el('gap').onchange=el('coverage').onchange=el('risk').onchange=el('progress').onchange=el('priority').onchange=el('stage').onchange=el('filter').onchange=el('pics').onchange=()=>{page=1;update();window.scrollTo(0,0)};update();
 function download(only){const out=rows.map(r=>({id:r.c.id,imageVerified:r.proof?.checked===true,status:r.status.value,...Object.fromEntries(Object.entries(r.inputs).map(([k,a])=>[k,a.value.trim()]))})).filter(r=>!only||r.status==='approved');
 if(only&&(!out.length||out.some(x=>Object.keys(fields).some(k=>x[k].length<4))))return alert('请先审核并完整填写通过项，各字段至少 4 个字符。');
 const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(out,null,2)],{type:'application/json'}));a.download=only?'cases-approved.json':'cases-progress.json';a.click();if(!only)dirty.clear();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}

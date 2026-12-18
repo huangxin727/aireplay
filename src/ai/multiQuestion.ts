@@ -1,3 +1,4 @@
+import type {PendingTopic} from '../store/memoryStore.js';
 import { correctedOrder, rejectsScreenshot } from './conversation.js';
 
 interface DomainTag {
@@ -24,7 +25,47 @@ export function detectDomains(text: string): DomainTag[] {
 
 export function primaryDomainLabel(text: string): string {
   const hits = detectDomains(text);
-  return hits[0]?.label ?? text.replace(/[？?！!。，,\s]+/g, '').slice(0, 12);
+  return hits[0]?.label ?? '其他问题';
+}
+
+export type TopicSelection =
+  | {kind:'selected'; index:number; detail:string; completed?:number}
+  | {kind:'ambiguous'}
+  | {kind:'independent'};
+
+/** 先定位题号，再用业务词消歧。没有明显关联时不能默认把新问题塞给唯一待答项。 */
+export function selectTopic(topics:PendingTopic[], text:string, allowCompletion=true):TopicSelection {
+  const current = text.trim();
+  const completed=current.match(/^第([一二三123])(?:个问题|个|项|条|题|问)(?:已|已经)?(?:好了|解决了|解决|可以用了)[，,。！!\s]+(.+)$/);
+  if (completed && allowCompletion) {
+    const done=(Number(completed[1]) || '零一二三'.indexOf(completed[1]))-1;
+    const next=selectTopic(topics,completed[2],false);
+    if (topics[done] && next.kind==='selected' && next.index!==done) return {...next,completed:done};
+    return {kind:'ambiguous'};
+  }
+  const ordinal = current.match(/^(?:那|再问下|我说的是|我问的是|刚才的?|上面的?|关于|还是|请问)?[，, ]*第([一二三四五六七八九\d])(?:个问题|个|项|条|题|问|点|件事|道题)(?![步页行列张次])/);
+  if (ordinal) {
+    const index = (Number(ordinal[1]) || '零一二三四五六七八九'.indexOf(ordinal[1]))-1;
+    const rest = current.slice(ordinal[0].length).replace(/^[，,：:。？?\s]+/,'');
+    if (!topics[index] || /第[一二三\d](?:个|项|题|问)/.test(rest)) return {kind:'ambiguous'};
+    const detail = /^(?:的?问题)?(?:呢|啊|呀|怎么弄|怎么操作|怎么办|再说一下|麻烦帮我看看)?[?？。！!]*$/.test(rest) ? '' : rest;
+    return {kind:'selected',index,detail};
+  }
+  const currentIds = detectDomains(current).map(d=>d.id);
+  const candidates = topics.map((t,i)=>({t,i,score:detectDomains(t.query).filter(d=>currentIds.includes(d.id)).length}));
+  const best = Math.max(...candidates.map(c=>c.score));
+  const matches = candidates.filter(c=>c.score===best);
+  const select = (index:number):TopicSelection=>({kind:'selected',index,detail:current});
+  if (best>0) return matches.length===1 ? select(matches[0].i) : {kind:'ambiguous'};
+  const refersBack = /^(?:(?:那|还是|上面|刚才|之前|刚刚|这个|那个|我这里|我这边|我现在|已经|现在|没有|找不到|看不到|其他文档|别的文档|其它文档|手机|电脑|网页|是的|不行|没|然后|对)|$)/.test(current);
+  if ((!refersBack && currentIds.length) || /怎么|如何|哪里|另外|想问/.test(current) && (!refersBack || currentIds.length>0)) {
+    return {kind:'independent'};
+  }
+  const active = topics.findIndex(t=>t.active);
+  if (active>=0) return select(active);
+  const open = candidates.filter(c=>c.t.status==='clarifying' || c.t.status==='handoff');
+  if (open.length===1 && open[0].t.status==='clarifying' && !/^(?:那|刚才的?|上面的?)?(?:这个|那个)(?:呢|问题)?[？?。]*$/.test(current)) return select(open[0].i);
+  return {kind:'ambiguous'};
 }
 
 function cleanSegment(raw: string): string {

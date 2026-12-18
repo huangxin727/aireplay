@@ -25,6 +25,8 @@ export interface LongEvalTurnTrace {
   ms: number;
   passed?: boolean;
   failReason?: string;
+  blockedByHandoff?: number;
+  failureType?: '人工接管后静默' | '模型或视觉服务异常' | '资料不足' | '答复复核' | '动作或内容不符';
   dimensions?: LongEvalDimension[];
   note?: string;
 }
@@ -59,6 +61,9 @@ export interface LongEvalReport {
   passedScenarios: number;
   scenarioPassRate: number;
   totalCheckpoints: number;
+  /** 连带静默仍计入完整检查点分母，便于与以往报告比较。 */
+  blockedCheckpoints?: number;
+  directFailures?: number;
   passedCheckpoints: number;
   checkpointPassRate: number;
   medianMs: number;
@@ -119,6 +124,7 @@ export async function runLongDialogEvaluation(deps: {
   const scenarioResults: LongEvalScenarioResult[] = [];
   let totalCheckpoints = 0;
   let passedCheckpoints = 0;
+  let blockedCheckpoints = 0;
 
   for (const scenario of scenarios) {
     const store = new InMemorySessionStore();
@@ -146,6 +152,7 @@ export async function runLongDialogEvaluation(deps: {
     const sessionId = `long-eval-${scenario.id}`;
     const turnTraces: LongEvalTurnTrace[] = [];
     let checkedTurns = 0;
+    let takeoverTurn: number | undefined;
     let passedTurns = 0;
     let totalMs = 0;
 
@@ -166,6 +173,7 @@ export async function runLongDialogEvaluation(deps: {
         userText: turn.userText,
         images,
         expectedImages: images?.length,
+        deferState:true,
       });
       const ms = Math.round(performance.now() - t0);
       totalMs += ms;
@@ -195,6 +203,12 @@ export async function runLongDialogEvaluation(deps: {
         );
       }
 
+      if (decision.action==='handoff') {
+        takeoverTurn=i+1;
+        store.setHumanTakeover(sessionId,true);
+      } else if (decision.action==='silent' && decision.resolved) {
+        store.clearTask(sessionId);
+      }
       const diag = store.getDiagnosisState(sessionId);
       const trace: LongEvalTurnTrace = {
         turnIndex: i + 1,
@@ -256,6 +270,16 @@ export async function runLongDialogEvaluation(deps: {
           passedCheckpoints += 1;
         } else {
           trace.failReason = reasons.join('；');
+          if (actualAction==='silent' && takeoverTurn && store.isHumanTakeover(sessionId)) {
+            trace.blockedByHandoff = takeoverTurn;
+            trace.failureType = '人工接管后静默';
+            blockedCheckpoints++;
+          } else {
+            const reason=decision.action==='handoff' ? decision.reason : '';
+            trace.failureType = /大模型生成回复异常|视觉分析失败/.test(reason) ? '模型或视觉服务异常'
+              : /知识库|未找到已核对|缺少.*资料/.test(reason) ? '资料不足'
+              : /复核未通过/.test(reason) ? '答复复核' : '动作或内容不符';
+          }
         }
         for (const dim of turn.expect.dimensions) {
           const stat = dimStats.get(dim)!;
@@ -308,6 +332,8 @@ export async function runLongDialogEvaluation(deps: {
       ? Number(((passedScenarios / scenarios.length) * 100).toFixed(1))
       : 100,
     totalCheckpoints,
+    blockedCheckpoints,
+    directFailures:totalCheckpoints-passedCheckpoints-blockedCheckpoints,
     passedCheckpoints,
     checkpointPassRate: totalCheckpoints
       ? Number(((passedCheckpoints / totalCheckpoints) * 100).toFixed(1))
@@ -318,7 +344,7 @@ export async function runLongDialogEvaluation(deps: {
     scenarios: scenarioResults,
   };
 
-  if (prevReport && Array.isArray(prevReport.scenarios)) {
+  if (prevReport && prevReport.offline===offline && Array.isArray(prevReport.scenarios)) {
     const prevMap = new Map(prevReport.scenarios.map((s) => [s.id, s.passed]));
     const improved: string[] = [];
     const regressed: string[] = [];

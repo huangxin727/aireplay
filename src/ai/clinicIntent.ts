@@ -1,4 +1,5 @@
-import {bindingCheck} from '../domain/workflows.js';
+import { parseChoice, type BusinessChoice } from '../domain/business.js';
+import {bindingCheck,expiryField} from '../domain/workflows.js';
 import { buildClarifyingQuestion, isVagueUserQuery } from '../kb/synonyms.js';
 
 const drugSearch = /(?:药.*(?:搜不到|找不到|查不到|搜索不到)|(?:搜不到|找不到|查不到|搜索不到).*药)/;
@@ -121,7 +122,7 @@ const prompts = {
   document: '老师您好，请问涉及的是哪一种单据呀（比如处方单、收费单、采购入库单或病历）？',
   action: '老师您好，想确认一下您这边具体想完成什么操作呢？比如新增录入、修改原单还是退费退药呀？',
 };
-export type SearchPlan = { queries: string[]; question?: string; escalate?: boolean };
+export type SearchPlan = { business?: BusinessChoice; queries: string[]; question?: string; escalate?: boolean };
 
 // 模型只能选择预设问题，不能将自由生成的文本直接发给客户。
 export function parseSearchPlan(raw: string): SearchPlan | undefined {
@@ -134,7 +135,8 @@ export function parseSearchPlan(raw: string): SearchPlan | undefined {
     if (data.action !== 'search' || !Array.isArray(data.queries)) return;
     const queries = data.queries.filter((q: unknown) =>
       typeof q === 'string' && q.trim().length >= 2 && q.length <= 60 && !/[\r\n<>]/.test(q)).slice(0, 3);
-    if (queries.length) return { queries };
+    const business=parseChoice(data.business);
+    if (queries.length || business) return business ? { queries, business } : { queries };
   } catch {
     // 本地小模型可能返回非 JSON，保留原问题检索结果。
   }
@@ -181,7 +183,7 @@ export function checkOperationContext(text:string):{ask?:string;reason?:string}{
     return {ask:'老师您好，请问在光谱云诊里打印的是处方、收费单还是其他单据呀？点击打印后能看到预览或者报错提示吗？方便的话发张完整截图给我看看~'};
   if(/打印机/.test(q)&&/不管用|用不了|坏了/.test(q)&&!/开机|提示|报错|连接|卡纸/.test(q))
     return {ask:'老师您好，别急哈，请问是打印机无法开机，还是开机后点打印没有反应呀？如果页面有提示，也可以发张完整的报错截图给我看看~'};
-  if(/采购|入库/.test(q)&&/效期|有效期/.test(q)&&/找不到修改|没有修改|看不到修改|修改按钮.*(?:灰|点不了|不显示)|无法修改|不能修改|改不了/.test(q))
+  if(/采购|入库/.test(q)&&expiryField.test(q)&&/找不到修改|没有修改|看不到修改|修改按钮.*(?:灰|点不了|不显示)|无法修改|不能修改|改不了/.test(q))
     return {ask:'老师您好，麻烦看下您现在打开的是对应的采购入库单吗？请告诉我单据显示的状态，或者直接发一张完整的单据页面截图给我看看~'};
   if(/码上放心|马上放心/.test(q)&&/帮我查|帮忙查|帮我确认|帮忙确认|查一下我们|我这边.*成功了吗/.test(q)&&/绑定|绑好|绑上/.test(q))
     return {reason:'需要核实客户实际绑定状态'};

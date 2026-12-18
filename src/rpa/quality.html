@@ -316,10 +316,13 @@ $('edit').onclick=()=>{
  if(($('prev').value||$('prior').value)&&!historyFields())return alert('请补齐上轮问题和回复');
  edit($('q').value,last?.q===$('q').value&&last?.action==='回答'?last.text:'',historyFields());
 };
+let showOffline=false;
+function currentReport(){return (showOffline && data.offlineEval) || data.longEval}
 function rows(t){
- if(t==='长对话评测')return data.longEval?.scenarios||[];
+ if(t==='长对话评测')return currentReport()?.scenarios||[];
  if(t==='业务剧本')return data.correctionVersion>=3?data.playbooks||[]:[];
  if(t==='图文手册')return data.manual||[];
+ if(t==='业务理解')return data.business||[];
  if(t==='业务规则')return data.rules;
  if(t==='已审核')return data.corrections;
  if(t==='转人工聚类')return data.handoffClusters||[];
@@ -382,7 +385,7 @@ function drawManual(card,v){
 }
 function render(){
  $('tabs').replaceChildren();$('list').replaceChildren();
- for(const t of ['待处理','转人工聚类','人工回复','AI 回复','回放复核','长对话评测','学习复测','图文手册','业务规则','业务剧本','已审核']){
+ for(const t of ['待处理','转人工聚类','人工回复','AI 回复','回放复核','长对话评测','学习复测','图文手册','业务理解','业务规则','业务剧本','已审核']){
   if(t==='图文手册'&&!data.manual)continue;
   add($('tabs'),'button',t+' '+rows(t).length,t===tab?'on':'').onclick=()=>{focusStep=null;tab=t;$('filter').value='';render()}
  }
@@ -399,12 +402,18 @@ function render(){
   add($('list'),'p','已隐藏 '+data.resolvedReplayCount+' 条已纠正的问题，可在「已审核」查看。停用纠正后会重新列出。','muted');
  }
  if(tab==='长对话评测'){
-  const le=data.longEval;
+  const le=currentReport();
+  if(data.offlineEval){
+   const switchMode=add($('list'),'button',showOffline?'查看模型实测':'查看离线模拟');
+   switchMode.onclick=()=>{showOffline=!showOffline;render()};
+  }
+  if(le)add($('list'),'strong',(le.offline?' 离线模拟':' 模型实测')+' · '+new Date(le.createdAt).toLocaleString('zh-CN'));
   if(!le){
    add($('list'),'p','暂无长对话评测报告，请在本地运行 npm run eval:long 生成多轮准确率评估报告。','muted');
   }else{
    const diffTxt=le.diff?` · 较上次 ${le.diff.deltaCheckpoints>=0?'+':''}${le.diff.deltaCheckpoints} 个检查点`:'';
    add($('list'),'p',`模型：${le.model} · 场景通过 ${le.passedScenarios}/${le.totalScenarios} (${le.scenarioPassRate}%) · 检查点通过 ${le.passedCheckpoints}/${le.totalCheckpoints} (${le.checkpointPassRate}%) · P50 ${le.medianMs}ms / P95 ${le.p95Ms}ms${diffTxt}`,'muted');
+   if(le.directFailures!=null)add($('list'),'p',`直接失败 ${le.directFailures} 项 · 转人工后连带静默 ${le.blockedCheckpoints} 项。两类均计入总检查点。${le.offline?'离线模拟仅验证流程，不能推算线上准确率。':''}`,'muted');
    const dimRow=add($('list'),'div','','row');dimRow.style.marginBottom='10px';
    for(const d of le.dimensions||[]){
     add(dimRow,'span',`${d.label} ${d.passed}/${d.total} (${d.rate}%)`,d.ok?'chip':'chip warn');
@@ -414,6 +423,10 @@ function render(){
  if(tab==='学习复测'){
   const c=data.comparison,e=c?.extended;
   add($('list'),'p',c?'固定样本通过数 · 正式资料 '+c.baseline+'，加入审核知识 '+c.learning+(e?'。扩展样本 '+e.total+' 条，分别通过 '+e.baseline+'、'+e.learning+' 条。':'')+' 以下显示上次对照实验中加入审核知识后仍未通过的样本，重新回放后更新。':'暂无对照报告，请使用新版服务并运行 npm run replay:extended。','muted');
+ }
+ if(tab==='业务理解'){
+  const all=data.business||[];
+  add($('list'),'p','已核对到正式资料的操作 '+all.filter(v=>v.ready).length+' / '+all.length+' 项。案例数只统计可明确归入该操作的已发布案例。可在上方模拟对话，查看匹配结果。','muted');
  }
  if(tab==='业务剧本'&&data.correctionVersion>=3)add($('list'),'button','新建业务剧本').onclick=()=>showBook({});
  if(tab==='图文手册')add($('list'),'p','按原文顺序分组，点击章节展开。截图可能含示例信息，仅限本机核对，请勿直接转发。','muted');
@@ -441,7 +454,8 @@ function render(){
     add(line,'strong',head);
     add(line,'p','客户：'+(tr.userText||'[仅图片]'));
     add(line,'p','输出：'+(tr.replyOrReason||''),'muted');
-    if(tr.failReason)add(line,'p','失败原因：'+tr.failReason,'error');
+    if(tr.blockedByHandoff)add(line,'p','第 '+tr.blockedByHandoff+' 轮已转人工，本轮按接管规则静默。请先核对转人工原因。','muted');
+    else if(tr.failReason)add(line,'p',(tr.failureType||'失败原因')+' · '+tr.failReason,'error');
     if(tr.diagnosisSnapshot){
      const s=tr.diagnosisSnapshot;
      const parts=[s.goal&&'目标='+s.goal,s.page&&'页面='+s.page,s.terminal&&'终端='+s.terminal,s.orderOpened&&'已开原单',s.orderStatus&&'状态='+s.orderStatus,s.progress&&'进度='+s.progress].filter(Boolean);
@@ -455,6 +469,13 @@ function render(){
   if(tab==='业务剧本'){
    add(card,'strong',v.id+(v.enabled?' · 已启用':' · 已停用'));add(card,'p',v.boundary);
    add(card,'button','编辑与预览').onclick=()=>showBook(v);continue;
+  }
+  if(tab==='业务理解'){
+   add(card,'span',v.domain,'chip');add(card,'strong',v.id);
+   add(card,'p',v.flow);add(card,'p',v.distinguish);
+   add(card,'small','易混操作　'+v.related.join('、'));
+   add(card,'p',(v.ready?'正式依据已匹配':'正式依据缺失')+' · 已发布案例 '+v.examples+' 条',v.ready?'muted':'error');
+   add(card,'small',v.title||'');continue;
   }
   if(tab==='业务规则'){add(card,'span',(v.origin||'内置')+' · '+(v.ready?'已找到依据':'依据缺失'),v.ready?'chip':'error');add(card,'strong',v.id);add(card,'p',v.boundary);add(card,'small',v.title);continue}
   if(tab==='转人工聚类'){
@@ -514,7 +535,7 @@ async function refresh(){
    data.resolvedReplayCount=total-data.queue.length;
  }
  $('metrics').replaceChildren();
- for(const [k,v] of [['本次回答',q.answer],['本次追问',q.clarify],['转人工占比',n?(q.handoff/n*100).toFixed(1)+'%':'—'],['平均决策耗时',n?Math.round(q.totalMs/n)+' ms':'—'],['最近回放通过',data.replay?data.replay.pass+' / '+data.replay.total:'—'],['长对话检查点',data.longEval?data.longEval.passedCheckpoints+' / '+data.longEval.totalCheckpoints:'—']]){
+ for(const [k,v] of [['今日回答',q.answer],['今日追问',q.clarify],['转人工占比',n?(q.handoff/n*100).toFixed(1)+'%':'—'],['平均决策耗时',n?Math.round(q.totalMs/n)+' ms':'—'],['最近回放通过',data.replay?data.replay.pass+' / '+data.replay.total:'—'],['长对话检查点',data.longEval?data.longEval.passedCheckpoints+' / '+data.longEval.totalCheckpoints:'—']]){
   const isReplay=k==='最近回放通过'&&data.replay;
   const isLong=k==='长对话检查点'&&data.longEval;
   const failCount=isReplay?(data.replay.total-data.replay.pass):isLong?(data.longEval.totalCheckpoints-data.longEval.passedCheckpoints):0;
@@ -533,21 +554,24 @@ async function refresh(){
    };
   }
  }
- $('meta').textContent='前四项统计当日持久化决策（含演练、重启保留，不含模拟测试）。回放与长对话评测采用上次离线结果。';
+ $('meta').textContent='前四项统计当日持久化决策（含演练、重启保留，不含模拟测试）。长对话检查点优先显示最近的模型实测，可在评测页切换查看离线模拟。';
  const dm=data.dailyMetrics,tc=$('trendCard');
  if(tc && dm && dm.summary7d){
   const s7=dm.summary7d;
   const tr=$('trendReasons');tr.replaceChildren();
   const rowsEl=$('trendRows');rowsEl.replaceChildren();
-  if(s7.total>0 || s7.transferred>0){
-   $('trendSummary').textContent=`7 日累计 ${s7.total} 次决策 · 解决率 ${s7.resolutionRate}% · 转人工率 ${s7.handoffRate}% · 均耗时 ${s7.avgMs} ms · 已转接 ${s7.transferred} 次`;
+  const pct=v=>v==null?'—':v+'%';
+  if(s7.total>0 || s7.transferred>0 || s7.served>0){
+   $('trendSummary').textContent=`7 日累计 ${s7.total} 次决策 · 客户确认解决 ${s7.confirmed}/${s7.served}（${pct(s7.resolutionRate)}） · 转人工率 ${s7.handoffRate}% · 均耗时 ${s7.avgMs} ms · 已转接 ${s7.transferred} 次`;
+   add(rowsEl,'p',`首次回复后确认解决 ${pct(s7.firstResolutionRate)} · 连续追问占比 ${pct(s7.continuedClarificationRate)} · 截图上传确认 ${s7.sentImages}/${s7.expectedImages}（${pct(s7.imageDeliveryRate)}）`,'muted');
+   add(rowsEl,'p','确认解决按首次实际回复日期统计，每个问题计一次。仅客户明确反馈解决才计入，未反馈也计入分母。连续追问按相邻两轮均为追问统计。演练草稿只计入决策，缺少样本显示 —。','muted');
    for(const item of s7.topHandoffReasons||[]){
     add(tr,'span',`${item.category} (${item.count})`,'chip warn');
    }
    for(const day of [...(dm.days||[])].reverse()){
     const row=add(rowsEl,'div','','replay-box');
     row.style.margin='0';
-    add(row,'div',`${day.date} ｜ 总计 ${day.total} 次（回答 ${day.answer} · 追问 ${day.clarify} · 转人工 ${day.handoff} · 已转接 ${day.transferred}）｜ 解决率 ${day.resolutionRate}% ｜ 均耗时 ${day.avgMs} ms`);
+    add(row,'div',`${day.date} ｜ 总计 ${day.total} 次（回答 ${day.answer} · 追问 ${day.clarify} · 转人工 ${day.handoff} · 已转接 ${day.transferred}）｜ 客户确认解决 ${day.confirmed}/${day.served}（${pct(day.resolutionRate)}） ｜ 均耗时 ${day.avgMs} ms`);
    }
   }else{
    $('trendSummary').textContent='等待首批真实客户决策数据';
@@ -595,7 +619,7 @@ $('test').onclick=async()=>{
  if(chapter)add($('manualLink'),'button','查看图文手册 · '+chapter.title).onclick=()=>{
   tab='图文手册';focusStep=r.manual;$('filter').value='';render();
  };
- last={q,...r};$('result').textContent=[r.action+'　'+r.ms+' ms',r.action==='转人工'?'内部转接原因　'+r.text:r.text,r.vision?'视觉识别　'+[r.vision.page||r.vision.module,r.vision.terminal,r.vision.state,r.vision.visibleActions?.length?'按钮:'+r.vision.visibleActions.join('/'):'',r.vision.errorText?'报错:'+r.vision.errorText:''].filter(Boolean).join(' | '):'',r.handoffReply?'发给客户的话术　'+r.handoffReply:'',r.handoffSummary?'交接摘要　'+r.handoffSummary:'',r.rules?.length?'匹配规则　'+r.rules.join('、'):'',...(r.sources||[]).map(s=>'依据　'+s)].filter(Boolean).join('\n\n')
+ last={q,...r};$('result').textContent=[r.action+'　'+r.ms+' ms',r.action==='转人工'?'内部转接原因　'+r.text:r.text,r.vision?'视觉识别　'+[r.vision.page||r.vision.module,r.vision.terminal,r.vision.state,r.vision.visibleActions?.length?'按钮:'+r.vision.visibleActions.join('/'):'',r.vision.errorText?'报错:'+r.vision.errorText:''].filter(Boolean).join(' | '):'',r.handoffReply?'发给客户的话术　'+r.handoffReply:'',r.handoffSummary?'交接摘要　'+r.handoffSummary:'',...(r.business||[]).map(b=>b.via+'　'+b.domain+' / '+b.id+'　'+b.distinguish),r.rules?.length?'匹配规则　'+r.rules.join('、'):'',...(r.sources||[]).map(s=>'依据　'+s)].filter(Boolean).join('\n\n')
  }catch(e){$('result').textContent=e.message}finally{$('test').disabled=false}
 };
 if(location.hash==='#visit'){

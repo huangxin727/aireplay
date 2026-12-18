@@ -83,7 +83,23 @@ export interface ConsoleLogEntry {
   message: string;
 }
 
-export interface DailyQualityBucket {
+const outcomeKeys = ['served','confirmed','firstResolved','clarificationTurns','continuedClarifications','expectedImages','sentImages'] as const;
+type Outcomes = Record<typeof outcomeKeys[number],number>;
+function outcomes(value?: Partial<Outcomes>): Outcomes {
+  return Object.fromEntries(outcomeKeys.map(key=>[key,Math.max(0,Number(value?.[key])||0)])) as Outcomes;
+}
+
+function summarizeOutcomes(value: Outcomes) {
+  const rate = (n:number,d:number)=>d>0 ? Number((100*n/d).toFixed(1)) : null;
+  return {...outcomes(value),
+    resolutionRate:rate(value.confirmed,value.served),
+    firstResolutionRate:rate(value.firstResolved,value.served),
+    continuedClarificationRate:rate(value.continuedClarifications,value.clarificationTurns),
+    imageDeliveryRate:rate(value.sentImages,value.expectedImages),
+  };
+}
+
+export interface DailyQualityBucket extends Outcomes {
   date: string;
   answer: number;
   clarify: number;
@@ -94,24 +110,22 @@ export interface DailyQualityBucket {
 }
 
 export interface DailyMetricsSummary {
-  days: Array<{
+  days: Array<ReturnType<typeof summarizeOutcomes> & {
     date: string;
     answer: number;
     clarify: number;
     handoff: number;
     transferred: number;
     total: number;
-    resolutionRate: number;
     handoffRate: number;
     avgMs: number;
   }>;
-  summary7d: {
+  summary7d: ReturnType<typeof summarizeOutcomes> & {
     total: number;
     answer: number;
     clarify: number;
     handoff: number;
     transferred: number;
-    resolutionRate: number;
     handoffRate: number;
     avgMs: number;
     topHandoffReasons: Array<{ category: string; count: number }>;
@@ -195,7 +209,6 @@ export class RpaRuntimeController {
   private readonly alertNotifier: AlertNotifier;
   private kbRetriever?: KnowledgeBaseRetriever;
   private totalReplies = 0;
-  private readonly quality = {answer:0,clarify:0,handoff:0,totalMs:0};
   private readonly dailyMetrics = new Map<string, DailyQualityBucket>();
   private metricsFlushTimer?: NodeJS.Timeout;
 
@@ -203,7 +216,7 @@ export class RpaRuntimeController {
     const key = localDateKey(now);
     let b = this.dailyMetrics.get(key);
     if (!b) {
-      b = { date: key, answer: 0, clarify: 0, handoff: 0, transferred: 0, totalMs: 0, handoffReasons: {} };
+      b = { ...outcomes(), date: key, answer: 0, clarify: 0, handoff: 0, transferred: 0, totalMs: 0, handoffReasons: {} };
       this.dailyMetrics.set(key, b);
     }
     return b;
@@ -220,7 +233,7 @@ export class RpaRuntimeController {
       for (const b of parsed.days.slice(-30)) {
         if (!b || typeof b.date !== 'string') continue;
         this.dailyMetrics.set(b.date, {
-          date: b.date,
+          ...outcomes(b), date: b.date,
           answer: Number(b.answer) || 0,
           clarify: Number(b.clarify) || 0,
           handoff: Number(b.handoff) || 0,
@@ -228,13 +241,6 @@ export class RpaRuntimeController {
           totalMs: Number(b.totalMs) || 0,
           handoffReasons: b.handoffReasons && typeof b.handoffReasons === 'object' ? { ...b.handoffReasons } : {},
         });
-      }
-      const today = this.dailyMetrics.get(localDateKey());
-      if (today) {
-        this.quality.answer = today.answer;
-        this.quality.clarify = today.clarify;
-        this.quality.handoff = today.handoff;
-        this.quality.totalMs = today.totalMs;
       }
     } catch {
       // 指标文件损坏时不阻断启动
@@ -273,8 +279,6 @@ export class RpaRuntimeController {
 
   recordDecision(kind: 'answer' | 'clarify' | 'handoff', ms: number, handoffReason?: string) {
     const safeMs = Math.max(0, ms);
-    this.quality[kind]++;
-    this.quality.totalMs += safeMs;
     const bucket = this.ensureTodayBucket();
     bucket[kind] += 1;
     bucket.totalMs += safeMs;
@@ -285,8 +289,47 @@ export class RpaRuntimeController {
     this.scheduleMetricsFlush();
   }
 
+  /** 不以生成草稿、追问或静默代替客户确认。只在七鱼已确认发出后登记。 */
+  private recordDelivery(sessionId:string,source:string,expectedImages:number,sentImages:number) {
+    const state = this.store.getDiagnosisState?.(sessionId);
+    if (!state || source.startsWith('greeting')) return;
+    const bucket = this.ensureTodayBucket();
+    const prior = state.outcome;
+    if (!prior) bucket.served++;
+    const clarified = source.startsWith('clarify');
+    if (clarified) {
+      bucket.clarificationTurns++;
+      if (prior?.lastClarified) bucket.continuedClarifications++;
+    }
+    bucket.expectedImages+=expectedImages;
+    bucket.sentImages+=Math.min(sentImages,expectedImages);
+    this.store.mergeDiagnosisState?.(sessionId,{outcome:{
+      date:prior?.date ?? bucket.date,sent:(prior?.sent??0)+1,confirmed:false,
+      lastClarified:clarified,answered:!!prior?.answered || !clarified,
+    }},state.updatedAt);
+    this.scheduleMetricsFlush();
+  }
+
+  recordCustomerConfirmation(sessionId:string, text:string) {
+    // 仅“找到了”可能是找到某个页面，不能据此确认整项问题已解决。
+    if (!/^(?:我|我已经|已经)?(?:好了|弄好了|已解决|解决了|可以用了)(?:[，,。！!\s]|谢谢|好的|有其他[再在]问你们|有问题再问)*$/.test(text.trim())) return;
+    const state=this.store.getDiagnosisState?.(sessionId);
+    const o=state?.outcome;
+    if (!o?.answered || o.confirmed || state?.pendingTopics?.some(t=>t.status==='handoff' || t.status==='clarifying')) return;
+    const bucket=this.dailyMetrics.get(o.date);
+    if (!bucket || bucket.confirmed>=bucket.served) return;
+    bucket.confirmed++;
+    if (o.sent===1) bucket.firstResolved++;
+    this.store.mergeDiagnosisState?.(sessionId,{outcome:{...o,confirmed:true}},state?.updatedAt);
+    this.scheduleMetricsFlush();
+  }
+
   getDailyMetricsSummary(daysCount = 7): DailyMetricsSummary {
+    const start = new Date();
+    start.setDate(start.getDate()-Math.max(0,daysCount-1));
+    const earliest=localDateKey(start.getTime()), latest=localDateKey();
     const sorted = Array.from(this.dailyMetrics.values())
+      .filter(b=>b.date>=earliest && b.date<=latest)
       .sort((a, b) => a.date.localeCompare(b.date))
       .slice(-daysCount);
     const days = sorted.map((b) => {
@@ -298,7 +341,7 @@ export class RpaRuntimeController {
         handoff: b.handoff,
         transferred: b.transferred,
         total,
-        resolutionRate: total > 0 ? Number((((b.answer + b.clarify) / total) * 100).toFixed(1)) : 0,
+        ...summarizeOutcomes(b),
         handoffRate: total > 0 ? Number(((b.handoff / total) * 100).toFixed(1)) : 0,
         avgMs: total > 0 ? Math.round(b.totalMs / total) : 0,
       };
@@ -311,7 +354,9 @@ export class RpaRuntimeController {
     let transferred = 0;
     let totalMs = 0;
     const reasonTotals = new Map<string, number>();
+    const totals=outcomes();
     for (const b of sorted) {
+      for (const k of outcomeKeys) totals[k]+=b[k];
       answer += b.answer;
       clarify += b.clarify;
       handoff += b.handoff;
@@ -335,12 +380,17 @@ export class RpaRuntimeController {
         clarify,
         handoff,
         transferred,
-        resolutionRate: total > 0 ? Number((((answer + clarify) / total) * 100).toFixed(1)) : 0,
+        ...summarizeOutcomes(totals),
         handoffRate: total > 0 ? Number(((handoff / total) * 100).toFixed(1)) : 0,
         avgMs: total > 0 ? Math.round(totalMs / total) : 0,
         topHandoffReasons,
       },
     };
+  }
+  private getTodayQuality(){
+    const b=this.dailyMetrics.get(localDateKey());
+    return {answer:b?.answer??0,clarify:b?.clarify??0,handoff:b?.handoff??0,totalMs:b?.totalMs??0,
+      ...summarizeOutcomes(outcomes(b))};
   }
   getSettings(){return this.config;}
   private logSeq = 1;
@@ -970,7 +1020,10 @@ export class RpaRuntimeController {
     replyText: string,
     source: string,
     diagnosis?: string,
+    expectedImages=0,
+    sentImages=0,
   ): void {
+    this.recordDelivery(sessionId,source,expectedImages,sentImages);
     this.totalReplies += 1;
     const prevCount = this.sessions.get(sessionId)?.replyCount ?? 0;
     const now = Date.now();
@@ -1033,6 +1086,7 @@ export class RpaRuntimeController {
   }
 
   markSessionTransferred(sessionId: string, targetGroup: string, title?: string): void {
+    if (this.sessions.get(sessionId)?.status === 'transferred') return;
     this.manualProgress.delete(sessionId);
     this.store.setHumanTakeover(sessionId, true);
     const existing = this.sessions.get(sessionId);
@@ -1552,7 +1606,7 @@ export class RpaRuntimeController {
       },
       kbStrictMode: this.config.kb.strictMode,
       totalReplies: this.totalReplies,
-      quality:{...this.quality},
+      quality: this.getTodayQuality(),
       dailyMetrics: this.getDailyMetricsSummary(7),
       activeSessionsCount: activeCount,
       humanTakeoverCount: humanCount,

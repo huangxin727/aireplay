@@ -1,9 +1,10 @@
+import { businessContext, businessOptions, compatibleCase, supportedChoice } from '../domain/business.js';
 import {readRules,resolveRule} from '../learning/guideRules.js';
 import type { AppConfig } from '../config/env.js';
 import type { KnowledgeBaseRetriever, KnowledgeHit } from '../kb/retriever.js';
 import { buildGreetingReply, isGreetingQuery, isVagueUserQuery } from '../kb/synonyms.js';
 import {correctedOrder, customerFacts, goalTerms, startsNewTask, switchesTask, taskSummary} from './conversation.js';
-import { detectDomains, primaryDomainLabel, splitMultiQuestions } from './multiQuestion.js';
+import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQuestion.js';
 import { InMemorySessionStore, mergeDiagnosis, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
 import { interpretScreenshot, screenshotData } from './screenshot.js';
 import { exactQuestion, rankCandidates } from '../kb/rerank.js';
@@ -12,7 +13,7 @@ import {checkOperationContext} from './clinicIntent.js';
 import {reviewKey} from '../kb/corrections.js';
 import {matchedManual,stepIndex} from '../kb/manual.js';
 import { checkAnswer, sourceText } from './answerCheck.js';
-import { printerFault, printerFaultReply, printerHardware, confirmedStockQuestion, freshStock, stockReply, planWorkflow, workflowHit, resolveWorkflowGuideLink, stockEditGuide } from '../domain/workflows.js';
+import { type Workflow, expiryField, printerFault, printerFaultReply, printerHardware, confirmedStockQuestion, freshStock, stockReply, planWorkflow, workflowHit, resolveWorkflowGuideLink, stockEditGuide } from '../domain/workflows.js';
 import { analyzeClinicTurn, extractDiagnosisPatch } from './clinicIntent.js';
 import { evaluateMessageGuard } from './guard.js';
 import { HANDOFF_MARKER, type ReplyGenerator } from './llm.js';
@@ -51,6 +52,7 @@ export interface OrchestratorDeps {
   getKbRetriever?: () => KnowledgeBaseRetriever | undefined;
   visionAnalyzer?: VisionAnalyzer;
   /** 本地回放仅记录实际进入模型上下文的案例编号。 */
+  onBusinessRanked?: (id:string)=>void;
   onCaseIncluded?: (id:string)=>void;
   /** 可选：只读业务查询工具（如查账号有效期、医保支持地区、工单进度等，严格只读） */
   lookupTools?: ReadOnlyLookupTool[];
@@ -140,28 +142,21 @@ export class ReplyOrchestrator {
     const storedDiagnosis = topicReset ? undefined : store.getDiagnosisState?.(sessionId);
     // 若上一轮复合多问题留下了挂起子主题，优先用当前客户追问匹配对应子主题，隔离另一道已答完的题目
     const pendingList = storedDiagnosis?.pendingTopics ?? [];
-    const currentDomains = new Set(detectDomains(input.userText).map((d) => d.id));
-    const matchedPending = !topicReset && pendingList.length > 0
-      ? pendingList.find((t) => detectDomains(t.query).some((d) => currentDomains.has(d.id))) ??
-        (pendingList.filter((t) => t.status === 'clarifying').length === 1
-          ? pendingList.find((t) => t.status === 'clarifying')
-          : undefined)
-      : undefined;
     // 新截图不能携带上一张的页面或错误提示。
     const prevDiagnosis = storedDiagnosis && (images?.length || input.expectedImages)
       ? {...storedDiagnosis, page:undefined, errorText:undefined} : storedDiagnosis;
-    const followUp = Boolean(store.getClarificationCount?.(sessionId)) && previous?.role === 'user'
+    const followUp = !pendingList.length && Boolean(store.getClarificationCount?.(sessionId)) && previous?.role === 'user'
       && history.at(-1)?.role === 'assistant' && Date.now() - previous.timestamp < 15 * 60_000
       && !topicReset;
     const asked = followUp ? 1 : 0;
     const detailReply=followUp && wasDetailQuestion(history.at(-1)!.content);
     const original=detailReply?history.at(-4):undefined;
     const originalText=original?.role==='user'&&Date.now()-original.timestamp<15*60_000?original.content:'';
-    const followUpBase = matchedPending ? matchedPending.query : previous?.content ?? '';
+    const followUpBase = previous?.content ?? '';
     const userText = followUp ? [originalText, followUpBase, input.userText].filter(Boolean).join('\n') : input.userText;
     const diagText = correctedOrder(input.userText) ?? input.userText;
     const facts = customerFacts(diagText);
-    const answerFollowUp = !followUp && !images?.length && !input.expectedImages
+    const answerFollowUp = !pendingList.length && !followUp && !images?.length && !input.expectedImages
       && ((previous?.role === 'user' && lastStaff?.role === 'assistant') || prevDiagnosis?.fromStaff)
       && (Object.keys(facts).length>0 || isAnswerContinuation(input.userText, [previous?.content, prevDiagnosis?.goal].join(' ')));
     let activeDiagnosis = mergeDiagnosis(prevDiagnosis, {...extractDiagnosisPatch(diagText), ...facts});
@@ -258,11 +253,6 @@ export class ReplyOrchestrator {
       return handoff('严格模式下知识库不可用或为空');
     }
 
-    // 1.7 若客户紧接着追问的是上轮复合问题中标记为「待人工核实」的子主题，直接转人工
-    if (matchedPending?.status === 'handoff') {
-      return handoff(`客户继续跟进待人工核实问题：${matchedPending.goal}`);
-    }
-
     // 1.8 复合多问题分治编排：当单条/连发消息同时提出 2~3 个跨模块独立问题时，逐一独立检索/核验再合并回复
     if (!input.subCall && !images?.length && !input.expectedImages) {
       const subQuestions = splitMultiQuestions(input.userText);
@@ -275,6 +265,63 @@ export class ReplyOrchestrator {
           handoff,
         });
       }
+    }
+
+    if (!input.subCall && pendingList.length) {
+      const selection = selectTopic(pendingList,input.userText);
+      if (selection.kind === 'ambiguous') {
+        const options = pendingList.map((t,i)=>(i+1)+'、'+primaryDomainLabel(t.query)).join('，');
+        return {action:'reply', source:'clarify', hits:[], pendingTopics:pendingList,
+          replyText:'老师您好，您想继续看哪一项呢？'+options+'。告诉我序号或具体问题就可以。'};
+      }
+      const index = selection.kind === 'selected' ? selection.index : -1;
+      const topics = selection.kind==='selected' && selection.completed!==undefined
+        ? pendingList.map((t,i):PendingTopic=>i===selection.completed ? {...t,status:'resolved',active:false} : t)
+        : pendingList;
+      const topic = topics[index];
+      const detail = selection.kind === 'selected' ? selection.detail : input.userText;
+      if (topic && !images?.length && !input.expectedImages &&
+          /^(?:已|已经)?(?:好了|解决了|解决|可以用了)[！!。 ]*$/.test(detail)) {
+        const remaining = topics.map((t,i)=>({t,i})).filter(({t,i})=>i!==index && t.status!=='resolved');
+        if (!remaining.length) {
+          if (!input.deferState) store.clearTask(sessionId);
+          return {action:'silent', resolved:true, reason:'客户已确认各项问题解决'};
+        }
+        const options = remaining.map(({t,i})=>(i+1)+'、'+primaryDomainLabel(t.query)).join('，');
+        return {action:'reply',source:'clarify',hits:[],
+          replyText:'好的，第'+(index+1)+'项已解决。'+options+'，还需要继续帮您看吗？',
+          pendingTopics:topics.map((t,i)=>({...t,active:false,status:i===index?'resolved':t.status}))};
+      }
+      if (topic?.status === 'handoff') {
+        return handoff('客户继续跟进待人工核实问题：'+primaryDomainLabel(topic.query)+'，'+topic.query.slice(0,100));
+      }
+      // 用选中问题已提交的问答重建局部历史。其他问题的流程、图片、追问状态不参与本轮判断。
+      const childStore = new InMemorySessionStore();
+      const child = new ReplyOrchestrator({...this.deps, store:childStore});
+      const repeat = topic && !detail && !images?.length && !input.expectedImages;
+      if (topic && !repeat) {
+        child.recordExchange(sessionId,topic.query,topic.reply ?? '',undefined,false,undefined,{
+          workflowIds:topic.workflowId?[topic.workflowId]:undefined,
+        });
+        for (const item of topic.recent ?? []) {
+          child.recordExchange(sessionId,item.question,item.answer,undefined,!!item.vision,item.vision);
+        }
+        if (topic.status === 'clarifying') childStore.incrementClarificationCount(sessionId);
+      }
+      const result = await child.decide({...input, userText:repeat ? topic.query : detail, subCall:true, deferState:true});
+      if (result.action === 'handoff' && !input.deferState) store.setHumanTakeover(sessionId,true);
+      if (result.action !== 'reply') return result;
+      if (!input.deferState) {
+        store.resetClarificationCount?.(sessionId);
+        if (result.source === 'clarify') store.incrementClarificationCount?.(sessionId);
+      }
+      if (!topic) return result;
+      const next = topics.map((item,i):PendingTopic => i!==index ? {...item,active:false} : {
+        ...item,active:true,status:result.source==='clarify'?'clarifying':'answered',
+        workflowId:result.workflowIds?.[0] ?? item.workflowId,
+        recent:[...(item.recent??[]),{question:repeat?topic.query:detail,answer:result.replyText,vision:result.vision}].slice(-3),
+      });
+      return {...result,pendingTopics:next};
     }
 
     const hasImages = Boolean(images?.length);
@@ -422,6 +469,14 @@ export class ReplyOrchestrator {
       if (visual.conflict && vision) vision = {...vision,conflict:true};
       return clarifyImage(visual.question);
     }
+    // 页面和提示已确认时，只询问会改变处理方式的条件，不从截图推断后台数据。
+    if (vision?.issueType==='user_operation' && !asked && !vision.conflict && images?.length===1 &&
+        !/已扫|扫过|扫了|已经|点了|保存时|上传时|还是|仍然|无法|不能|找不到|看不到/.test(input.userText)) {
+      if (vision.page==='零售收费' && /缺少.{0,6}追溯码/.test(vision.errorText))
+        return clarifyImage('老师您好，截图显示【零售收费】提示缺少追溯码。请问您是没找到扫码入口，还是已经扫过这盒药的追溯码，收费时仍提示缺少呢？');
+      if (vision.page==='医保对码' && /规格|厂家/.test(vision.errorText) && /不合规|不一致|不匹配/.test(vision.errorText))
+        return clarifyImage('老师您好，截图里是【医保对码】的匹配提示。请问您是在选择对应药品时看到的，还是点击保存后才出现的呢？');
+    }
     const diagPatch = {...(hasImages ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(diagText, vision), ...facts};
     activeDiagnosis = mergeDiagnosis(prevDiagnosis, diagPatch);
     if (!input.deferState && Object.keys(diagPatch).length) store.mergeDiagnosisState?.(sessionId, diagPatch);
@@ -446,10 +501,10 @@ export class ReplyOrchestrator {
       userText;
     if(!vision){
       const progress=prevDiagnosis?.progress;
-      if(progress==='待确认打印故障'&&/处方|病历|收费单|小票/.test(short)&&
+      if(progress==='待确认打印故障'&&/处方|病历|收费单|小票/.test(short+' '+(previous?.content ?? ''))&&
          /(?:其他|其它|别的)(?:软件|文档|文件)(?:可以|能|正常)/.test(short)&&!/预览|报错|提示|医嘱|签名|纸张/.test(short)){
         if(!input.deferState)store.incrementClarificationCount?.(sessionId);
-        return {action:'reply',source:'clarify',hits:[],replyText:'老师您好，那说明打印机本身是好的~ 请问在光谱云诊里点打印后，能看到打印预览吗？如果有报错，方便直接发张完整报错截图或提示内容给我看看~'};
+        return {action:'reply',source:'clarify',hits:[],replyText:'老师您好，其他文档能正常打印，我们再看下系统里的情况。请问在光谱云诊里点打印后，能看到打印预览吗？如果有报错，方便直接发张完整报错截图或提示内容给我看看~'};
       }
       const missing=/^(?:我这边|我这里|我|还是|这里)?(?:没有|没看到|看不到|找不到|没找到|不显示|没有看到|点不了|还是不行|改不了)(?:这个|那个|修改|修改的)?(?:按钮|入口|修改按钮|选项)?$/.test(short);
       const entryMissing = missing || (answerFollowUp || followUp) && (diagPatch.editButton === '未显示' || diagPatch.editButton === '灰色');
@@ -485,6 +540,13 @@ export class ReplyOrchestrator {
         else if (facts.account) ackParts.push(`收到，当前是${facts.account}账号登录`);
         else ackParts.push('好的，已记下您核对的数量误差情况');
 
+        // 已经明确让客户找入口时，针对这次补充回应，避免每句话都重复同一段操作。
+        if (activeDiagnosis.orderOpened && (facts.account || /数量|多输/.test(short)) && !diagPatch.terminal) {
+          const replyText = facts.account
+            ? '收到，您用的是'+facts.account+'账号。仅凭账号类型还不能确定权限，麻烦看下单据当前显示什么状态。'
+            : '明白，您正在核对原单上的数量。请先对照实际到货数量，确认这张单据要改成的数值。';
+          return {action:'reply',source:'clarify',hits:[],workflowIds:['采购入库纠错'],replyText};
+        }
         const nextStep = activeDiagnosis.orderOpened
           ? '请看下页面右侧有没有【修改】按钮，有的话直接点击修改并保存即可；如果右侧没有修改按钮或者按钮是灰色的，直接告诉我一声~'
           : '您可以在【库存管理】-【采购入库】中找到对应原单点进去，看下右侧有没有【修改】按钮，有的话直接点击修改并保存即可；如果找不到入口随时告诉我~';
@@ -554,7 +616,7 @@ export class ReplyOrchestrator {
     const guided = workflow.rules.length > 0;
     const lockedStock = workflow.rules.some(r => r.id === '新到货入库');
     const editRule=workflow.rules.find(r=>r.id==='采购入库纠错');
-    const expiryEdit=!!editRule&&/效期|有效日期|到期日/.test(routingText);
+    const expiryEdit=!!editRule&&expiryField.test(routingText);
     const scoped = !detailReply && !vision && !hasImages && !topicReset && config.kb.enabled && !workflow.question && !lockedStock &&
       previous?.role==='user' && Date.now()-previous.timestamp<15*60_000 && history.at(-1)?.role==='assistant'
       ? kbRetriever?.exchangeFor(reviewKey(input.userText,{previous:previous.content,prior:history.at(-1)!.content,clarification:followUp})) : undefined;
@@ -617,9 +679,9 @@ export class ReplyOrchestrator {
       : previous?.content;
     const continuationContext = (task || answerFollowUp)
       ? [...new Set([
-          answerFollowUp && (matchedPending ? matchedPending.query : previousQuery)?.slice(0, 80),
-          matchedPending ? matchedPending.goal : prevDiagnosis?.goal,
-          matchedPending?.workflowId ?? activeDiagnosis.workflowId,
+          answerFollowUp && previousQuery?.slice(0, 80),
+          prevDiagnosis?.goal,
+          activeDiagnosis.workflowId,
         ].filter((s): s is string => !!s && !routingText.includes(s)))].join(' ')
       : undefined;
     const searchQuery = [routingText, continuationContext, rememberedTerminal, vision?.module, vision?.errorText, vision?.summary]
@@ -659,13 +721,14 @@ export class ReplyOrchestrator {
     }
 
     // 坐席已确认的标准操作。只用于新货增加库存，仍校验风险、正式章节及答复内容。
-    const appendOfficialGuide = (text: string): string => {
+    const appendOfficialGuide = (text: string, confirmedRule?: Workflow): string => {
       if(editGuide){
         const {url}=editGuide;
         return url&&!text.includes(url)?text+'\n操作视频参考：'+url:text;
       }
-      if (workflow.rules.length !== 1) return text;
-      const guide = resolveWorkflowGuideLink(kbRetriever, workflow.rules[0]);
+      const rule=confirmedRule??(workflow.rules.length===1?workflow.rules[0]:undefined);
+      if(!rule)return text;
+      const guide = resolveWorkflowGuideLink(kbRetriever, rule);
       if (!guide || text.includes(guide.url)) return text;
       return `${text}\n${guide.label}：${guide.url}`;
     };
@@ -699,15 +762,25 @@ export class ReplyOrchestrator {
     const complex = guided || intent.contextual || userText.length > 28 || /\n|但是|还是|已经|明明|之后|仍然|却|又不|之前/.test(userText);
     const originalTop = hits[0];
     const queries = new Set(guided ? [] : intent.queries);
+    let rankedBusiness: {rule:Workflow; hit:KnowledgeHit} | undefined;
+    const options = !guided && !vision ? businessOptions(input.userText) : [];
     const usePlanner = !guided && config.kb.enabled && kbRetriever?.size && replyGenerator.planSearch
       && (complex || shouldRewrite) && !intent.queries.length;
     if (usePlanner && replyGenerator.planSearch) {
-      const plan = await replyGenerator.planSearch({ userText, history, task, visionSummary: vision?.summary });
+      const plan = await replyGenerator.planSearch({
+        userText, history, task, visionSummary: vision?.summary,
+        ...(options.length ? {businessOptions:options,currentTurn:input.userText} : {}),
+      });
       if (plan?.escalate) return handoff('业务分析建议人工处理');
       if (plan?.question) {
         if (asked) return handoff('缺少进一步排查所需信息');
         if (!input.deferState) store.incrementClarificationCount?.(sessionId);
         return { action: 'reply', source: 'clarify', replyText: plan.question, hits: [], vision };
+      }
+      if(options.length && plan?.business && kbRetriever && !hits.some(h=>exactQuestion(userText,h))){
+        const branch=supportedChoice(input.userText,plan.business);
+        const hit=branch && workflowHit(kbRetriever,branch,config.kb.minScore);
+        if(branch && hit)rankedBusiness={rule:branch,hit};
       }
       for (const q of plan?.queries ?? []) if (q !== searchQuery) queries.add(q);
     } else if (shouldRewrite && replyGenerator.rewriteQuery && !intent.queries.length) {
@@ -727,6 +800,11 @@ export class ReplyOrchestrator {
     if (exactAnswers.size>1) return handoff('同一问题存在多条不同的标准答案，需人工核对');
     if (!guided) {
       hits = rankCandidates(routingText || searchQuery,hits,config.kb.topK);
+      if(rankedBusiness && !exactAnswers.size && config.kb.topK>0){
+        const {hit,rule}=rankedBusiness;
+        hits=[hit,...hits.filter(h=>h.item.id!==hit.item.id)].slice(0,config.kb.topK);
+        this.deps.onBusinessRanked?.(rule.id);
+      }else rankedBusiness=undefined;
     }
     if(localCoverage)hits=[];
     if (hits.length === 0 && this.deps.lookupTools?.length) {
@@ -755,6 +833,9 @@ export class ReplyOrchestrator {
     const topHit = hits[0];
     const sources = hits.map(sourceText);
     const ruleIds = workflow.rules.map(r=>r.id);
+    // 模型推荐也必须遵守所选章节的操作限制，但不能把推荐写成客户已确认的会话状态。
+    const constraints=rankedBusiness?[rankedBusiness.rule]:workflow.rules;
+    const businessIds=constraints.map(r=>r.id);
     const reject = (reason:string): OrchestratorDecision => askScreenshotOrHandoff('答复复核未通过：'+reason, hits, vision);
     if (
       !vision && !hasImages && !complex && !queries.size &&
@@ -791,6 +872,8 @@ export class ReplyOrchestrator {
 
     // 4. 组装 RAG 上下文 + 截图诊断上下文交由大模型生成分步回复
     const contextParts: string[] = [];
+    const guidance=businessContext(businessIds);
+    if(guidance)contextParts.push(guidance);
     const chapter=hits[0]?.item.manual??matchedManual(kbRetriever?.manual??[],ruleIds);
     if(chapter&&chapter.steps.length>1&&!/手机端|移动端|苹果手机|安卓手机/.test(routingText)){
       const position=stepIndex(chapter,routingText);
@@ -799,8 +882,8 @@ export class ReplyOrchestrator {
         '。先核对用户当前所处步骤，保留必要前提。相关段落：'+step.text+
         '。这段文字仅辅助定位，答复必须由下方正式资料支持。不要声称看过客户界面或已执行操作。');
     }
-    if (guided) {
-      contextParts.push('【业务核对要求】' + workflow.rules.map(r => r.id + '：' + r.boundary).join('\n')
+    if (constraints.length) {
+      contextParts.push('【业务核对要求】' + constraints.map(r => r.id + '：' + r.boundary).join('\n')
         + '\n如客户同时提出多个问题而资料只能解决其中一部分，输出 [NEED_HANDOFF]。');
     }
     if ((complex || queries.size) && hits.length) {
@@ -833,7 +916,13 @@ export class ReplyOrchestrator {
     const confirmedOrder=followUp&&workflow.rules[0]?.id==='采购入库纠错'&&
       /^(?:是|在|就是|已找到)?(?:采购)?入库单(?:上|里|上的)?$/.test(short);
     const draftInput=quantityCorrection||confirmedOrder||correctedOrder(userText)?routingText.replace(/\n/g,' '):userText;
-    const rawDraft = scoped?.answer ?? approvedDraft ?? (!vision && workflow.rules.length===1 && userText.length<=70 && !/另外|还有一个|顺便/.test(userText)
+    const scanFollowUp = visualFollowUpQuery && prevVisual?.page==='零售收费' &&
+      prevVisual.visibleActions?.includes('扫码') && /缺少.{0,6}追溯码/.test(prevVisual.errorText ?? '') &&
+      /^(?:那|请问)?(?:我|这里)?(?:点哪[里个]?|怎么点|下一步|怎么操作)(?:继续操作)?[呢啊？?。]*$/.test(input.userText.trim()) &&
+      ruleIds.length===1 && ruleIds[0]==='零售扫码' && sources.some(s=>/零售收费.*扫.*追溯码/.test(s))
+        ? '老师您好，上一张截图里【零售收费】页面有“扫码”入口，请在这里扫描这盒药的追溯码。如果已经扫过仍有提示，麻烦告诉我扫码后显示的内容。'
+        : undefined;
+    const rawDraft = scoped?.answer ?? approvedDraft ?? scanFollowUp ?? (!vision && workflow.rules.length===1 && userText.length<=70 && !/另外|还有一个|顺便/.test(userText)
       ? workflow.rules[0].draft?.(draftInput) : undefined);
     // 防机械复读：若草稿与上一轮客服回复归一化后完全一致，在 LLM 模式下交由模型针对客户新疑虑差异化作答
     const wouldRepeatDraft = Boolean(
@@ -848,10 +937,13 @@ export class ReplyOrchestrator {
       );
     }
     if (!draft && hits.length && kbRetriever) {
-      const example = kbRetriever.searchCasesAsync
-        ? (await kbRetriever.searchCasesAsync(searchQuery, config.kb.minScore))[0]
-        : kbRetriever.searchCases(searchQuery, config.kb.minScore)[0];
-      if (example && !checkAnswer(example.item.content,sources,ruleIds)) {
+      const cases = kbRetriever.searchCasesAsync
+        ? await kbRetriever.searchCasesAsync(searchQuery, config.kb.minScore,5)
+        : kbRetriever.searchCases(searchQuery, config.kb.minScore,5);
+      const example=cases.find(({item})=>compatibleCase(searchQuery,businessIds,
+        item.question??'',item.content.match(/^适用条件 (.+)$/m)?.[1]??'') &&
+        !checkAnswer(item.content,sources,businessIds));
+      if (example) {
         this.deps.onCaseIncluded?.(example.item.id);
         contextParts.push('【辅助排查案例】仅参考排查思路，不得当作当前客户事实。只使用上述正式资料支持且适用条件一致的步骤。冲突时忽略案例。\n'+example.item.content);
       }
@@ -875,7 +967,7 @@ export class ReplyOrchestrator {
           history,
           knowledgeContext,
           sources,
-          constraints: workflow.rules.map(r => r.boundary),
+          constraints: constraints.map(r => r.boundary),
         });
         replyText = verified.replyText;
         if (verified.verifiedSource !== undefined && hits[verified.verifiedSource]) {
@@ -904,7 +996,7 @@ export class ReplyOrchestrator {
       );
     }
 
-    let problem = checkAnswer(replyText, sources, ruleIds);
+    let problem = checkAnswer(replyText, sources, businessIds);
     // 若本地规则校验发现明确偏差（非空回复或内部标记泄露），给大模型 1 次定向纠偏机会，再重新校验
     if (
       problem &&
@@ -935,7 +1027,7 @@ export class ReplyOrchestrator {
         }
         replyText = retried;
         inlineVerifiedSource = undefined; // 纠偏后文本已变，需重新核验
-        problem = checkAnswer(replyText, sources, ruleIds);
+        problem = checkAnswer(replyText, sources, businessIds);
       } catch {
         // 纠偏请求异常时保持原校验结果并转人工
       }
@@ -947,13 +1039,13 @@ export class ReplyOrchestrator {
         const review=await replyGenerator.verifyReply({
           question:effectiveUserText,answer:replyText,sources,
           titles:hits.map(h=>h.item.question??''),
-          constraints:workflow.rules.map(r=>r.boundary),
+          constraints:constraints.map(r=>r.boundary),
         });
         if (!review.ok) return reject(review.reason);
         if (!hits[review.source]) return reject('复核来源无效');
         supportingIndex=review.source;
         if (sources.length === 1) {
-          const unsupported = checkAnswer(replyText,[sources[supportingIndex]],ruleIds);
+          const unsupported = checkAnswer(replyText,[sources[supportingIndex]],businessIds);
           if (unsupported && workflow.rules.length<=1) return reject(unsupported);
         }
       } catch {
@@ -962,14 +1054,17 @@ export class ReplyOrchestrator {
     }
 
     // 配图只从支持答案的资料提取。单一场景或已由复核确认主来源时允许附带操作图。
+    const selectedRule=rankedBusiness && hits[supportingIndex]?.item.id===rankedBusiness.hit.item.id &&
+      (inlineVerifiedSource!==undefined || (config.ai.mode==='llm' && replyGenerator.verifyReply))
+      ? rankedBusiness.rule : undefined;
     const supportingImages=hits[supportingIndex]?.item.images;
     const maxImgs = Math.max(0, config.kb.maxReplyImages);
     const allowImages = !vision && maxImgs > 0 && supportingImages && supportingImages.length > 0
-      && (!complex || workflow.rules.length === 1);
+      && (!complex || workflow.rules.length === 1 || !!selectedRule);
     // 人工规则只调整正式资料附件，不改变分流、复核或答复正文。
     const approved=kbRetriever&&workflow.rules.length===1&&!vision&&!editGuide&&config.kb.dir
       ?resolveRule(kbRetriever.guides,await readRules(config.kb.dir).catch(()=>[]),routingText):undefined;
-    const officialText=appendOfficialGuide(replyText);
+    const officialText=appendOfficialGuide(replyText,selectedRule);
     const approvedText=approved?[officialText,...approved.urls.filter(url=>!officialText.includes(url)).map(url=>'操作视频参考：'+url)].join('\n'):undefined;
     const selectedImages=approved?.images.slice(0,maxImgs);
     // 有效期修改指引随操作答复一并发送，客户发过截图也不省略正式示例。
@@ -1005,7 +1100,9 @@ export class ReplyOrchestrator {
     const current = correctedOrder(userText) ?? userText;
     const patch = {...(hadImage ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(current,vision), ...customerFacts(current)};
     const messages = store.getHistory(sessionId);
-    if ((messages.length || store.getDiagnosisState?.(sessionId)?.fromStaff) && startsNewTask(messages,userText,now)) store.clearTask(sessionId);
+    const before = store.getDiagnosisState?.(sessionId);
+    if (((messages.length || before?.fromStaff) && startsNewTask(messages,userText,now)) ||
+        (before?.pendingTopics?.length && !meta?.pendingTopics?.length)) store.clearTask(sessionId);
     const prior = store.getDiagnosisState?.(sessionId);
     const progress = sentProgress(assistantText);
     const workflowId = meta?.workflowIds?.length === 1 ? meta.workflowIds[0] : undefined;
@@ -1014,10 +1111,11 @@ export class ReplyOrchestrator {
     if (changed) store.clearDiagnosisState?.(sessionId);
     const base = changed ? undefined : prior;
     const nextPending = meta?.pendingTopics !== undefined
-      ? (meta.pendingTopics.length ? meta.pendingTopics.slice(0, 2) : undefined)
+      ? (meta.pendingTopics.length ? meta.pendingTopics.slice(0, 3) : undefined)
       : undefined;
     let nextTrail: VisualEvidence[] | undefined = base?.visualTrail ? [...base.visualTrail] : undefined;
-    if (vision && (vision.page !== '未知' || vision.errorText || vision.state || vision.visibleActions?.length)) {
+    if (hadImage && (!vision || vision.conflict || vision.stepTransition==='unrelated')) nextTrail = [];
+    if (vision && !vision.conflict && ((vision.page && vision.page !== '未知') || vision.errorText || vision.state || vision.visibleActions?.length)) {
       const entry: VisualEvidence = {
         turn: (base?.turn ?? 0) + 1,
         page: vision.page && vision.page !== '未知' ? vision.page : undefined,
@@ -1035,6 +1133,7 @@ export class ReplyOrchestrator {
     }
     store.mergeDiagnosisState?.(sessionId, {
       ...patch, progress, fromStaff:false,
+      ...(prior?.pendingTopics?.length && nextPending ? {outcome:prior.outcome} : {}),
       startedAt:base?.startedAt ?? now, turn:(base?.turn ?? 0)+1,
       goal:base?.goal ?? goalTerms(current),
       pendingTopics: nextPending,
@@ -1130,6 +1229,7 @@ export class ReplyOrchestrator {
     const pendingTopics: PendingTopic[] = [];
     const mergedHits = new Map<string, KnowledgeHit>();
     const mergedWorkflowIds = new Set<string>();
+    const requiredImages = new Set<string>();
     const mergedImages: string[] = [];
 
     subResults.forEach((item, idx) => {
@@ -1141,24 +1241,24 @@ export class ReplyOrchestrator {
         }
         for (const wid of d.workflowIds ?? []) mergedWorkflowIds.add(wid);
         for (const img of d.replyImages ?? []) {
+          if (d.workflowIds?.includes('采购入库纠错') && expiryField.test(item.subQ)) requiredImages.add(img);
           if (!mergedImages.includes(img)) mergedImages.push(img);
         }
         sections.push(`${num}、【${item.label}】${stripGreeting(d.replyText)}`);
-        if (d.source === 'clarify') {
-          pendingTopics.push({
-            goal: goalTerms(item.subQ) ?? item.label,
-            query: item.subQ.slice(0, 120),
-            workflowId: d.workflowIds?.[0],
-            status: 'clarifying',
-          });
-        }
+        pendingTopics.push({
+          goal:goalTerms(item.subQ) ?? item.label,
+          query:item.subQ.slice(0, 500),
+          reply:d.replyText.slice(0, 1000),
+          workflowId:d.workflowIds?.[0],
+          status:d.source==='clarify'?'clarifying':'answered',
+        });
       } else if (d.action === 'handoff') {
         sections.push(
-          `${num}、【${item.label}】这个问题需要人工客服为您进一步核实确认（${d.reason}），如需立即转接人工可以直接告诉我，我马上帮您转接~`,
+          `${num}、【${item.label}】这项需要人工客服进一步核实。您可以回复“转人工”，我帮您转接。`,
         );
         pendingTopics.push({
           goal: goalTerms(item.subQ) ?? item.label,
-          query: item.subQ.slice(0, 120),
+          query: item.subQ.slice(0, 500),
           status: 'handoff',
         });
       }
@@ -1179,7 +1279,7 @@ export class ReplyOrchestrator {
       }
       if (pendingTopics.length > 0) {
         store.mergeDiagnosisState?.(sessionId, {
-          pendingTopics: pendingTopics.slice(0, 2),
+          pendingTopics,
           progress: sentProgress(replyText),
         });
       }
@@ -1191,10 +1291,10 @@ export class ReplyOrchestrator {
       source: isClarifyOnly ? 'clarify' : 'kb_rag_llm',
       hits: [...mergedHits.values()],
       workflowIds: [...mergedWorkflowIds],
-      pendingTopics: pendingTopics.length ? pendingTopics.slice(0, 2) : undefined,
+      pendingTopics,
       replyImages:
         !isClarifyOnly && mergedImages.length > 0
-          ? mergedImages.slice(0, Math.max(0, config.kb.maxReplyImages))
+          ? [...new Set([...requiredImages,...mergedImages])].slice(0,Math.max(requiredImages.size,config.kb.maxReplyImages))
           : undefined,
     };
   }

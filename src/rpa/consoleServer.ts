@@ -610,9 +610,9 @@ export async function startConsoleServer(
     if (!debugHooks?.transferSession) {
       return reply.code(503).send({ ok: false, error: 'RPA 工作台未就绪，无法执行转接' });
     }
-    runtime.setSessionTakeover(sessionId, true, '控制台手动转接人工客服组');
     const res = await debugHooks.transferSession(sessionId);
-    if (res && !res.ok) {
+    if (!res) return reply.code(502).send({ok:false,error:'未收到七鱼转接结果，请核实会话状态'});
+    if (!res.ok) {
       return reply.code(400).send(res);
     }
     return { ok: true, alreadyGone: Boolean(res?.alreadyGone), message: res?.message };

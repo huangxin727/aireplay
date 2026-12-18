@@ -21,7 +21,8 @@ const mobile = /手机|移动端|安卓|iphone|app端/i;
 const outbound = /出库|发药|收费|零售/;
 const inbound = /入库|采购|建档|批次信息|补采|补录/;
 const print = /打印|打不出/;
-const editRequest=/修改|怎么改|如何改|哪里改|在哪改|哪儿改|调整|更改|改一下|改成|填错|输错|录错|写错|录入错|输入错/;
+export const expiryField=/效期|有效日期|到期日|失效日期/;
+const editRequest=/敲错|修改|怎么改|如何改|哪里改|在哪改|哪儿改|调整|更改|改一下|改成|填错|输错|录错|写错|录入错|输入错/;
 const simpleOperation=(text:string)=>!/[\n]|手机|移动端|平板|安卓|苹果|失败|权限|报错|异常|不能|无法|没法|不让|不了|找不到|看不到|不显示|没有|已售|已出库|发药|退货|收费|退费|处方|医保|历史|之前|同步|批量|影响|另外|同时|顺便|还能|能不能|帮我|代办/.test(text);
 export const bindingCheck=(t:string)=>/码上放心|马上放心/.test(t)&&/绑定|绑好|绑上|绑没绑/.test(t)&&
   /如何确认|怎么确认|怎么确定|如何确定|怎么查|如何查|哪里查|在哪查|哪里看|在哪看|怎么知道|怎么看|如何判断|查看|如何看|怎么判断/.test(t)&&
@@ -30,12 +31,27 @@ export const bindingCheck=(t:string)=>/码上放心|马上放心/.test(t)&&/绑�
 // 标题用于定位现有文档，正文校验用于阻止只匹配到标题时生成操作建议。
 export const editTitle='供应商、入库数量、进价、生产日期或有效期入库填错了如何修改？';
 
+function differentAmounts(pair:RegExpMatchArray|null) {
+  return !!pair && pair[2]===pair[4] && Number(pair[1])!==Number(pair[3]);
+}
+
+function quantityMistake(t:string){
+  if(/不是|没错|不对吗|退药|退费|出库|盘点|重复|批次|进价|有效期|拆零/.test(t))return false;
+  return differentAmounts(t.match(/入库单(?:上|的)?数量(?:录|写|填|输)成了?(\d{1,6})(盒|瓶|支|袋|包)[，,。]?(?:其实|实际|应该)(?:只有|是|为)?(\d{1,6})(盒|瓶|支|袋|包)/));
+}
+
+// 只比较同单位的系统数量和实物数量，原单录错和退费未回库需分别处理。
+function stockMismatch(t:string) {
+  if(/入库|发药|收费|退|损耗|报损|追溯|录错|填错|批次|出库|补货|在途|预留|冻结|未同步|没同步|不算|不是|怀疑/.test(t))return false;
+  return differentAmounts(t.match(/(?:系统|库存)(?:系统|库存|上|里|显示|是|有|为){0,5}(\d{1,6})(盒|瓶|支|袋|包)[，,。]?(?:实际|实物|清点|货架上?|架子上|店里)(?:清点|只有|还有|有|是|剩下|只剩|为|数了){0,3}(\d{1,6})(盒|瓶|支|袋|包)/));
+}
+
 export function stockEdit(issue:string){
  const q=issue.replace(/\s/g,'');
- const editing=editRequest.test(q)||/改错|改正|纠正|能改|想改|弄错|有误|不对|错误|改[一]?下|改哪里|改吗|改不了|搞错|打错|记错|填反/.test(q);
+ const editing=quantityMistake(q)||editRequest.test(q)||/改错|改正|纠正|能改|想改|弄错|有误|不对|错误|改[一]?下|改哪里|改吗|改不了|搞错|打错|记错|填反/.test(q);
  if(!editing)return;
  const stock=/入库|采购单/.test(q);
- const field=/效期|有效日期|到期日|生产日期|进价|进货价|采购价|入库数量|进货数量|采购数量/.test(q);
+ const field=expiryField.test(q)||/生产日期|进价|进货价|采购价|入库数量|进货数量|采购数量/.test(q);
  if(!stock&&(!field||/账号|账户|会员|证书|许可证|合同|套餐|系统|服务期|软件|授权/.test(q)))return;
  if(/拆零|最小包装|盘点|档案|零售价|售价|预警|权限|隐藏/.test(q))return;
  if(/撤销|退货|重复入库|冲销|删除|作废/.test(q))return 'unsupported';
@@ -43,8 +59,8 @@ export function stockEdit(issue:string){
 }
 
 export function freshStock(t:string) {
-  if(stockEdit(t))return false;
-  return /新到货|新进货|刚到货|刚到了一批|刚进货|店内增货|补货|又进了|又来货|新到的货|刚进的货|进了一批|来货了|新来了一批|又到了一批/.test(t)
+  if(stockEdit(t)||/新货.{0,8}送来/.test(t)&&/录错|错了|写错|填错|退货|未到|还没|重复|不是|并非|没送/.test(t))return false;
+  return /新到货|新进货|刚到货|刚到了一批|刚进货|新货(?:今天|昨天)?刚?送来|店内增货|补货|又进了|又来货|新到的货|刚进的货|进了一批|来货了|新来了一批|又到了一批/.test(t)
     && /入库|库存|盘点|增加|数量|加到库|加到系统|怎么录|怎么加|怎么入/.test(t)
     && !/并非刚到|不是刚到|不是.{0,5}(进货|入库|补货|到货|增货)|没有.{0,3}(进货|到货|补货)|没进货|没到货|还没到|取消补货/.test(t);
 }
@@ -110,10 +126,12 @@ export const workflows: Workflow[] = [
     id:'采购入库纠错', matches:t=>stockEdit(t)==='edit',
     ask:t=>!/入库|采购单/.test(t)?'老师您好，想确认一下是采购入库单上的信息录错了，还是要修改药品档案呢？':undefined,
     draft:t=>{
-      if(!simpleOperation(t)||!editRequest.test(t)||/零售|销售价|过期|批量|批号|删除|作废|有效期预警|供应商|生产日期|进价|入库前|未入库|保质期|锁定|审核|灰色|不允许/.test(t))return;
-      if(/采购入库单数量填错/.test(t)&&!/效期/.test(t))
+      // “之前有一张”仅描述原单，仍保留已售、权限、审核等限制条件。
+      t=t.replace(/^之前有(?:一张|个|一笔)(?=采购入库单)/,'');
+      if(!simpleOperation(t)||!(editRequest.test(t)||quantityMistake(t))||/零售|销售价|过期|批量|批号|删除|作废|有效期预警|供应商|生产日期|进价|入库前|未入库|保质期|锁定|审核|灰色|不允许/.test(t))return;
+      if(quantityMistake(t)||/采购入库单(?:上|里|的|把|将)*(?:药品|入库)?数量(?:填错|写错|录错|输错)/.test(t)&&!/效期/.test(t))
         return '老师您好，请在【采购入库】打开对应的采购入库单。如果右侧有“修改”按钮，点击后核对并修改入库数量，再保存就可以啦~';
-      if(/效期/.test(t)&&!/数量/.test(t))
+      if(expiryField.test(t)&&!/数量/.test(t))
         return '老师您好，请进入【采购入库】打开对应的采购入库单，将鼠标移到右侧看到“修改”按钮后点击，核对并修改有效期再保存就可以啦~';
     },
     title:editTitle, evidence:/采购入库单.*修改.*保存/,
@@ -131,7 +149,7 @@ export const workflows: Workflow[] = [
     boundary:'说明处方笺/普通处方不打印诊疗项目，如需打印诊疗项目可打印检验检查单、治疗理疗单、病历或收费单。',
   },
   {
-    id:'账实不符盘点',matches:t=>!freshStock(t)&&/库存/.test(t)&&/(?:对不上|账实不符|一直不对|库存不对的?怎么(?:修改|调整)|实际数量不一致)/.test(t)&&!/退费|退药|发药|追溯码|报损|撤销/.test(t),
+    id:'账实不符盘点',matches:t=>!freshStock(t)&&(stockMismatch(t)||/库存/.test(t)&&/(?:对不上|账实不符|一直不对|库存不对的?怎么(?:修改|调整)|实际数量不一致)/.test(t))&&!/退费|退药|发药|追溯码|报损|撤销/.test(t),
     title:'请说明临时盘点的操作方法和适用场景。',evidence:/采购入库记录/,
     draft:t=>!/首次|录入|录进去|导入|补货|退|报错|入库了|失败/.test(t)?'已有库存和实际数量不一致时，先核对药品是否有采购入库记录。有采购入库记录且药品种类不多时，可以用临时盘点核对实际数量。':undefined,
     boundary:'明确区分新到货入库与已有库存账实不符盘点；首次建库或新到货需先采购入库，已有库存差异可通过盘点核对调整，不得把盘点当作退药或撤销手段。',

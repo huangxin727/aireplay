@@ -1,4 +1,5 @@
 import {createHash,randomUUID} from 'node:crypto';
+import { learningSuggestion } from './businessLearning.js';
 import { hints } from './reviewHints.js';
 import fs from 'node:fs/promises';
 import {
@@ -74,12 +75,13 @@ await atomicWrite(path.join(folder,'case-audit.json'),JSON.stringify(audit,null,
  const queue=[...cases,...audit].map(c=>{
   const hint=hints[c.id];
   const title=hint?.evidence?.match(/“([^”]+)”/)?.[1];
-  const exact=title&&docs.find(t=>t.question&&canonical(t.question)===canonical(title));
+  const exact=title?docs.find(t=>t.question&&canonical(t.question)===canonical(title)):undefined;
   const suggested=kb.search(hint?.issue||c.issue,1,0.7)[0]?.item;
   const terms=(hint?.issue||c.issue).match(/零售价|销售价|打印|业绩统计|收费统计|扫码枪|入库|有效期|登录|码上放心|退费|盘点|接诊|追溯码/g)??[];
+  const learning=learningSuggestion(c,hint?.issue||c.issue,kb);
   const item=exact||(!title&&terms.some(term=>suggested?.question?.includes(term))?suggested:undefined);
-  const reference=item?.question?.slice(0,120);
-  const referenceSource=item?.source;
+  const reference=(exact?.question||learning?.title||item?.question)?.slice(0,120);
+  const referenceSource=exact?.source||learning?.source||item?.source;
   const row={id:c.id,status:'approved',...hint};
   let trial='';
   if(!c.unconfirmed&&!c.images&&validCase(row)&&!reviewed.some(d=>d.id==='case-'+c.id)){
@@ -91,8 +93,8 @@ await atomicWrite(path.join(folder,'case-audit.json'),JSON.stringify(audit,null,
   const ready=trial.startsWith('草稿检索预检通过');
   const priority=c.unconfirmed?3:c.images?2:ready?0:1;
   const revision=createHash('sha256').update(JSON.stringify(c)).digest('hex');
-  return {...c,revision,hint,reference,referenceSource,trial,priority};
- }).sort((a,b)=>a.priority-b.priority||b.turns-a.turns);
+  return {...c,revision,hint,reference,referenceSource,trial,priority,learning};
+ }).sort((a,b)=>a.priority-b.priority||Number(b.learning?.stage==='核对章节')-Number(a.learning?.stage==='核对章节')||b.turns-a.turns);
  const data={summary,cases:queue,generated:Date.now()};
  const template=await fs.readFile('src/learning/review.html','utf8');
  await atomicWrite(path.join(folder,'光谱云诊案例复核.html'),renderReview(template,data));

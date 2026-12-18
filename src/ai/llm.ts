@@ -70,6 +70,8 @@ export interface VerifiedReplyOutput {
 }
 
 export interface QueryRewriteInput {
+  businessOptions?: ReturnType<typeof import('../domain/business.js').businessOptions>;
+  currentTurn?: string;
   task?: string;
   userText: string;
   history: ChatMessage[];
@@ -253,7 +255,7 @@ export class AiReplyGenerator implements ReplyGenerator {
       const result = await this.openai.chat.completions.create({
         model: routerModel,
         temperature: 0,
-        max_tokens: 200,
+        max_tokens: input.businessOptions?.length ? 320 : 200,
         ...extraBodyForModel(this.config.baseUrl, routerModel),
         messages: [
           { role: 'system', content: [
@@ -262,12 +264,16 @@ export class AiReplyGenerator implements ReplyGenerator {
             '仅当明确涉及诊疗用药、投诉、新功能需求建议、或必须查询特定客户后台账务/工单进度时才返回 {"action":"handoff"}。询问软件本身“能不能做、怎么删除、怎么操作”的规则问题属于检索问题，应返回 search 而非 handoff。',
             '若缺少会改变解决方法的必要条件，返回 {"action":"ask","missing":"terminal"}。missing 只能选 terminal(终端)、page(操作页面)、status(单据状态)、error(错误提示)、document(单据类型)、action(具体操作目标)。不要问已经提供的信息。',
             '其余返回 {"action":"search","queries":["问题一","问题二"]}，按涉及的不同模块拆成1到3个简短检索问题，保留终端、否定词、操作状态。不要含个人信息。',
+            ...(input.businessOptions?.length ? [
+              '业务流程仅供辨别。先区分本轮目标、已完成步骤和卡点，客服建议不代表客户已操作。本轮纠正优先。若可唯一判断，search 中另附 "business":{"id":"候选操作名","quote":"本轮原话连续片段"}，原话须含操作对象和意图，4到80字。多意图或证据不足省略此字段。不要输出分析过程。',
+              JSON.stringify(input.businessOptions),
+            ] : []),
             CLINIC_SYSTEM_MENU_MAP,
           ].join('\n') },
           { role: 'user', content: JSON.stringify({
             task: input.task,
             recent: input.history.slice(-4).map(m => [m.role, m.content.slice(0, 160)]),
-            current: input.userText, screenshot: input.visionSummary,
+            current: input.currentTurn ?? input.userText, screenshot: input.visionSummary,
           }) },
         ],
       });

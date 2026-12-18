@@ -178,6 +178,8 @@ export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): Se
 
       orchestrator.recordExchange(sessionId, combinedText, decision.replyText, undefined, false, undefined, {
         workflowIds: decision.workflowIds,
+        clarification:decision.source==='clarify',
+        pendingTopics:decision.pendingTopics,
       });
       app.log.info(
         { sessionId, uid, source: decision.source, replyLength: decision.replyText.length },

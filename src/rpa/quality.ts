@@ -8,9 +8,10 @@ import {matchedManual,publicSection,stepIndex} from '../kb/manual.js';
 import type {RpaRuntimeController} from './runtimeState.js';
 import {ReplyOrchestrator} from '../ai/orchestrator.js';
 import {AiReplyGenerator} from '../ai/llm.js';
-import {OpenAiVisionAnalyzer,pages as visionPages,terminals as visionTerminals,type VisionAnalysis} from '../ai/vision.js';
+import {OpenAiVisionAnalyzer,actionLabels,pages as visionPages,terminals as visionTerminals,type VisionAnalysis} from '../ai/vision.js';
 import {InMemorySessionStore,type PendingTopic} from '../store/memoryStore.js';
 import type {LongEvalReport} from '../evaluation/longDialogMetrics.js';
+import {businessCatalog,businessNodes,classifyBusiness} from '../domain/business.js';
 import {getAllWorkflows,workflows,workflowHit,planWorkflow} from '../domain/workflows.js';
 import {compilePlaybook,loadPlaybooks,savePlaybook,validatePlaybook,type SopPlaybookRecord} from '../domain/sopPlaybooks.js';
 import {reviewKey,type Exchange,loadCorrections,saveCorrection,type Correction} from '../kb/corrections.js';
@@ -266,13 +267,23 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
         item.resolved=!(item.second&&!item.context)&&enabledKeys.has(reviewKey(item.question,item.context));
       }
     }
-    let longEval: LongEvalReport | undefined;
-    try {
-      longEval = JSON.parse(await fs.readFile('drafts/long-eval-run.json', 'utf8')) as LongEvalReport;
-    } catch { /* 尚未执行长对话评测 */ }
+    const readReport = async (file:string):Promise<LongEvalReport|undefined> => {
+      try { return JSON.parse(await fs.readFile(file,'utf8')); }
+      catch { return undefined; }
+    };
+    const [latest,offline] = await Promise.all([
+      readReport('drafts/long-eval-run.json'),readReport('drafts/long-eval-offline-run.json'),
+    ]);
+    const longEval = latest && !latest.offline ? latest : offline ?? latest;
+    const offlineEval = longEval && !longEval.offline ? offline : undefined;
     const handoffClusters=clusterHandoffs(handoffItems);
     const dailyMetrics=runtime.getDailyMetricsSummary(7);
-    return {correctionVersion:3,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,replay,longEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,rules,playbooks,corrections};
+    const examples=index?.listItems().filter(i=>i.type==='reviewed').map(i=>classifyBusiness(i.question)?.id)??[];
+    const business=businessCatalog.map(node=>{
+      const rule=rules.find(r=>r.id===node.id);
+      return {...node,title:rule?.title,ready:!!rule?.ready,examples:examples.filter(id=>id===node.id).length};
+    });
+    return {correctionVersion:3,business,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,rules,playbooks,corrections};
   });
   type SimulationTurn = {
     question: string;
@@ -287,6 +298,9 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     if (!v || typeof v !== 'object') return false;
     const obj = v as Record<string, unknown>;
     return (
+      (obj.visibleActions === undefined || (Array.isArray(obj.visibleActions) && obj.visibleActions.length<=actionLabels.length &&
+        obj.visibleActions.every(a=>(actionLabels as readonly string[]).includes(a)))) &&
+      [obj.state,obj.focus,obj.difference].every(v=>v===undefined || (typeof v==='string' && v.length<=300)) &&
       typeof obj.module === 'string' &&
       obj.module.length <= 40 &&
       typeof obj.errorText === 'string' &&
@@ -300,12 +314,22 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
   app.post<{Body:{text?:string;images?:string[];turns?:SimulationTurn[];previous?:string;reply?:string;clarification?:boolean;mockVision?:VisionAnalysis}}>('/quality/test',{bodyLimit:5*1024*1024},async(req,reply)=>{
     const {text='',images=[],turns=[],previous='',reply:prior='',clarification=false,mockVision}=req.body??{};
     const known = new Set(getAllWorkflows().map(w=>w.id));
+    const isTopic = (t:PendingTopic) => t && typeof t.query==='string' && t.query.length<=500 &&
+      typeof t.goal==='string' && t.goal.length<=160 &&
+      (t.reply===undefined || typeof t.reply==='string' && t.reply.length<=1000) &&
+      (t.active===undefined || typeof t.active==='boolean') &&
+      (t.workflowId===undefined || known.has(t.workflowId)) &&
+      ['clarifying','answered','handoff','resolved'].includes(t.status) &&
+      (t.recent===undefined || Array.isArray(t.recent) && t.recent.length<=3 && t.recent.every(h=>
+        h && typeof h.question==='string' && h.question.length<=2000 && typeof h.answer==='string' && h.answer.length<=4000 &&
+        (h.vision===undefined || isValidVision(h.vision))));
     if (!Array.isArray(turns) || turns.length > 20 || turns.some(t =>
       !t || typeof t.question !== 'string' || !t.question.trim() || t.question.length > 2000 ||
       typeof t.answer !== 'string' || !t.answer.trim() || t.answer.length > 4000 ||
       typeof t.clarification !== 'boolean' || (t.workflowIds !== undefined && (
         !Array.isArray(t.workflowIds) || t.workflowIds.length > 10 || t.workflowIds.some(id=>!known.has(id))
       )) ||
+      (t.pendingTopics !== undefined && (!Array.isArray(t.pendingTopics) || t.pendingTopics.length>3 || !t.pendingTopics.every(isTopic))) ||
       (t.vision !== undefined && !isValidVision(t.vision))
     )) return reply.code(400).send({error:'模拟历史最多 20 轮，请检查每轮的客户问题、回复、视觉数据与流程'});
     if(mockVision !== undefined && !isValidVision(mockVision)) return reply.code(400).send({error:'模拟视觉诊断数据格式不正确'});
@@ -317,7 +341,9 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     const index=runtime.getKbRetriever();
     const effectiveVision = mockVision ? { async analyze() { return mockVision; } } : vision;
     const effectiveImages = images.length ? images : mockVision ? ['data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0ioAAAAASUVORK5CYII='] : [];
+    const ranked=new Set<string>();
     const bot=new ReplyOrchestrator({
+      onBusinessRanked:id=>ranked.add(id),
       config: mockVision ? { ...config, vision: { ...config.vision, enabled: true } } : config,
       store,
       replyGenerator:generator,
@@ -357,6 +383,8 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     const replyPreviews=d.action==='reply'?d.replyImages?.flatMap(file=>previews.get(file)??[]):undefined;
     return {
       manual,
+      business:businessNodes([...new Set([...(d.action==='reply'?d.workflowIds??[]:[]),...ranked])])
+        .map(n=>({id:n.id,domain:n.domain,distinguish:n.distinguish,via:ranked.has(n.id)?'模型辅助检索':'业务规则'})),
       replyPreviews,
       recordedWorkflows:d.action==='reply'?d.workflowIds:undefined,
       pendingTopics:d.action==='reply'?d.pendingTopics:undefined,

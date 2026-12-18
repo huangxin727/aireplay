@@ -8,6 +8,7 @@ import type {KnowledgeItem} from '../kb/loader.js';
 import {unsafe,type Candidate} from './cases.js';
 import {hints} from './reviewHints.js';
 import {atomicWrite} from './queue.js';
+import {learningSuggestion} from './businessLearning.js';
 import {conflicts} from './conflicts.js';
 
 function resolveStudyModelConfig() {
@@ -88,7 +89,11 @@ export function studyIndex(items:KnowledgeItem[],folder:string){
   const hint=hints[c.id];
   const exact=hint?.evidence?.match(/“([^”]+)”/)?.[1];
   const found=exact?docs.find(d=>d.question===exact):undefined;
-  const hits=kb.search(hint?.issue||c.issue,4,0.5).map(h=>h.item);
+  const issue=hint?.issue||c.issue;
+  const learning=learningSuggestion(c,issue,kb);
+  const primary=learning?.title && docs.find(d=>d.source===learning.source && d.question===learning.title);
+  const hits=kb.search(issue,4,0.5).map(h=>h.item);
+  if(primary)hits.unshift(primary);
   const sources:Source[]=[];
   for(const d of new Set(found?[found,...hits]:hits)){
    const body=(d.answer||d.content).replace(/https?:\/\/\S+/g,'').slice(0,540);

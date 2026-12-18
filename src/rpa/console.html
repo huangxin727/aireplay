@@ -953,7 +953,7 @@
             <div class="kpi-top">
               <span class="kpi-label">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-                解决率
+                今日客户确认解决率
               </span>
             </div>
             <div class="kpi-mid"><div class="kpi-val" id="resolveRate">—</div></div>
@@ -2408,9 +2408,9 @@
 
       const q = data.quality || { answer: 0, clarify: 0, handoff: 0, totalMs: 0 };
       const totalDecisions = (q.answer || 0) + (q.clarify || 0) + (q.handoff || 0);
-      document.getElementById('resolveRate').textContent = totalDecisions > 0
-        ? (((q.answer + q.clarify) / totalDecisions) * 100).toFixed(1) + '%'
-        : '—';
+      const resolveRate = document.getElementById('resolveRate');
+      resolveRate.textContent = q.resolutionRate == null ? '—' : q.resolutionRate + '%';
+      resolveRate.title = '今日首次发出回复的问题中，客户明确确认解决 '+(q.confirmed||0)+' / '+(q.served||0)+'。未发送的演练草稿不计入。';
       document.getElementById('avgLatency').textContent = totalDecisions > 0
         ? (q.totalMs / totalDecisions / 1000).toFixed(1) + ' s'
         : '—';

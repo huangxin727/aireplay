@@ -27,16 +27,20 @@ export interface VisualEvidence {
 }
 
 export interface PendingTopic {
-  /** 仅保存受控业务词摘要，不存客户隐私原文 */
+  /** 原始显示顺序保持不变，原文和最近补充只在内存中使用。 */
   goal: string;
-  /** 该子问题的简短无隐私提问（仅用于单会话挂起衔接，15 分钟 TTL 内自动销毁） */
   query: string;
+  reply?: string;
+  active?: boolean;
+  recent?: Array<{question:string; answer:string; vision?:import('../ai/vision.js').VisionAnalysis}>;
   workflowId?: string;
-  status: 'clarifying' | 'answered' | 'handoff';
+  status: 'clarifying' | 'answered' | 'handoff' | 'resolved';
 }
 
 export interface SessionDiagnosisState {
   startedAt?: number;
+  /** 仅记录七鱼已确认发送的问题，按首次发送日期归属。 */
+  outcome?: { date:string; sent:number; confirmed:boolean; lastClarified:boolean; answered:boolean };
   turn?: number;
   /** 仅保留业务词，不在滚动窗口外保存客户原话。 */
   goal?: string;
@@ -53,7 +57,7 @@ export interface SessionDiagnosisState {
   errorText?: string;
   /** 最近 3 轮受控视觉证据快照（仅界面白名单事实，不含原图和隐私） */
   visualTrail?: VisualEvidence[];
-  /** 复合多问题拆解后挂起的待跟进子主题（最多 2 项） */
+  /** 复合问题按原顺序保留已答、待补充和待核实项（最多 3 项） */
   pendingTopics?: PendingTopic[];
   /** 最近一次命中的业务流程 ID（用于正常回答后继续追问时继承上下文） */
   workflowId?: string;

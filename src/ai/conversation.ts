@@ -49,7 +49,7 @@ export function customerFacts(text: string): Partial<SessionDiagnosisState> {
   for (const part of text.split(/[，,。\n；;]/)) {
     if (/如果|假如|是不是|能不能|可能|吗|[?？]|并非|不是|别人的/.test(part)) continue;
     const status = !/未显示|没显示|不显示|没有显示/.test(part) &&
-      part.match(/(?:单据|入库单|状态|显示)(?:上|显示|为|是|：|\s)*(已完成|已审核|未审核|已入库)/)?.[1];
+      part.match(/(?:单据|入库单|状态|显示)(?:上|显示|为|的是|是|：|\s)*(已完成|已审核|未审核|已入库)/)?.[1];
     if (status === '已完成' || status === '已审核' || status === '未审核' || status === '已入库') facts.orderStatus = status;
     const role = part.match(/(?:我(?:这边|现在)?(?:用的?)?是|当前是|用的是|^)(店员|管理员|医生)(?:账号|帐号|账户)/)?.[1];
     if (role === '店员' || role === '管理员' || role === '医生') facts.account = role;

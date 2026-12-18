@@ -80,7 +80,6 @@ export class QiyuWorkbenchRpa {
     }
   >();
   private sidebarInitialized = false;
-  private consecutiveEmptySidebarPolls = 0;
   /** 自动登录冷却与次数控制（防止出现验证码时反复点击） */
   private lastAutoLoginAt = 0;
   private autoLoginAttempts = 0;
@@ -957,6 +956,11 @@ export class QiyuWorkbenchRpa {
     if (!sessionId) return false;
     const sessionTitle = await this.readActiveSessionTitle(frame, sessionId);
 
+    if (await this.hasTransferNotice(frame, sessionId)) {
+      this.archiveExternalTransferredSession(sessionId, sessionTitle);
+      return false;
+    }
+
     // 读取当前会话的访客消息（含文本和图片截图）与真实客服消息（自动过滤七鱼系统提示）
     const visitorMsgs = await this.readVisitorMessages(frame);
     if (visitorMsgs.length === 0) return false;
@@ -1094,7 +1098,12 @@ export class QiyuWorkbenchRpa {
     const combinedText = turn.text;
     const cleanText = stripLeadingMention(combinedText);
     const history = this.deps.store.getHistory(sessionId);
-    const pending = Boolean(this.deps.store.getClarificationCount?.(sessionId)) && !startsNewTask(history, cleanText);
+    const diagnosis = this.deps.store.getDiagnosisState?.(sessionId);
+    const evidence = diagnosis?.visualTrail?.at(-1);
+    // 已识别页面的旧图不能作为本轮新截图再次判断“连续两次报错”。
+    const pending = Boolean(this.deps.store.getClarificationCount?.(sessionId)) &&
+      !startsNewTask(history, cleanText) && !diagnosis?.pendingTopics?.length &&
+      !evidence?.page && !evidence?.errorText;
     const rawImageUrls = resolveTurnImages(turn, history.at(-2), pending);
     const displayVisitorText =
       cleanText && rawImageUrls.length > 0
@@ -1193,6 +1202,7 @@ export class QiyuWorkbenchRpa {
 
     if (decision.action === 'silent') {
       if(decision.resolved){
+        this.deps.runtime.recordCustomerConfirmation(sessionId,cleanText);
         this.deps.store.clearTask(sessionId);
         this.deps.runtime.clearPendingDraft(sessionId);
         this.pendingDraftMeta.delete(sessionId);
@@ -1300,6 +1310,7 @@ export class QiyuWorkbenchRpa {
         : decision.replyText,
       decision.source,
       diagnosisText,
+      decision.replyImages?.length ?? 0, imageCount,
     );
     return true;
   }
@@ -1556,6 +1567,7 @@ export class QiyuWorkbenchRpa {
       return { ok: false, error: '演练模式已跳过自动转接' };
     }
 
+    let submitted = false;
     try {
       // 1. 精准定位「会话转接 / 转接」按钮（遍历叶子节点按最小面积优先，避免 has-text 命中外层大 div 容器；不限制顶部/底部高度以兼容顶栏和输入工具栏）
       const framesToSearch = Array.from(new Set([frame, frame.page().mainFrame()]));
@@ -1571,25 +1583,6 @@ export class QiyuWorkbenchRpa {
             );
             let best: { x: number; y: number; label: string; tier: number; area: number } | null = null;
 
-            const consider = (el: Element, tier: number, label: string) => {
-              if (el.closest('.msg, .msg-bubble, [class*="msg-list"], [class*="message-list"]')) return;
-              const r = el.getBoundingClientRect();
-              if (r.width < 12 || r.height < 12 || r.width > 200 || r.height > 72) return;
-              if (r.left < 180 || r.top < 0 || r.bottom > window.innerHeight) return;
-              const style = window.getComputedStyle(el);
-              if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return;
-              const area = r.width * r.height;
-              if (!best || tier < best.tier || (tier === best.tier && area < best.area)) {
-                best = {
-                  x: Math.round(r.left + r.width / 2),
-                  y: Math.round(r.top + r.height / 2),
-                  label,
-                  tier,
-                  area,
-                };
-              }
-            };
-
             for (const el of nodes) {
               const rawText = ((el as HTMLElement).innerText || '').trim().replace(/\s+/g, '');
               const title = (
@@ -1600,14 +1593,27 @@ export class QiyuWorkbenchRpa {
               ).trim();
               const cls = typeof el.className === 'string' ? el.className : '';
 
-              if (rawText === '会话转接' || rawText === '转接会话' || /^transfer$/i.test(rawText)) {
-                consider(el, 1, rawText);
-              } else if (/会话转接|转接会话|转接|transfer/i.test(title)) {
-                consider(el, 2, title);
-              } else if (rawText === '转接') {
-                consider(el, 3, rawText);
-              } else if (/transfer/i.test(cls) && rawText.length <= 10) {
-                consider(el, 4, rawText || cls.slice(0, 24));
+              // 在浏览器内直接筛选，避免开发模式编译器给内嵌函数注入 Node 运行时辅助代码。
+              const tier = /^(会话转接|转接会话|transfer)$/i.test(rawText) ? 1 :
+                /转接|transfer/i.test(title) ? 2 : rawText === '转接' ? 3 :
+                /transfer/i.test(cls) && rawText.length <= 10 ? 4 : 0;
+              if (!tier) continue;
+              const label = tier === 2 ? title : rawText || cls.slice(0,24);
+              if (el.closest('.msg, .msg-bubble, [class*="msg-list"], [class*="message-list"]')) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width < 12 || r.height < 12 || r.width > 200 || r.height > 72) continue;
+              if (r.left < 180 || r.top < 0 || r.bottom > window.innerHeight) continue;
+              const style = window.getComputedStyle(el);
+              if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+              const area = r.width * r.height;
+              if (!best || tier < best.tier || (tier === best.tier && area < best.area)) {
+                best = {
+                  x: Math.round(r.left + r.width / 2),
+                  y: Math.round(r.top + r.height / 2),
+                  label,
+                  tier,
+                  area,
+                };
               }
             }
             return best as TransferHit | null;
@@ -1746,15 +1752,33 @@ export class QiyuWorkbenchRpa {
         .locator('button.ant-btn-primary, button:has-text("确定"), button:has-text("确认"), button:has-text("转接")')
         .last();
       if ((await confirmBtn.count()) > 0 && (await confirmBtn.isVisible().catch(() => false))) {
+        const toastFrames = Array.from(new Set([transferFrame, frame.page().mainFrame()]));
+        const toastVisible = async () => (await Promise.all(toastFrames.map(f=>this.hasTransferToast(f)))).some(Boolean);
+        const staleToast = await toastVisible();
+        if (sessionId === 'active-session' || await this.readActiveSessionId(frame.page(),frame) !== sessionId)
+          return {ok:false,error:'当前会话已变化或无法确认，已取消转接'};
+        if (await this.hasTransferNotice(frame,sessionId)) {
+          this.archiveExternalTransferredSession(sessionId,sessionTitle);
+          return {ok:true};
+        }
         await confirmBtn.click();
-        await frame.waitForTimeout(600);
-        // 标记为已转接移出，清理旧指纹与左侧行快照，避免影响该客户后续新进线会话
-        this.transferredSessionIds.add(sessionId);
-        this.lastVisitorFingerprint.delete(sessionId);
-        this.lastStaffMessageCount.delete(sessionId);
-        this.sessionBaselineAt.delete(sessionId);
-        this.sidebarRowSnapshots.delete(sessionTitle);
-        this.deps.runtime.markSessionTransferred(sessionId, matchedName, sessionTitle);
+        submitted = true;
+        let confirmed = false;
+        for(let i=0;i<15;i++){
+          await frame.page().waitForTimeout(200);
+          if (await this.hasTransferNotice(frame,sessionId) ||
+              (!staleToast && await toastVisible() && await this.readActiveSessionId(frame.page(),frame)===sessionId)) {
+            confirmed = true;
+            break;
+          }
+        }
+        if (!confirmed) {
+          const error = '已提交转接，但未收到七鱼成功提示。请在七鱼核实，暂勿重复转接。';
+          this.deps.runtime.setSessionTakeover(sessionId,true,error);
+          this.deps.runtime.addLog('warn',error,sessionId);
+          return {ok:false,error};
+        }
+        this.archiveExternalTransferredSession(sessionId,sessionTitle,matchedName);
         this.deps.runtime.addLog(
           'info',
           `已将滞留/未命中会话 [${sessionTitle}] 转接至「${matchedName}」`,
@@ -1768,6 +1792,12 @@ export class QiyuWorkbenchRpa {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (submitted) {
+        const error='已提交转接，七鱼回执读取失败，请在七鱼核实转接状态。';
+        this.deps.runtime.setSessionTakeover(sessionId,true,error);
+        this.deps.runtime.addLog('warn',error,sessionId);
+        return {ok:false,error};
+      }
       this.deps.runtime.addLog('error', `转接会话 [${sessionTitle}] 失败: ${msg}`, sessionId);
       return { ok: false, error: msg };
     }
@@ -2051,7 +2081,6 @@ export class QiyuWorkbenchRpa {
       this.attachedChatAt = 0;
       this.hadNoActiveChat = false;
       this.sidebarInitialized = false;
-      this.consecutiveEmptySidebarPolls = 0;
       this.sidebarRowSnapshots.clear();
       this.deps.runtime.updateAgentStatus('offline', '已退出七鱼(自动登录已关)');
       this.deps.runtime.addLog(
@@ -2102,11 +2131,12 @@ export class QiyuWorkbenchRpa {
         savedTitle,
       );
       if (!switched) {
-        this.archiveExternalTransferredSession(sessionId, savedTitle);
-        const message = `会话 [${savedTitle}] 已不在七鱼当前列表中（已在七鱼端转接或结束），已自动归入「已转接」`;
-        this.deps.runtime.addLog('info', message, sessionId);
-        return { ok: true, alreadyGone: true, message };
+        const error = '未能定位目标会话，无法确认是否已转接或结束。请核对七鱼会话列表后重试。';
+        this.deps.runtime.addLog('warn',error,sessionId);
+        return { ok:false, error };
       }
+      // 切换后原来的 iframe 可能已经被替换。
+      chat = await this.resolveChatFrame(page);
       for (let i = 0; i < 8 && !chat; i += 1) {
         chat = await this.resolveChatFrame(page);
         if (!chat) await page.waitForTimeout(200);
@@ -2115,20 +2145,44 @@ export class QiyuWorkbenchRpa {
         return { ok: false, error: '切入会话后未检测到聊天窗口，请确认七鱼处于在线会话页' };
       }
       const title = await this.readActiveSessionTitle(chat.frame, savedTitle);
+      if (await this.hasTransferNotice(chat.frame, sessionId)) {
+        this.archiveExternalTransferredSession(sessionId,title);
+        return {ok:true,alreadyGone:true,message:'七鱼已明确提示转接成功，已归入「已转接」'};
+      }
       return await this.transferSessionToGroup(chat.frame, sessionId, title, true);
     } finally {
       this.processingLock = false;
     }
   }
 
-  private archiveExternalTransferredSession(sessionId: string, sessionTitle: string): void {
+  /** 仅接受目标会话末尾的系统通知。客户及坐席自己输入的同名文本不作凭证。 */
+  private async hasTransferNotice(frame: Frame, sessionId: string): Promise<boolean> {
+    if (!sessionId || sessionId === 'active-session') return false;
+    const confirmed = await frame.evaluate(() => {
+      const last = Array.from(document.querySelectorAll('.msg, .msg-system, .msg-notice'))
+        .filter(el=>el.getClientRects().length).at(-1);
+      if (!last || last.closest('.msg-left, .msg-right, .msg-bubble')) return false;
+      return /^(转接成功|已转接给.+)$/.test((last as HTMLElement).innerText.trim());
+    }).catch(()=>false);
+    return confirmed && await this.readActiveSessionId(frame.page(),frame) === sessionId;
+  }
+
+  private async hasTransferToast(frame: Frame) {
+    return frame.evaluate(() =>
+      Array.from(document.querySelectorAll('.ant-message-success, .ant-notification-notice-success, [role="alert"], [role="status"]'))
+        .some(el => !el.closest('.msg, .msg-bubble') && el.getClientRects().length &&
+          /^(?:会话已?转接成功|转接成功|已成功转接给.+)[！!。]?$/.test((el as HTMLElement).innerText.trim()))
+    ).catch(()=>false);
+  }
+
+  private archiveExternalTransferredSession(sessionId: string, sessionTitle: string, group = '七鱼已确认转接'): void {
     this.transferredSessionIds.add(sessionId);
     this.lastVisitorFingerprint.delete(sessionId);
     this.lastStaffMessageCount.delete(sessionId);
     this.sessionBaselineAt.delete(sessionId);
     this.sidebarRowSnapshots.delete(sessionTitle);
     this.pendingDraftMeta.delete(sessionId);
-    this.deps.runtime.markSessionTransferred(sessionId, '已在七鱼端转接/结束', sessionTitle);
+    this.deps.runtime.markSessionTransferred(sessionId, group, sessionTitle);
   }
 
   /**
@@ -2320,6 +2374,7 @@ export class QiyuWorkbenchRpa {
           : finalText,
         draft ? `${draft.source} · 人工确认发送` : '控制台手动发送',
         draft?.diagnosis ?? session.diagnosis,
+        draft.replyImages?.length ?? 0, imageCount,
       );
       this.deps.runtime.addLog(
         'info',
@@ -2472,27 +2527,9 @@ export class QiyuWorkbenchRpa {
     if (sidebarRows.length === 0) {
       // 初始工作台为空（0 个会话）时，立刻标记侧边栏已完成初始化，确保后续第一位新进线客户不会被误当历史基线跳过
       this.sidebarInitialized = true;
-      if (noActiveChat) {
-        this.consecutiveEmptySidebarPolls += 1;
-        // 连续 2 次巡检确认七鱼左侧会话栏和右侧聊天区均为空：将在七鱼端手动转接/结束的残留会话自动归入「已转接」
-        if (this.consecutiveEmptySidebarPolls >= 2) {
-          const activeList = this.deps.runtime.querySessions({ status: 'active', page: 1, pageSize: 50 }).items;
-          const now = Date.now();
-          for (const s of activeList) {
-            if (now - s.updatedAt >= 10_000) {
-              this.archiveExternalTransferredSession(s.sessionId, s.title);
-              this.deps.runtime.addLog(
-                'info',
-                `检测到七鱼会话列表已清空，已将残留会话 [${s.title}] 自动归入「已转接」`,
-                s.sessionId,
-              );
-            }
-          }
-        }
-      }
+      // 侧栏可能尚未渲染或不在可视区域，空列表不能证明任何一位客户已离开。
       return false;
     }
-    this.consecutiveEmptySidebarPolls = 0;
 
     // 首次扫描左侧栏：仅在刚进入在线页的前 15 秒且右侧非空窗期时记录基线，避免把启动前旧会话全点一遍
     const isStartupSidebarBaseline =
@@ -2716,12 +2753,9 @@ export class QiyuWorkbenchRpa {
           return txt.length > 0 && !sysNoticeRe.test(txt);
         });
         const lastStaff = rightMsgs.at(-1);
-        const idOf = (node: Element) => node.closest('[data-msg-id],[data-message-id],[data-msgid]');
-        const messageId = (node: Element) => {
-          const item = idOf(node);
-          return item?.getAttribute('data-msg-id') || item?.getAttribute('data-message-id') || item?.getAttribute('data-msgid') || undefined;
-        };
-        const staffAnchor = lastStaff && (messageId(lastStaff) || lastStaff.textContent?.trim().slice(-200));
+        const selector = '[data-msg-id],[data-message-id],[data-msgid]';
+        const staff = lastStaff?.closest<HTMLElement>(selector)?.dataset;
+        const staffAnchor = staff?.msgId || staff?.messageId || staff?.msgid || lastStaff?.textContent?.trim().slice(-200);
         return els
           .map((el) => {
             const imgs = Array.from(el.querySelectorAll('img'))
@@ -2737,7 +2771,9 @@ export class QiyuWorkbenchRpa {
             clone.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
             const text = (clone.innerText || clone.textContent || '').trim();
             const afterStaff = !lastStaff || Boolean(lastStaff.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
-            return { text, imageUrls: imgs, afterStaff, messageId:messageId(el), staffAnchor };
+            const item = el.closest<HTMLElement>(selector)?.dataset;
+            const messageId = item?.msgId || item?.messageId || item?.msgid;
+            return { text, imageUrls: imgs, afterStaff, messageId, staffAnchor };
           })
           .filter((item) => item.text.length > 0 || item.imageUrls.length > 0);
       });

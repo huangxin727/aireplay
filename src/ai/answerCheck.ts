@@ -34,7 +34,7 @@ export function checkAnswer(answer:string,sources:string[],rules:string[]): stri
   const plain=answer.normalize('NFKC').replace(/\s/g,'');
   const docs=sources.map(s=>s.normalize('NFKC').replace(/\s/g,''));
   if(/(?:我|这边|我们).{0,8}远程(?:操作|协助|示范|处理)|需要.{0,5}远程示范|\[资料中的链接\]/.test(plain))return '包含未提供的服务或链接占位符';
-  if (!plain || /NEED_HANDOFF|系统提示词|参考资料开始|【业务核对要求】|\[资料\d|资料中提到|根据参考资料/.test(plain)) return '回复为空或包含内部标记';
+  if (!plain || /NEED_HANDOFF|系统提示词|参考资料开始|【业务辨别提示】|【业务核对要求】|\[资料\d|资料中提到|根据参考资料/.test(plain)) return '回复为空或包含内部标记';
   if (/请.{0,8}(提供|发给我|告诉我|发送).{0,10}(密码|验证码|身份证号)|已为您(修改|退费|删除|处理)|保证.{0,6}(成功|通过)/.test(plain)) return '索取敏感信息或作出未经核实的承诺';
   if(rules.includes('码上放心绑定核对')&&/(说明|证明|表示|意味着|代表|确定|就是|肯定|您已|已经)(?:已|已经|未|没有|没能)?绑定(?:成功|失败)?/.test(plain))
     return '发货单不能证明绑定状态';

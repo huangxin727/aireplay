@@ -691,7 +691,7 @@ test('每日质量指标持久化到 metrics-daily.json，重启后恢复当日�
   assert.equal(snap.quality.handoff, 1);
   assert.equal(snap.dailyMetrics.summary7d.total, 3);
   assert.equal(snap.dailyMetrics.summary7d.transferred, 1);
-  assert.equal(snap.dailyMetrics.summary7d.resolutionRate, 66.7);
+  assert.equal(snap.dailyMetrics.summary7d.resolutionRate, null);
   assert.equal(snap.dailyMetrics.summary7d.topHandoffReasons[0]?.category, '单据状态与权限核实');
 
   const app = await startConsoleServer(r2, 0, '127.0.0.1');
@@ -703,7 +703,7 @@ test('每日质量指标持久化到 metrics-daily.json，重启后恢复当日�
   assert.equal(qRes.json().dailyMetrics.summary7d.total, 3);
 });
 
-test('已在七鱼端手动转接或结束的会话点击转接时自动归入「已转接」列表', async () => {
+test('无法切换或侧栏不可见时不假报成功，目标会话有转接凭证才归档', async () => {
   const { QiyuWorkbenchRpa } = await import('../src/rpa/qiyuWorkbenchRpa.js');
   const cfg = loadConfig();
   cfg.kb.vectorEnabled = false;
@@ -718,12 +718,75 @@ test('已在七鱼端手动转接或结束的会话点击转接时自动归入�
     activateSessionInSidebar: async () => false,
   });
 
+  const failed = await rpa.triggerTransferCurrentSession('session-ext-1');
+  assert.equal(failed.ok,false);
+  assert.equal(runtime.getSessionDetail('session-ext-1')?.status,'ai');
+  assert.equal(store.isHumanTakeover('session-ext-1'),false);
+  Object.assign(rpa,{
+    resolveChatFrame:async()=>({frame:{}}),
+    activateSessionInSidebar:async()=>true,
+    readActiveSessionTitle:async()=>'测试',
+    hasTransferNotice:async()=>true,
+  });
   const res = await rpa.triggerTransferCurrentSession('session-ext-1');
   assert.equal(res.ok, true);
   assert.equal(res.alreadyGone, true);
-  assert.match(res.message || '', /已自动归入「已转接」/);
+  assert.match(res.message || '', /已归入「已转接」/);
 
   const detail = runtime.getSessionDetail('session-ext-1');
   assert.equal(detail?.status, 'transferred');
-  assert.equal(detail?.transferredTo, '已在七鱼端转接/结束');
+  assert.equal(detail?.transferredTo, '七鱼已确认转接');
+});
+
+test('客户确认解决按实际回复问题计数，追问、看页面和演练决策不算已解决',async t=>{
+  const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'outcome-'));
+  t.after(()=>fs.rm(tmp,{recursive:true,force:true}));
+  const cfg=loadConfig();cfg.console.metricsFile=path.join(tmp,'metrics.json');
+  await fs.writeFile(cfg.console.metricsFile,JSON.stringify({days:[{date:'2019-11-01',answer:100}]}));
+  const store=new InMemorySessionStore();
+  const runtime=new RpaRuntimeController(cfg,store);
+  for(let i=0;i<5;i++)runtime.recordDecision('clarify',20);
+  const summary=()=>runtime.getDailyMetricsSummary(7).summary7d;
+  assert.equal(summary().total,5);
+  assert.equal(summary().resolutionRate,null);
+  for(const id of ['a','b','c'])store.mergeDiagnosisState(id,{turn:1});
+  runtime.recordReply('a','测试','问题','回复','kb_rag_llm',undefined,2,1);
+  runtime.recordCustomerConfirmation('a','我先看看');
+  runtime.recordCustomerConfirmation('a','找到了');
+  assert.equal(summary().resolutionRate,0);
+  runtime.recordCustomerConfirmation('a','好了，谢谢');
+  runtime.recordCustomerConfirmation('a','解决了');
+  runtime.recordReply('b','测试','问题','追问','clarify');
+  runtime.recordReply('b','测试','补充','追问','clarify · 人工确认发送');
+  runtime.recordCustomerConfirmation('b','解决了');
+  runtime.recordReply('c','测试','问题','追问','clarify');
+  runtime.recordReply('c','测试','补充','回复','kb_rag_llm');
+  runtime.recordCustomerConfirmation('c','解决了');
+  runtime.flushMetricsNow();
+  const reopened=new RpaRuntimeController(cfg,new InMemorySessionStore());
+  const s=reopened.getDailyMetricsSummary(7).summary7d;
+  assert.equal(s.served,3);
+  assert.equal(s.confirmed,2);
+  assert.equal(s.resolutionRate,66.7);
+  assert.equal(s.firstResolutionRate,33.3);
+  assert.equal(s.imageDeliveryRate,50);
+  assert.equal(s.continuedClarificationRate,33.3);
+});
+
+test('实际读取侧栏抛错时不误转接，不清草稿，不累计已转接次数',async()=>{
+  const {QiyuWorkbenchRpa}=await import('../src/rpa/qiyuWorkbenchRpa.js');
+  const cfg=loadConfig();cfg.console.metricsFile='';
+  const store=new InMemorySessionStore(),runtime=new RpaRuntimeController(cfg,store);
+  const id='session-100';
+  runtime.recordPendingDraft(id,'测试',{text:'原有草稿',createdAt:1,visitorText:'客户',source:'clarify'});
+  const rpa=new QiyuWorkbenchRpa({config:cfg,store,runtime} as any);
+  Object.assign(rpa,{
+    resolveWorkbenchPage:()=>({url:()=>'https://example.invalid/chat/?id=200'}),
+    resolveChatFrame:async()=>({frame:{evaluate:async()=>{throw Error('模拟侧栏未加载')}}})
+  });
+  const res=await rpa.triggerTransferCurrentSession(id);
+  assert.equal(res.ok,false);
+  assert.equal(runtime.getSessionDetail(id)?.pendingDraft?.text,'原有草稿');
+  assert.equal(runtime.getDailyMetricsSummary().summary7d.transferred,0);
+  assert.equal(store.isHumanTakeover(id),false);
 });

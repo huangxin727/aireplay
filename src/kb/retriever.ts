@@ -103,13 +103,13 @@ export class KnowledgeBaseRetriever {
 
   private readonly caseIndex?: KnowledgeBaseRetriever;
 
-  searchCases(query: string, minScore: number): KnowledgeHit[] {
-    return this.caseIndex?.search(query, 1, Math.max(0.7, minScore)) ?? [];
+  searchCases(query: string, minScore: number, limit = 1): KnowledgeHit[] {
+    return this.caseIndex?.search(query, limit, Math.max(0.7, minScore)) ?? [];
   }
 
-  async searchCasesAsync(query: string, minScore: number): Promise<KnowledgeHit[]> {
+  async searchCasesAsync(query: string, minScore: number, limit = 1): Promise<KnowledgeHit[]> {
     if (!this.caseIndex || this.caseIndex.size === 0) return [];
-    return this.caseIndex.searchAsync(query, 1, Math.max(0.68, minScore));
+    return this.caseIndex.searchAsync(query, limit, Math.max(0.68, minScore));
   }
 
   readonly manual:ManualSection[];
