@@ -311,7 +311,8 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       const rule=rules.find(r=>r.id===node.id);
       return {...node,title:rule?.title,ready:!!rule?.ready,examples:examples.filter(id=>id===node.id).length};
     });
-    return {correctionVersion:3,business,evaluation,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,rules,playbooks,corrections};
+    const handoffLearnings=runtime.listHandoffLearnings();
+    return {correctionVersion:3,business,evaluation,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,handoffLearnings,rules,playbooks,corrections};
   });
   type SimulationTurn = {
     question: string;
@@ -470,5 +471,55 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       return {ok:true};
     }catch(e){return reply.code(400).send({error:e instanceof Error?e.message:'保存剧本失败'});}
     finally{updating=false;}
+  });
+  app.get<{Querystring:{status?:string}}>('/quality/handoff-learning',async(req,reply)=>{
+    const rawStatus=req.query.status?.trim();
+    if(rawStatus && rawStatus!=='pending' && rawStatus!=='approved' && rawStatus!=='dismissed'){
+      return reply.code(400).send({error:'状态参数无效，仅支持 pending / approved / dismissed'});
+    }
+    const status=rawStatus as 'pending'|'approved'|'dismissed'|undefined;
+    const items=runtime.listHandoffLearnings(status);
+    const pendingCount=runtime.listHandoffLearnings('pending').length;
+    return {items,pendingCount};
+  });
+  app.post<{Body:{id?:string;question?:string;answer?:string}}>('/quality/handoff-learning/approve',async(req,reply)=>{
+    if(updating)return reply.code(409).send({error:'正在更新，请稍后重试'});
+    const id=typeof req.body?.id==='string'?req.body.id.trim():'';
+    const question=typeof req.body?.question==='string'?req.body.question.trim():'';
+    const answer=typeof req.body?.answer==='string'?req.body.answer.trim():'';
+    if(!id||!question||!answer){
+      return reply.code(400).send({error:'请提供待审记录 ID、标准问法与确认后的回复'});
+    }
+    updating=true;
+    try{
+      const result=await runtime.approveHandoffLearning(id,{question,answer});
+      const index=runtime.getKbRetriever();
+      if(index&&result.correction.enabled){
+        await autoCheck(config,index,result.correction).catch(()=>runtime.addLog('warn','本次人工经验入库后自动复测未完成，可在已审核页重新复测'));
+      }
+      return {ok:true,...result};
+    }catch(e){
+      return reply.code(400).send({error:e instanceof Error?e.message:'审核入库失败'});
+    }finally{updating=false;}
+  });
+  app.post<{Body:{id?:string}}>('/quality/handoff-learning/dismiss',async(req,reply)=>{
+    const id=typeof req.body?.id==='string'?req.body.id.trim():'';
+    if(!id)return reply.code(400).send({error:'缺少待审记录 ID'});
+    try{
+      const candidate=runtime.dismissHandoffLearning(id);
+      return {ok:true,candidate};
+    }catch(e){
+      return reply.code(400).send({error:e instanceof Error?e.message:'忽略失败'});
+    }
+  });
+  app.post<{Body:{id?:string}}>('/quality/handoff-learning/polish',async(req,reply)=>{
+    const id=typeof req.body?.id==='string'?req.body.id.trim():'';
+    if(!id)return reply.code(400).send({error:'缺少待审记录 ID'});
+    try{
+      const result=await runtime.polishHandoffLearning(id);
+      return {ok:true,...result};
+    }catch(e){
+      return reply.code(400).send({error:e instanceof Error?e.message:'AI 润色草稿失败'});
+    }
   });
 }

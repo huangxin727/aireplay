@@ -1,5 +1,11 @@
 import {configurePhrases} from '../learning/phrases.js';
-import {loadCorrections} from '../kb/corrections.js';
+import {loadCorrections, saveCorrection, type Correction} from '../kb/corrections.js';
+import {
+  HandoffLearningStore,
+  draftResolutionWithLlm,
+  type HandoffLearningCandidate,
+  type LlmPolishedDraft,
+} from '../learning/handoffLearner.js';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -214,6 +220,7 @@ export class RpaRuntimeController {
   private llmStatusText = '检测中...';
   private llmCheckedAt = 0;
   private readonly alertNotifier: AlertNotifier;
+  private readonly handoffLearningStore: HandoffLearningStore;
   private kbRetriever?: KnowledgeBaseRetriever;
   private totalReplies = 0;
   private readonly dailyMetrics = new Map<string, DailyQualityBucket>();
@@ -429,6 +436,11 @@ export class RpaRuntimeController {
       () => this.config.console.alertWebhookUrl,
       () => this.config.console.alertCooldownMs,
     );
+    const stateFile = (config.console.stateFile ?? '').trim();
+    const handoffQueueFile = stateFile
+      ? path.join(path.dirname(path.resolve(process.cwd(), stateFile)), 'handoff-learning-queue.json')
+      : undefined;
+    this.handoffLearningStore = new HandoffLearningStore(handoffQueueFile);
     this.loadMetricsFromDisk();
   }
 
@@ -898,6 +910,9 @@ export class RpaRuntimeController {
         time: now - (slice.length - idx) * 1000,
       }));
       existing.updatedAt = now;
+      if (slice.some((m) => m.role === 'staff')) {
+        this.tryIngestHandoffLearning(existing);
+      }
       return;
     }
 
@@ -908,6 +923,7 @@ export class RpaRuntimeController {
     }
     const tail = domMessages.slice(-12);
     let added = false;
+    let addedStaff = false;
     for (const m of tail) {
       const key = `${m.role}:${m.text.replace(/\s+/g, '')}`;
       const prev = existingByKey.get(key);
@@ -922,12 +938,18 @@ export class RpaRuntimeController {
       existing.messages.push(entry);
       existingByKey.set(key, entry);
       added = true;
+      if (m.role === 'staff') {
+        addedStaff = true;
+      }
     }
     if (added) {
       if (existing.messages.length > 80) {
         existing.messages.splice(0, existing.messages.length - 80);
       }
       existing.updatedAt = Date.now();
+    }
+    if (addedStaff) {
+      this.tryIngestHandoffLearning(existing);
     }
   }
 
@@ -942,6 +964,89 @@ export class RpaRuntimeController {
       existing.messages.splice(0, existing.messages.length - 80);
     }
     existing.updatedAt = Date.now();
+    if (entry.role === 'staff') {
+      this.tryIngestHandoffLearning(existing);
+    }
+  }
+
+  private tryIngestHandoffLearning(session: SessionSummary): void {
+    if (session.status !== 'human' && session.status !== 'transferred' && !session.handoffReason) {
+      return;
+    }
+    try {
+      const prevPending = this.handoffLearningStore.pendingCount();
+      const candidate = this.handoffLearningStore.ingestSession(session);
+      if (candidate && this.handoffLearningStore.pendingCount() > prevPending) {
+        this.addLog(
+          'info',
+          `已捕获转人工后的客服解决经验待审核：[${candidate.suggestedModule}] ${candidate.suggestedQuestion}`,
+          session.sessionId,
+        );
+      }
+    } catch {
+      // 人工经验学习入队失败不阻断客服主流程
+    }
+  }
+
+  listHandoffLearnings(status?: HandoffLearningCandidate['status']): HandoffLearningCandidate[] {
+    return this.handoffLearningStore.list(status);
+  }
+
+  async approveHandoffLearning(
+    id: string,
+    edited: { question: string; answer: string },
+  ): Promise<{ candidate: HandoffLearningCandidate; correction: Correction; kbCount: number }> {
+    const existing = this.handoffLearningStore.get(id);
+    if (!existing) {
+      throw new Error('未找到对应的人工经验待审记录');
+    }
+    const correction = await saveCorrection(this.config.kb.dir, {
+      question: edited.question,
+      answer: edited.answer,
+      enabled: true,
+      updatedAt: Date.now(),
+    });
+    const candidate = this.handoffLearningStore.approve(id, {
+      question: correction.question,
+      answer: correction.answer,
+    });
+    const reloaded = await this.reloadKnowledgeBase();
+    this.addLog(
+      'info',
+      `人工经验已审核入库并热重载：${correction.question}（知识库共 ${reloaded.count} 条）`,
+      existing.sessionId,
+    );
+    return { candidate, correction, kbCount: reloaded.count };
+  }
+
+  dismissHandoffLearning(id: string): HandoffLearningCandidate {
+    const candidate = this.handoffLearningStore.dismiss(id);
+    this.addLog('info', `已忽略人工经验待审记录：${candidate.suggestedQuestion}`, candidate.sessionId);
+    return candidate;
+  }
+
+  async polishHandoffLearning(
+    id: string,
+  ): Promise<{ candidate: HandoffLearningCandidate; draft: LlmPolishedDraft }> {
+    const existing = this.handoffLearningStore.get(id);
+    if (!existing) {
+      throw new Error('未找到对应的人工经验待审记录');
+    }
+    if (existing.status !== 'pending') {
+      throw new Error('仅支持对「待审核」状态的记录生成 AI 润色草稿');
+    }
+    const draft = await draftResolutionWithLlm(existing, this.config);
+    const candidate = this.handoffLearningStore.updateDraft(id, {
+      suggestedQuestion: draft.question,
+      suggestedAnswer: draft.answer,
+      suggestedModule: draft.module,
+    });
+    this.addLog(
+      'info',
+      `已生成人工经验 AI 润色草稿（仍需人工复核确认）：${candidate.suggestedQuestion}`,
+      existing.sessionId,
+    );
+    return { candidate, draft };
   }
 
   private lastPollAt = 0;
@@ -1082,7 +1187,7 @@ export class RpaRuntimeController {
       }
     }
     const existing = this.sessions.get(sessionId);
-    this.upsertSession(sessionId, {
+    const updated = this.upsertSession(sessionId, {
       status: takeover ? (existing?.status === 'transferred' ? 'transferred' : 'human') : 'ai',
       handoffReason: takeover ? reason ?? existing?.handoffReason ?? '人工接管' : undefined,
       handoffSummary: takeover ? handoffSummary ?? existing?.handoffSummary : undefined,
@@ -1095,6 +1200,9 @@ export class RpaRuntimeController {
       takeover ? `会话 [${sessionId}] 已切为人工接管${reason ? `（${reason}）` : ''}` : `会话 [${sessionId}] 已恢复 AI 托管`,
       sessionId,
     );
+    if (takeover && updated.messages.some((m) => m.role === 'staff')) {
+      this.tryIngestHandoffLearning(updated);
+    }
   }
 
   markSessionTransferred(sessionId: string, targetGroup: string, title?: string): void {
@@ -1623,6 +1731,7 @@ export class RpaRuntimeController {
       activeSessionsCount: activeCount,
       humanTakeoverCount: humanCount,
       transferredCount,
+      handoffLearningPendingCount: this.handoffLearningStore.pendingCount(),
       currentActivity: this.currentActivity,
       lastPollAt: this.lastPollAt,
       pollCount: this.pollCount,

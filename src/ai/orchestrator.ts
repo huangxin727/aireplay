@@ -15,6 +15,13 @@ import {reviewKey} from '../kb/corrections.js';
 import {matchedManual,stepIndex} from '../kb/manual.js';
 import { checkAnswer, sourceText } from './answerCheck.js';
 import { type Workflow, expiryField, printerFault, printerFaultReply, printerHardware, confirmedStockQuestion, freshStock, stockReply, planWorkflow, workflowHit, resolveWorkflowGuideLink, stockEditGuide } from '../domain/workflows.js';
+import {
+  findWorkflowSpecs,
+  formatWorkflowSpecContext,
+  matchWorkflowException,
+  type MatchedWorkflowException,
+  type WorkflowProcessSpec,
+} from '../domain/workflowSpecs.js';
 import { analyzeClinicTurn, extractDiagnosisPatch } from './clinicIntent.js';
 import { evaluateMessageGuard } from './guard.js';
 import { HANDOFF_MARKER, type ReplyGenerator } from './llm.js';
@@ -164,6 +171,8 @@ export class ReplyOrchestrator {
       && ((previous?.role === 'user' && lastStaff?.role === 'assistant') || prevDiagnosis?.fromStaff)
       && (Object.keys(facts).length>0 || isAnswerContinuation(input.userText, [previous?.content, prevDiagnosis?.goal].join(' ')));
     let activeDiagnosis = mergeDiagnosis(prevDiagnosis, {...extractDiagnosisPatch(diagText), ...facts});
+    let matchedWorkflowSpecs: WorkflowProcessSpec[] = [];
+    let matchedWorkflowEx: MatchedWorkflowException | undefined;
     const buildHandoffSummary = (reason: string, matchedHits: KnowledgeHit[] = [], v?: VisionAnalysis): string => {
       const parts: string[] = [`【转人工原因】${reason}`];
       const mod = v?.module && v.module !== '未知' ? v.module : activeDiagnosis?.module;
@@ -191,6 +200,20 @@ export class ReplyOrchestrator {
         trailSummary && trail.length > 0 ? `截图演进:${trailSummary}` : '',
       ].filter(Boolean);
       if (diagInfo.length) parts.push(`【已确认信息】${diagInfo.join(' | ')}`);
+      const handoffSpecs = matchedWorkflowSpecs.length
+        ? matchedWorkflowSpecs
+        : findWorkflowSpecs(activeDiagnosis?.workflowId ? [activeDiagnosis.workflowId] : [], userText);
+      const handoffDiag = v?.errorText
+        ? { ...activeDiagnosis, errorText: v.errorText }
+        : activeDiagnosis;
+      const handoffEx =
+        matchedWorkflowEx ?? matchWorkflowException(handoffSpecs, userText, handoffDiag);
+      if (handoffSpecs.length > 0) {
+        parts.push(`【命中流程】${handoffSpecs.map((s) => `${s.workflowId}(${s.module})`).join('、')}`);
+      }
+      if (handoffEx) {
+        parts.push(`【异常分支】${handoffEx.label}：${handoffEx.guidance}`);
+      }
       if (matchedHits.length > 0) {
         parts.push(`【已检参考】${matchedHits.slice(0, 2).map(h => h.item.question || h.item.source).join('；')}`);
       }
@@ -892,6 +915,14 @@ export class ReplyOrchestrator {
     // 模型推荐也必须遵守所选章节的操作限制，但不能把推荐写成客户已确认的会话状态。
     const constraints=rankedBusiness?[rankedBusiness.rule]:workflow.rules;
     const businessIds=constraints.map(r=>r.id);
+    const specLookupIds =
+      businessIds.length > 0
+        ? businessIds
+        : (answerFollowUp || followUp || visualFollowUpQuery) && activeDiagnosis?.workflowId
+          ? [activeDiagnosis.workflowId]
+          : [];
+    matchedWorkflowSpecs = findWorkflowSpecs(specLookupIds, routingText);
+    matchedWorkflowEx = matchWorkflowException(matchedWorkflowSpecs, routingText, activeDiagnosis);
     const reject = (reason:string): OrchestratorDecision => askScreenshotOrHandoff('答复复核未通过：'+reason, hits, vision);
     if (
       !vision && !hasImages && !complex && !queries.size &&
@@ -930,6 +961,11 @@ export class ReplyOrchestrator {
     const contextParts: string[] = [];
     const guidance=businessContext(businessIds);
     if(guidance)contextParts.push(guidance);
+    const workflowSpecContext =
+      hits.length > 0 || businessIds.length > 0
+        ? formatWorkflowSpecContext(matchedWorkflowSpecs, activeDiagnosis, matchedWorkflowEx)
+        : undefined;
+    if (workflowSpecContext) contextParts.push(workflowSpecContext);
     const chapter=hits[0]?.item.manual??matchedManual(kbRetriever?.manual??[],ruleIds);
     if(chapter&&chapter.steps.length>1&&!/手机端|移动端|苹果手机|安卓手机/.test(routingText)){
       const position=stepIndex(chapter,routingText);

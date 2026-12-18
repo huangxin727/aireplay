@@ -237,7 +237,7 @@ article button{padding:4px 10px;font-size:12.5px}
 <script>
 const $=id=>document.getElementById(id), add=(parent,tag,text,cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;parent.append(e);return e};
 const ACTION_NAME={answer:'回答',clarify:'追问',handoff:'转人工',silent:'静默'};
-let data,tab='回放复核',last=null,showResolvedReplay=false;
+let data,tab='回放复核',last=null,showResolvedReplay=false,showAllHandoffLearnings=false,activeHandoffLearningId=null;
 async function api(path,body){
  const r=await fetch('/quality/'+path,body?{method:'POST',headers:{'content-type':'application/json','x-quality':'local'},body:JSON.stringify(body)}:{});
  const result=await r.json();if(!r.ok)throw Error(result.error||result.message||'操作失败');return result;
@@ -318,8 +318,17 @@ function restore(v){
 }
 function edit(q,a,c){
  if(c&&!(data?.correctionVersion>=3))return alert('服务尚未加载多轮纠正功能，请更新服务后再操作。');
+ activeHandoffLearningId=null;
  scope=c;$('scope').textContent=c?'仅适用于该上文 · '+c.previous+' → '+c.prior:'单轮完整问法';
  approve();$('cq').value=q;$('ca').value=a||'';$('ca').focus()}
+function editFromHandoff(v){
+ scope=undefined;
+ activeHandoffLearningId=v.id;
+ $('scope').textContent='来自「人工经验待审」· 需人工核对后勾选确认，保存将写入正式知识库并标记已采纳';
+ approve();$('cq').value=v.suggestedQuestion||v.customerQuestion||'';$('ca').value=v.suggestedAnswer||(v.staffMessages||[]).join('\n');
+ $('editor')?.scrollIntoView({behavior:'smooth',block:'start'});
+ $('ca').focus();
+}
 $('edit').onclick=()=>{
  if(($('prev').value||$('prior').value)&&!historyFields())return alert('请补齐上轮问题和回复');
  edit($('q').value,last?.q===$('q').value&&last?.action==='回答'?last.text:'',historyFields());
@@ -343,6 +352,10 @@ function rows(t){
  if(t==='业务规则')return data.rules;
  if(t==='已审核')return data.corrections;
  if(t==='转人工聚类')return data.handoffClusters||[];
+ if(t==='人工经验待审'){
+  const all=data.handoffLearnings||[];
+  return showAllHandoffLearnings?all:all.filter(x=>x.status==='pending');
+ }
  if(t==='回放复核'&&showResolvedReplay&&data.replay?.failed)return data.replay.failed;
  return data.queue.filter(r=>r.group===t);
 }
@@ -554,10 +567,21 @@ function labCard(card,v){
 }
 function render(){
  $('tabs').replaceChildren();$('list').replaceChildren();
- for(const t of ['待处理','转人工聚类','人工回复','AI 回复','回放复核','云端评测','错误分析','口语学习','学习版本','待复测','现场核对','发送异常','长对话评测','学习复测','图文手册','业务理解','业务规则','业务剧本','已审核']){
+ for(const t of ['待处理','人工经验待审','转人工聚类','人工回复','AI 回复','回放复核','云端评测','错误分析','口语学习','学习版本','待复测','现场核对','发送异常','长对话评测','学习复测','图文手册','业务理解','业务规则','业务剧本','已审核']){
   if(labTabs.includes(t)&&!data.evaluation)continue;
   if(t==='图文手册'&&!data.manual)continue;
   add($('tabs'),'button',t+' '+rows(t).length,t===tab?'on':'').onclick=()=>{focusStep=null;tab=t;$('filter').value='';render();if(labTabs.includes(t))readLab()}
+ }
+ if(tab==='人工经验待审'){
+  const all=data.handoffLearnings||[];
+  const pendingCnt=all.filter(x=>x.status==='pending').length;
+  const bar=add($('list'),'div','','row');
+  bar.style.marginBottom='10px';
+  add(bar,'span','自动捕获 AI 转人工后的真人客服解决经验（已脱敏），仅作待审草稿，必须人工复核确认后才会写入正式知识库。当前待审 '+pendingCnt+' 条 / 累计 '+all.length+' 条。','muted');
+  if(all.length>pendingCnt){
+   const toggle=add(bar,'button',showAllHandoffLearnings?'仅看待审核 ('+pendingCnt+')':'查看全部状态 ('+all.length+')');
+   toggle.onclick=()=>{showAllHandoffLearnings=!showAllHandoffLearnings;render()};
+  }
  }
  if(tab==='现场核对'){
   const count=rows(tab).filter(v=>v.feedback).length;
@@ -679,6 +703,54 @@ function render(){
    add(card,'small',v.title||'');continue;
   }
   if(tab==='业务规则'){add(card,'span',(v.origin||'内置')+' · '+(v.ready?'已找到依据':'依据缺失'),v.ready?'chip':'error');add(card,'strong',v.id);add(card,'p',v.boundary);add(card,'small',v.title);continue}
+  if(tab==='人工经验待审'){
+   const statusLabel=v.status==='approved'?'已审核入库':v.status==='dismissed'?'已忽略':'待人工审核';
+   const tags=add(card,'div','','row');
+   add(tags,'span',statusLabel,v.status==='pending'?'chip warn':v.status==='approved'?'chip':'chip neutral');
+   if(v.suggestedModule)add(tags,'span',v.suggestedModule,'chip');
+   if(v.sessionTitle)add(tags,'span','会话：'+v.sessionTitle,'chip neutral');
+   if(v.updatedAt)add(tags,'span',new Date(v.updatedAt).toLocaleString('zh-CN'),'chip neutral');
+   add(card,'strong',v.suggestedQuestion||v.customerQuestion);
+   const box=add(card,'div','','replay-box');
+   const addKv=(label,val,cls='')=>{
+    if(!val)return;
+    const row=add(box,'div','','kv'+(cls?' '+cls:''));
+    add(row,'span',label);add(row,'div',val);
+   };
+   addKv('客户原问',v.customerQuestion);
+   addKv('转人工原因',v.handoffReason,'fail');
+   addKv('人工实际回复',(v.staffMessages||[]).join('\n'));
+   if(v.suggestedAnswer&&v.suggestedAnswer!==(v.staffMessages||[]).join('\n')){
+    addKv('建议草稿',v.suggestedAnswer);
+   }
+   const actions=add(card,'div','','row');
+   if(v.status==='pending'){
+    const btnPolish=add(actions,'button','AI 润色草稿');
+    btnPolish.onclick=async()=>{
+     btnPolish.disabled=true;btnPolish.textContent='润色中…';$('msg').textContent='正在调用配置模型生成待审草稿…';
+     try{
+      await api('handoff-learning/polish',{id:v.id});
+      $('msg').textContent='AI 润色草稿已更新（仅作待审草稿，未自动发布），请点击「带入审核区」人工复核确认。';
+      await refresh();
+     }catch(e){$('msg').textContent=e.message;alert(e.message)}
+     finally{btnPolish.disabled=false;btnPolish.textContent='AI 润色草稿'}
+    };
+    add(actions,'button','带入审核区').onclick=()=>editFromHandoff(v);
+    const btnDismiss=add(actions,'button','一键忽略');
+    btnDismiss.onclick=async()=>{
+     btnDismiss.disabled=true;
+     try{
+      await api('handoff-learning/dismiss',{id:v.id});
+      if(activeHandoffLearningId===v.id){activeHandoffLearningId=null;$('scope').textContent=''}
+      $('msg').textContent='已忽略该条人工经验待审记录。';
+      await refresh();
+     }catch(e){$('msg').textContent=e.message;alert(e.message)}
+     finally{btnDismiss.disabled=false}
+    };
+   }
+   add(actions,'button','带入测试').onclick=()=>question(v.suggestedQuestion||v.customerQuestion);
+   continue;
+  }
   if(tab==='转人工聚类'){
    add(card,'span',v.count+' 次（'+v.ratio+'%）','chip');
    add(card,'strong',v.category);
@@ -791,9 +863,17 @@ $('refresh').onclick=refresh;
 if(location.hash==='#manual')tab='图文手册';
 $('save').onclick=async()=>{if(!$('approved').checked)return;
  const body={context:scope,question:$('cq').value,answer:$('ca').value,enabled:true};
+ const handoffId=!scope?activeHandoffLearningId:null;
  for(const id of ['cq','ca','approved','save'])$(id).disabled=true;
  $('msg').textContent='正在保存并重载知识库…';
- try{await api('correct',body);$('approved').checked=false;$('msg').textContent='已保存，本进程已重载。其他运行中的坐席需热重载知识库。';tab='已审核';$('filter').value='';await refresh();
+ try{
+  if(handoffId){
+   await api('handoff-learning/approve',{id:handoffId,question:body.question,answer:body.answer});
+   activeHandoffLearningId=null;
+  }else{
+   await api('correct',body);
+  }
+  $('approved').checked=false;$('msg').textContent='已保存，本进程已重载。其他运行中的坐席需热重载知识库。';tab='已审核';$('filter').value='';await refresh();
  restore(body);$('msg').textContent='已启用，正在模拟复测…';await $('test').onclick();await refresh();
  $('msg').textContent=last?.action==='回答'&&last.text===body.answer?'已启用 · 复测通过，回复与审核内容一致':'已启用 · 复测结果需核对，请查看模拟回复'}catch(e){$('msg').textContent=e.message}
  finally{for(const id of ['cq','ca','approved'])$(id).disabled=false;$('save').disabled=!$('approved').checked}
