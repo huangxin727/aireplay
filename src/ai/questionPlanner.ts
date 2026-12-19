@@ -192,7 +192,7 @@ export function inferSlotsFromQuestion(question: string): SlotKey[] {
   }
   if (/品牌和型号|打印机的?型号/.test(question)) add('printerModel');
   if (/打开的是对应的采购入库单/.test(question)) add('orderOpened');
-  if (/单据(?:上|目前)?显示(?:的|是什么)?状态/.test(question)) add('orderStatus');
+  if (/单据(?:上|目前|当前)?显示(?:的|是什么|什么)?状态/.test(question)) add('orderStatus');
   if (/是否已经收款|是否已经保存并完成接诊/.test(question)) add('billStatus');
   if (/小票、处方|哪一种单据|处方、收费单还是其他单据/.test(question)) add('docType');
   if (/能看到打印预览吗|打印预览和实际小票/.test(question)) add('preview');

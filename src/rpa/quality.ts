@@ -319,6 +319,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     question: string;
     answer: string;
     clarification: boolean;
+    askedSlot?: string;
     workflowIds?: string[];
     hadImage?: boolean;
     vision?: VisionAnalysis;
@@ -356,6 +357,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     if (!Array.isArray(turns) || turns.length > 20 || turns.some(t =>
       !t || typeof t.question !== 'string' || !t.question.trim() || t.question.length > 2000 ||
       typeof t.answer !== 'string' || !t.answer.trim() || t.answer.length > 4000 ||
+      (t.askedSlot!==undefined && (typeof t.askedSlot!=='string'||t.askedSlot.length>40)) ||
       typeof t.clarification !== 'boolean' || (t.workflowIds !== undefined && (
         !Array.isArray(t.workflowIds) || t.workflowIds.length > 10 || t.workflowIds.some(id=>!known.has(id))
       )) ||
@@ -385,7 +387,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     if(previous&&prior) bot.recordExchange('test',previous,prior,undefined,false,undefined,{clarification});
     for (const t of turns) {
       bot.recordExchange('test',t.question,t.answer,undefined,Boolean(t.hadImage || t.vision),t.vision,{
-        clarification:t.clarification, workflowIds:t.workflowIds, pendingTopics:t.pendingTopics,
+        clarification:t.clarification, askedSlot:t.askedSlot, workflowIds:t.workflowIds, pendingTopics:t.pendingTopics,
       });
     }
     const start=Date.now();
@@ -417,6 +419,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       business:businessNodes([...new Set([...(d.action==='reply'?d.workflowIds??[]:[]),...ranked])])
         .map(n=>({id:n.id,domain:n.domain,distinguish:n.distinguish,via:ranked.has(n.id)?'模型辅助检索':phraseMatched?'已审核口语':'业务规则'})),
       replyPreviews,
+      askedSlot:d.action==='reply'?d.askedSlot:undefined,
       recordedWorkflows:d.action==='reply'?d.workflowIds:undefined,
       pendingTopics:d.action==='reply'?d.pendingTopics:undefined,
       hadImage:effectiveImages.length>0,
@@ -483,7 +486,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     const pendingCount=runtime.listHandoffLearnings('pending').length;
     return {items,pendingCount};
   });
-  app.post<{Body:{id?:string;question?:string;answer?:string}}>('/quality/handoff-learning/approve',async(req,reply)=>{
+  app.post<{Body:{id?:string;question?:string;answer?:string;updatedAt?:number}}>('/quality/handoff-learning/approve',async(req,reply)=>{
     if(updating)return reply.code(409).send({error:'正在更新，请稍后重试'});
     const id=typeof req.body?.id==='string'?req.body.id.trim():'';
     const question=typeof req.body?.question==='string'?req.body.question.trim():'';
@@ -493,7 +496,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     }
     updating=true;
     try{
-      const result=await runtime.approveHandoffLearning(id,{question,answer});
+      const result=await runtime.approveHandoffLearning(id,{question,answer,updatedAt:req.body.updatedAt});
       const index=runtime.getKbRetriever();
       if(index&&result.correction.enabled){
         await autoCheck(config,index,result.correction).catch(()=>runtime.addLog('warn','本次人工经验入库后自动复测未完成，可在已审核页重新复测'));
@@ -503,11 +506,12 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       return reply.code(400).send({error:e instanceof Error?e.message:'审核入库失败'});
     }finally{updating=false;}
   });
-  app.post<{Body:{id?:string}}>('/quality/handoff-learning/dismiss',async(req,reply)=>{
+  app.post<{Body:{id?:string;updatedAt?:number}}>('/quality/handoff-learning/dismiss',async(req,reply)=>{
+    if(updating)return reply.code(409).send({error:'正在更新，请稍后重试'});
     const id=typeof req.body?.id==='string'?req.body.id.trim():'';
     if(!id)return reply.code(400).send({error:'缺少待审记录 ID'});
     try{
-      const candidate=runtime.dismissHandoffLearning(id);
+      const candidate=runtime.dismissHandoffLearning(id,req.body.updatedAt);
       return {ok:true,candidate};
     }catch(e){
       return reply.code(400).send({error:e instanceof Error?e.message:'忽略失败'});

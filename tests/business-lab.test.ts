@@ -170,7 +170,7 @@ function serviceConversation(){
  return async(sessionId:string,userText:string)=>{
   const d=await bot.decide({sessionId,uid:'unit',userText,deferState:true});
   if(d.action==='reply')bot.recordExchange(sessionId,userText,d.replyText,undefined,false,undefined,
-    {workflowIds:d.workflowIds,clarification:d.source==='clarify',pendingTopics:d.pendingTopics});
+    {workflowIds:d.workflowIds,clarification:d.source==='clarify',pendingTopics:d.pendingTopics,askedSlot:d.askedSlot});
   return d;
  };
 }
@@ -356,4 +356,41 @@ test('客户只回答字段名称时沿用刚确认的入库原单，不能跨�
  }
  const isolated=await ask('other','数量');
  assert.equal(isolated.action==='reply'&&isolated.workflowIds?.includes('采购入库纠错')===true,false);
+});
+
+test('找不到修改按钮后确认已开原单，直接追问单据状态，收到状态后交接',async()=>{
+ const ask=serviceConversation();
+ const id='missing-edit';
+ await ask(id,'采购入库单数量填错了怎么修改');
+ const entry=await ask(id,'找不到修改按钮');
+ assert.equal(entry.action,'reply');assert.equal(entry.askedSlot,'orderOpened');
+ const next=await ask(id,'已打开原单');
+ assert.equal(next.action,'reply');assert.equal(next.askedSlot,'orderStatus');
+ assert.match(next.replyText,/状态/);assert.doesNotMatch(next.replyText,/有没有|右侧|点击修改/);
+ const last=await ask(id,'显示已审核');
+ assert.equal(last.action,'handoff');assert.match(last.handoffSummary??'',/已审核/);
+});
+
+test('已说退药未退费时不重复确认，客户表示已解决时不再检索或转人工',async()=>{
+ const ask=serviceConversation();
+ const d=await ask('refund','退药了还没退费怎么重新收费');
+ assert.equal(d.action,'reply');assert.deepEqual(d.workflowIds,['收费与药房']);
+ assert.match(d.replyText,/收费页面.*退费/);assert.doesNotMatch(d.replyText,/重新收费/);
+ for(const text of ['这下可以了谢谢','可以了，谢谢老师','现在好了','刚才好了','打印出来了，谢谢您']){
+  await ask(text,'已退费后怎么重新收费');
+  const result=await ask(text,text);
+  assert.equal(result.action,'silent',text);assert.equal(result.feedbackKind,'explicit_confirmed');
+ }
+ await ask('next','已退费后怎么重新收费');
+ const next=await ask('next','好了，另外问一下入库多录了怎么办');
+ assert.equal(next.action,'reply');assert.equal(next.prevResolved,true);assert.match(next.replyText,/入库/);
+});
+
+test('原单追问中的“是的”仅用于确认已打开，不再次要求找修改按钮',async()=>{
+ const ask=serviceConversation();
+ await ask('opened','采购入库单数量填错了怎么修改');
+ await ask('opened','找不到修改按钮');
+ const next=await ask('opened','是的');
+ assert.equal(next.action,'reply');assert.equal(next.askedSlot,'orderStatus');
+ assert.doesNotMatch(next.replyText,/有没有|点击修改/);
 });

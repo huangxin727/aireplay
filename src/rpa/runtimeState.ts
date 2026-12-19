@@ -1,5 +1,7 @@
+import {businessNodes, classifyBusiness} from '../domain/business.js';
+import {detectDomains} from '../ai/multiQuestion.js';
 import {configurePhrases} from '../learning/phrases.js';
-import {loadCorrections, saveCorrection, type Correction} from '../kb/corrections.js';
+import {loadCorrections, prepareCorrection, reviewKey, commitReviewedCorrection, type Correction} from '../kb/corrections.js';
 import {
   HandoffLearningStore,
   draftResolutionWithLlm,
@@ -26,6 +28,19 @@ import {
   classifyResolutionFeedback,
   type ResolutionStatsSummary,
 } from './resolutionTracker.js';
+
+// 优先按本条消息点名的业务定位，短答才承接上轮。账本仅保留业务标签。
+function resolutionTopic(text:string,workflowId?:string,state?:SessionDiagnosisState){
+  const node=workflowId ? businessNodes([workflowId])[0] : classifyBusiness(text);
+  const domains=detectDomains(text);
+  const labels:Record<string,string>={stock:'库存管理',billing:'收费退费',print:'打印设备',clinical:'问诊处方',medicare:'医保追溯码'};
+  const module=node?.domain??(domains.length===1?labels[domains[0].id]:undefined);
+  const previous=state?.workflowId?businessNodes([state.workflowId])[0]:undefined;
+  return {
+    module:module??previous?.domain??state?.module??workflowId,
+    workflowId:workflowId??node?.id??(!module?state?.workflowId:undefined),
+  };
+}
 
 export type RpaRunMode = 'auto' | 'dry_run' | 'paused';
 export type AgentOnlineState = 'online' | 'offline' | 'unknown';
@@ -342,7 +357,7 @@ export class RpaRuntimeController {
       this.resolutionTracker.recordConfirmed(sessionId, feedback);
     }
     // 仅“找到了”可能是找到某个页面，不能据此确认整项问题已解决（保留既有 outcomes 兼容口径）。
-    if (!/^(?:我|我已经|已经)?(?:好了|弄好了|已解决|解决了|可以用了)(?:[，,。！!\s]|谢谢|好的|有其他[再在]问你们|有问题再问)*$/.test(text.trim())) return;
+    if(feedback!=='explicit_confirmed'||text.includes('找到了'))return;
     const state=this.store.getDiagnosisState?.(sessionId);
     const o=state?.outcome;
     if (!o?.answered || o.confirmed || state?.pendingTopics?.some(t=>t.status==='handoff' || t.status==='clarifying')) return;
@@ -358,8 +373,12 @@ export class RpaRuntimeController {
     if (text !== undefined && classifyResolutionFeedback(text) !== 'explicit_unresolved') return;
     const diagState = this.store.getDiagnosisState?.(sessionId);
     this.resolutionTracker.recordUnresolved(sessionId, {
-      module: module || diagState?.module,
+      ...(module?{module}:resolutionTopic(text??'',undefined,diagState)),
     });
+  }
+
+  async flushResolutionStats(){
+    await this.resolutionTracker.flush();
   }
 
   sweepResolutionSilent(now = Date.now(), quietMs?: number): number {
@@ -479,7 +498,7 @@ export class RpaRuntimeController {
     const resolutionLedgerFile = ledgerBase
       ? path.join(path.dirname(path.resolve(process.cwd(), ledgerBase)), 'resolution-ledger.json')
       : undefined;
-    this.resolutionTracker = new ResolutionTracker(resolutionLedgerFile);
+    this.resolutionTracker = new ResolutionTracker(resolutionLedgerFile, message=>this.addLog('warn',message));
     this.loadMetricsFromDisk();
   }
 
@@ -793,19 +812,22 @@ export class RpaRuntimeController {
     }
   }
 
-  async reloadKnowledgeBase(): Promise<{ count: number; dir: string }> {
+  async reloadKnowledgeBase(staged?:{row:Correction; commit:()=>Promise<void>}): Promise<{ count: number; dir: string }> {
     this.kbLoadAttempted = true;
     const kbDir = path.resolve(process.cwd(), this.config.kb.dir);
-    const items = await loadKnowledgeDirectory(kbDir);
+    let corrections=await loadCorrections(kbDir);
+    if(staged)corrections=[staged.row,...corrections.filter(c=>reviewKey(c.question,c.context)!==reviewKey(staged.row.question))];
+    const items = await loadKnowledgeDirectory(kbDir,corrections);
     const nextRetriever = new KnowledgeBaseRetriever(items);
     const count = await initializePlaybooks(kbDir);
-    await configurePhrases(this.config,nextRetriever,await loadCorrections(kbDir));
+    await configurePhrases(this.config,nextRetriever,corrections);
+    await this.warmUpVectorIndex(nextRetriever);
+    if(staged)await staged.commit();
     this.kbRetriever = nextRetriever;
     this.addLog(
       'info',
       `知识库热重载完成，共加载 ${nextRetriever.size} 条记录，外置 SOP 剧本 ${count} 条 (${kbDir})`,
     );
-    await this.warmUpVectorIndex(nextRetriever);
     return { count: nextRetriever.size, dir: kbDir };
   }
 
@@ -1031,35 +1053,43 @@ export class RpaRuntimeController {
     return this.handoffLearningStore.list(status);
   }
 
+  private reviewingHandoff=false;
+
   async approveHandoffLearning(
     id: string,
-    edited: { question: string; answer: string },
+    edited: { question: string; answer: string; updatedAt?:number },
   ): Promise<{ candidate: HandoffLearningCandidate; correction: Correction; kbCount: number }> {
-    const existing = this.handoffLearningStore.get(id);
-    if (!existing) {
-      throw new Error('未找到对应的人工经验待审记录');
+    if(this.reviewingHandoff)throw Error('正在审核人工经验，请稍后重试');
+    this.reviewingHandoff=true;
+    try{
+      const existing = this.handoffLearningStore.get(id);
+      if (!existing) {
+        throw new Error('未找到对应的人工经验待审记录');
+      }
+      if(existing.status!=='pending')throw Error('该记录已处理，请刷新待审核列表');
+      if(edited.updatedAt!==undefined && edited.updatedAt!==existing.updatedAt)throw Error('待审内容已更新，请重新核对');
+      const correction=prepareCorrection({
+        question:edited.question,answer:edited.answer,enabled:true,updatedAt:Date.now(),
+      });
+      let candidate!:HandoffLearningCandidate;
+      const reloaded=await this.reloadKnowledgeBase({row:correction,commit:async()=>{
+        candidate=await commitReviewedCorrection(this.config.kb.dir,correction,()=>
+          this.handoffLearningStore.approve(id,correction,Date.now(),existing.updatedAt));
+      }});
+      this.addLog(
+        'info',
+        `人工经验已审核入库并热重载：${correction.question}（知识库共 ${reloaded.count} 条）`,
+        existing.sessionId,
+      );
+      return { candidate, correction, kbCount: reloaded.count };
+    }finally{
+      this.reviewingHandoff=false;
     }
-    const correction = await saveCorrection(this.config.kb.dir, {
-      question: edited.question,
-      answer: edited.answer,
-      enabled: true,
-      updatedAt: Date.now(),
-    });
-    const candidate = this.handoffLearningStore.approve(id, {
-      question: correction.question,
-      answer: correction.answer,
-    });
-    const reloaded = await this.reloadKnowledgeBase();
-    this.addLog(
-      'info',
-      `人工经验已审核入库并热重载：${correction.question}（知识库共 ${reloaded.count} 条）`,
-      existing.sessionId,
-    );
-    return { candidate, correction, kbCount: reloaded.count };
   }
 
-  dismissHandoffLearning(id: string): HandoffLearningCandidate {
-    const candidate = this.handoffLearningStore.dismiss(id);
+  dismissHandoffLearning(id: string,updatedAt?:number): HandoffLearningCandidate {
+    if(this.reviewingHandoff)throw Error('正在审核人工经验，请稍后重试');
+    const candidate = this.handoffLearningStore.dismiss(id,Date.now(),updatedAt);
     this.addLog('info', `已忽略人工经验待审记录：${candidate.suggestedQuestion}`, candidate.sessionId);
     return candidate;
   }
@@ -1075,6 +1105,7 @@ export class RpaRuntimeController {
       throw new Error('仅支持对「待审核」状态的记录生成 AI 润色草稿');
     }
     const draft = await draftResolutionWithLlm(existing, this.config);
+    if(this.handoffLearningStore.get(id)?.updatedAt!==existing.updatedAt)throw Error('待审内容已更新，请重新核对');
     const candidate = this.handoffLearningStore.updateDraft(id, {
       suggestedQuestion: draft.question,
       suggestedAnswer: draft.answer,
@@ -1186,8 +1217,8 @@ export class RpaRuntimeController {
     const diagState = this.store.getDiagnosisState?.(sessionId);
     this.resolutionTracker.recordAiReply(sessionId, {
       source,
-      module: diagState?.module || workflows[0] || undefined,
-      workflowId: workflows[0],
+      ...resolutionTopic(visitorText,workflows[0],diagState),
+      forceNewIssue:switchesTask(visitorText),
       isClarify: source.startsWith('clarify'),
       isUnresolvedFeedback: classifyResolutionFeedback(visitorText) === 'explicit_unresolved',
     });
@@ -1252,7 +1283,7 @@ export class RpaRuntimeController {
       takeover ? `会话 [${sessionId}] 已切为人工接管${reason ? `（${reason}）` : ''}` : `会话 [${sessionId}] 已恢复 AI 托管`,
       sessionId,
     );
-    if (takeover) {
+    if (takeover && !wasHuman) {
       this.resolutionTracker.recordEscalated(sessionId);
     }
     if (takeover && updated.messages.some((m) => m.role === 'staff')) {
@@ -1278,7 +1309,7 @@ export class RpaRuntimeController {
       role: 'system',
       text: `已成功转接至人工客服组：${targetGroup}`,
     });
-    this.resolutionTracker.recordEscalated(sessionId, now);
+    if(existing?.status!=='human')this.resolutionTracker.recordEscalated(sessionId, now);
     this.ensureTodayBucket(now).transferred += 1;
     this.scheduleMetricsFlush();
   }

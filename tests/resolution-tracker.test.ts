@@ -111,24 +111,26 @@ test('ResolutionTracker 完整验证三层解决率隔离、20 分钟静默归�
   assert.equal(reopened?.reopenedCount, 1);
 
   // 校验汇总：共 served 6 条（s1×2, s2, s-clarify-only, s3, s4）
-  // confirmed = 2 (s1×2; s4 已回退)
+  // s1 确认 1 条，另 1 条仅致谢；s4 已回退
   // silentResolved = 1 (s2)
   // unresolved = 1 (s4)
   // escalatedAfterReply = 1 (s3)
   // reopened = 1 (s4)
   const summary = tracker.getSummary(7, baseNow + DEFAULT_SILENT_QUIET_MS + 60_000);
   assert.equal(summary.served, 6);
-  assert.equal(summary.confirmed, 2);
+  assert.equal(summary.confirmed, 1);
+  assert.equal(summary.thanked, 1);
   assert.equal(summary.silentResolved, 1);
   assert.equal(summary.unresolved, 1);
   assert.equal(summary.escalatedAfterReply, 1);
   assert.equal(summary.reopened, 1);
   assert.equal(summary.open, 1); // s-clarify-only
-  assert.equal(summary.explicitResolutionRate, 33.3);
-  assert.equal(summary.estimatedResolutionRate, 50);
+  assert.equal(summary.explicitResolutionRate, 16.7);
+  assert.equal(summary.estimatedResolutionRate, 33.3);
   assert.equal(summary.unresolvedRate, 33.3);
 
   // 5. 验证原子写盘（无残留 tmp）、零 PII/原文落盘、跨重启完整恢复
+  await tracker.flush();
   const files = await fs.readdir(dir);
   assert.deepEqual(files, ['resolution-ledger.json']);
   const rawDisk = await fs.readFile(ledgerFile, 'utf8');
@@ -142,7 +144,8 @@ test('ResolutionTracker 完整验证三层解决率隔离、20 分钟静默归�
   const restarted = new ResolutionTracker(ledgerFile);
   const reloadedSummary = restarted.getSummary(7, baseNow + DEFAULT_SILENT_QUIET_MS + 60_000);
   assert.equal(reloadedSummary.served, 6);
-  assert.equal(reloadedSummary.confirmed, 2);
+  assert.equal(reloadedSummary.confirmed, 1);
+  assert.equal(reloadedSummary.thanked, 1);
   assert.equal(reloadedSummary.silentResolved, 1);
   assert.equal(reloadedSummary.unresolved, 1);
   assert.equal(reloadedSummary.escalatedAfterReply, 1);
@@ -171,6 +174,7 @@ test('RpaRuntimeController 与 /quality/data 暴露三层 resolutionStats，且 
   const app = Fastify();
   t.after(async () => {
     await app.close();
+    await runtime.flushResolutionStats();
     await fs.rm(dir, { recursive: true, force: true });
   });
   app.register(qualityRoutes, { runtime });
@@ -223,4 +227,57 @@ test('RpaRuntimeController 与 /quality/data 暴露三层 resolutionStats，且 
       );
     }
   }
+});
+
+test('同模块分流程归因，未解决回到点名的问题，连续接管与转接只升级一次',()=>{
+ const t=new ResolutionTracker(),now=Date.now();
+ const a=t.recordAiReply('s',{module:'库存管理',workflowId:'新到货入库',now});
+ const b=t.recordAiReply('s',{module:'库存管理',workflowId:'采购入库纠错',now:now+1});
+ t.recordAiReply('s',{module:'打印设备',now:now+2});
+ assert.notEqual(a?.issueId,b?.issueId);
+ assert.equal(t.recordUnresolved('s',{module:'库存管理',now:now+3})?.issueId,b?.issueId);
+ assert.equal(t.recordUnresolved('s',{module:'库存管理',workflowId:'新到货入库',now:now+4})?.issueId,a?.issueId);
+ assert.equal(t.recordEscalated('s',now+5)?.issueId,a?.issueId);
+ assert.equal(t.recordEscalated('s',now+6),null);
+ const summary=t.getSummary(7,now+6);
+ assert.equal(summary.served,3);assert.equal(summary.open,1);assert.equal(summary.escalatedAfterReply,1);assert.equal(summary.unresolved,1);
+});
+
+test('仅致谢与明确确认分开计算，重复反馈不串到旧问题',()=>{
+ const t=new ResolutionTracker();
+ t.recordAiReply('x',{module:'库存管理'});
+ t.recordAiReply('x',{module:'打印设备'});
+ assert.ok(t.recordConfirmed('x','ack_thanks'));
+ assert.equal(t.recordConfirmed('x','ack_thanks'),false);
+ assert.equal(t.getSummary().thanked,1);assert.equal(t.getSummary().confirmed,0);
+ assert.ok(t.recordConfirmed('x','explicit_confirmed'));
+ assert.equal(t.recordConfirmed('x','explicit_confirmed'),false);
+ assert.equal(t.getSummary().thanked,0);assert.equal(t.getSummary().confirmed,1);
+ assert.equal(t.getSummary().open,1);
+});
+
+test('磁盘临时不可用时不阻止转人工，重试后原子恢复账本',async t=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'resolution-fail-'));
+ t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+ const blocked=path.join(dir,'blocked');
+ await fs.writeFile(blocked,'test');
+ const cfg=loadConfig();
+ cfg.console.stateFile='';cfg.console.metricsFile=path.join(blocked,'metrics.json');
+ cfg.console.alertWebhookUrl='';
+ const store=new InMemorySessionStore(),runtime=new RpaRuntimeController(cfg,store);
+ runtime.recordReply('s','test','新到货怎么入库','请采购入库','kb_rag_llm',undefined,0,0,['新到货入库']);
+ runtime.recordReply('s','test','打印设置在哪','进入打印设置','kb_rag_llm',undefined,0,0,['打印设置']);
+ runtime.recordCustomerUnresolved('s','库存还是不行');
+ runtime.setSessionTakeover('s',true,'核实');
+ runtime.markSessionTransferred('s','客服组');
+ await runtime.flushResolutionStats();
+ assert.ok(store.isHumanTakeover('s'));
+ assert.equal(runtime.getResolutionStats().escalatedAfterReply,1);
+ assert.equal(runtime.getResolutionStats().unresolved,0);
+ await fs.unlink(blocked);await runtime.flushResolutionStats();
+ const restored=new ResolutionTracker(path.join(blocked,'resolution-ledger.json'));
+ assert.equal(restored.getSummary().served,2);
+ assert.equal(restored.getSummary().escalatedAfterReply,1);
+ assert.equal(restored.getActiveIssue('s')?.workflowId,'新到货入库');
+ runtime.flushMetricsNow();
 });

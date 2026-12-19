@@ -79,6 +79,7 @@ export class QiyuWorkbenchRpa {
       workflowIds?: string[];
       sources?: string[];
       pendingTopics?: PendingTopic[];
+      askedSlot?: string;
     }
   >();
   private sidebarInitialized = false;
@@ -1064,6 +1065,8 @@ export class QiyuWorkbenchRpa {
     }
 
     if (this.deps.store.isHumanTakeover(sessionId)) {
+      // 客户换题后立即采集新问题，避免下一条人工答复仍被归给旧问题。
+      await this.syncSessionTimelineFromDom(frame,sessionId,sessionTitle);
       this.lastVisitorFingerprint.set(sessionId, fingerprint);
       this.deps.runtime.upsertSession(sessionId, {
         title: sessionTitle,
@@ -1297,6 +1300,7 @@ export class QiyuWorkbenchRpa {
           rawImageUrls,
           workflowIds: decision.workflowIds,
           sources:decision.hits.map(h=>h.item.source),
+          askedSlot: decision.askedSlot,
           pendingTopics: decision.pendingTopics,
         });
       }
@@ -1313,6 +1317,7 @@ export class QiyuWorkbenchRpa {
       {
         workflowIds: decision.workflowIds,
         clarification: decision.source === 'clarify',
+        askedSlot: decision.askedSlot,
         pendingTopics: decision.pendingTopics,
       },
     );
@@ -2377,6 +2382,7 @@ export class QiyuWorkbenchRpa {
         {
           workflowIds: meta.workflowIds,
           clarification: draft.source === 'clarify',
+          askedSlot: draft.text===finalText ? meta.askedSlot : undefined,
           pendingTopics: meta.pendingTopics,
         },
       );

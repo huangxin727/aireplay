@@ -54,13 +54,44 @@ export async function loadCorrections(dir:string) {
   }
   return rows.sort((a,b)=>b.updatedAt-a.updatedAt);
 }
-export async function saveCorrection(dir:string,row:Correction){
+export function prepareCorrection(row:Correction):Correction{
   const error=correctionError(row);
   if(error)throw Error(error);
-  await fs.mkdir(folder(dir),{recursive:true});
-  const file=path.join(folder(dir),key(row)),temp=file+'.'+randomUUID();
   const value={context:row.context && {previous:row.context.previous,prior:row.context.prior,clarification:row.context.clarification},question:correctionKey(row.question),answer:row.answer.trim(),enabled:row.enabled,updatedAt:Date.now()};
-  await fs.writeFile(temp,JSON.stringify(value,null,2),{flag:'wx'});
-  await fs.rename(temp,file);
   return value;
+}
+
+async function replaceFile(file:string,data:string|Buffer){
+  const temp=file+'.'+randomUUID();
+  try{
+    await fs.writeFile(temp,data,{flag:'wx'});
+    await fs.rename(temp,file);
+  }finally{
+    await fs.unlink(temp).catch(()=>{});
+  }
+}
+
+export async function saveCorrection(dir:string,row:Correction){
+  const value=prepareCorrection(row);
+  await fs.mkdir(folder(dir),{recursive:true});
+  await replaceFile(path.join(folder(dir),key(value)),JSON.stringify(value,null,2));
+  return value;
+}
+
+// 索引已在内存中构建成功后才落盘。队列提交失败时恢复原文件（包括之前被停用的纠正）。
+export async function commitReviewedCorrection<T>(dir:string,value:Correction,commit:()=>T):Promise<T>{
+  const error=correctionError(value);
+  if(error)throw Error(error);
+  await fs.mkdir(folder(dir),{recursive:true});
+  const file=path.join(folder(dir),key(value));
+  const previous=await fs.readFile(file).catch(e=>{if(e.code!=='ENOENT')throw e;return undefined});
+  await replaceFile(file,JSON.stringify(value,null,2));
+  try{return commit()}
+  catch(error){
+    try{
+      if(previous===undefined)await fs.unlink(file);
+      else await replaceFile(file,previous);
+    }catch{throw Error('审核失败且纠正文件回滚失败，请立即核对磁盘及已审核记录')}
+    throw error;
+  }
 }

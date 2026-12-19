@@ -465,3 +465,60 @@ test('RpaRuntimeController 自动捕获转人工客服回复，支持审核入�
     assert.doesNotThrow(() => new vm.Script(m[1]));
   }
 });
+
+test('同一次同步中两组问题分别送审，新的转接通知不能采集上次的答复',()=>{
+ const session=makeHandedOffSession({messages:[
+  {role:'visitor',text:'怎样修改采购入库单的有效期',time:1},
+  {role:'system',text:'触发转人工',time:2},
+  {role:'staff',text:'在采购入库打开原单，点击修改。',time:3},
+  {role:'staff',text:'核对有效期后点击保存。',time:4},
+  {role:'visitor',text:'另外打印小票的纸张如何调整',time:5},
+  {role:'staff',text:'进入打印设置，选择小票的纸张规格并保存。',time:6},
+ ]});
+ const store=new HandoffLearningStore();
+ store.ingestSession(session);store.ingestSession(session);
+ const list=store.list('pending');
+ assert.equal(list.length,2);
+ const order=list.find(x=>x.customerQuestion.includes('有效期'))!;
+ assert.equal(order.staffMessages.length,2);assert.doesNotMatch(order.suggestedAnswer,/打印/);
+ const printer=list.find(x=>x.customerQuestion.includes('小票'))!;
+ assert.match(printer.suggestedAnswer,/打印设置/);assert.doesNotMatch(printer.suggestedAnswer,/入库/);
+ session.messages.push({role:'system',text:'再次转人工',time:8});
+ assert.equal(extractHandoffCandidate(session),null);
+ store.dismiss(order.id);
+ assert.throws(()=>store.approve(order.id,{question:'另一个问题',answer:'另一个答案'}),/已处理/);
+ store.approve(printer.id,{question:printer.suggestedQuestion,answer:printer.suggestedAnswer});
+ assert.throws(()=>store.dismiss(printer.id),/已处理/);
+});
+
+test('待审版本、重复审批和失败回滚保护已有纠正及线上索引',async t=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'review-rollback-'));
+ t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+ const c=loadConfig();c.kb.dir=dir;c.kb.vectorEnabled=false;c.console.stateFile=path.join(dir,'state.json');c.console.metricsFile='';
+ const {saveCorrection}=await import('../src/kb/corrections.js');
+ const question='怎样调整收费单打印纸张规格';
+ await saveCorrection(dir,{question,answer:'请打开打印设置查看原有纸张规格。',enabled:true,updatedAt:1});
+ const runtime=new RpaRuntimeController(c,new InMemorySessionStore());
+ await runtime.reloadKnowledgeBase();
+ const original=runtime.getKbRetriever();
+ const previous=await loadCorrections(dir);
+ runtime.setSessionTakeover('manual',true,'待核对');
+ runtime.syncDomTimeline('manual','test',[{role:'visitor',text:question},{role:'staff',text:'请在打印设置中选择收费单纸张规格后保存。'}]);
+ const [row]=runtime.listHandoffLearnings('pending');
+ const edited={question,answer:row.suggestedAnswer,updatedAt:row.updatedAt};
+ await assert.rejects(runtime.approveHandoffLearning(row.id,{...edited,updatedAt:1}),/已更新/);
+ const file=path.join(dir,'handoff-learning-queue.json');
+ await fs.rename(file,file+'.backup');await fs.mkdir(file);
+ await assert.rejects(runtime.approveHandoffLearning(row.id,edited));
+ assert.deepEqual(await loadCorrections(dir),previous);
+ assert.equal(runtime.getKbRetriever(),original);
+ assert.equal(runtime.listHandoffLearnings('pending').length,1);
+ await fs.rmdir(file);await fs.rename(file+'.backup',file);
+ const job=runtime.approveHandoffLearning(row.id,edited);
+ await assert.rejects(runtime.approveHandoffLearning(row.id,edited),/正在审核/);
+ assert.throws(()=>runtime.dismissHandoffLearning(row.id),/正在审核/);
+ await job;
+ assert.equal(runtime.getKbRetriever()?.correctionFor(question)?.answer,edited.answer);
+ await assert.rejects(runtime.approveHandoffLearning(row.id,edited),/已处理/);
+ assert.throws(()=>runtime.dismissHandoffLearning(row.id),/已处理/);
+});

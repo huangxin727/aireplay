@@ -1,3 +1,4 @@
+import {classifyResolutionFeedback,confirmsThenSwitches,questionAfterConfirmation} from './resolutionFeedback.js';
 import { businessContext, businessOptions, compatibleCase, supportedChoice } from '../domain/business.js';
 import {readRules,resolveRule} from '../learning/guideRules.js';
 import type { AppConfig } from '../config/env.js';
@@ -85,6 +86,16 @@ export interface OrchestratorDeps {
   lookupTools?: ReadOnlyLookupTool[];
 }
 
+function orderReplyFacts(text:string,prior?:string){
+  const facts=customerFacts(text);
+  const short=text.trim().replace(/[。！!]+$/,'');
+  if(prior?.includes('现在打开的是对应的采购入库单详情页吗')&&/^(是的?|对的?|打开了|已打开|已经打开了)$/.test(short))
+    facts.orderOpened=true;
+  if(prior?.includes('右侧有没有【修改】按钮')&&/^(没有|没有这个按钮|没找到|看不到|没看到|找不到)$/.test(short))
+    facts.editButton='未显示';
+  return facts;
+}
+
 function sentProgress(reply:string):SessionDiagnosisState['progress']{
   if(/入库单|打开原单/.test(reply)&&/单据.{0,6}状态|单据页面截图/.test(reply)&&/请告诉|请问|截图/.test(reply))return '待确认入库单状态';
   if(/入库单/.test(reply)&&/修改/.test(reply)&&/点击|右侧/.test(reply))return '已建议修改入库单';
@@ -168,9 +179,7 @@ export class ReplyOrchestrator {
       startsNewTask(messages, input.userText) &&
       messages.at(-1)?.role === 'assistant' &&
       Date.now() - messages.at(-1)!.timestamp < 15 * 60_000 &&
-      /^(?:我|我已经|已经|刚才|刚刚)?(?:好了|搞定了|弄好了|弄完了|可以了|可以用了|找到了|已解决|解决了|改好了|打出来了|成功了)(?:[，,。！!\s~～]|谢谢|感谢|好的)*(?:另外|再问|还有|顺便|想问|请问|换个问题)/.test(
-        input.userText.trim(),
-      );
+      confirmsThenSwitches(input.userText);
     const decision = await this.decideInternal(input);
     if (prevResolved && (decision.action === 'reply' || decision.action === 'handoff')) {
       return { ...decision, prevResolved: true };
@@ -217,7 +226,7 @@ export class ReplyOrchestrator {
     const followUpBase = previous?.content ?? '';
     const userText = revision ?? (followUp ? [originalText, followUpBase, input.userText].filter(Boolean).join('\n') : input.userText);
     const diagText = revision ?? correctedOrder(input.userText) ?? input.userText;
-    const facts = customerFacts(diagText);
+    const facts = orderReplyFacts(diagText,followUp&&!images?.length&&!input.expectedImages?lastStaff?.content:undefined);
     const answerFollowUp = !pendingList.length && !followUp && !images?.length && !input.expectedImages
       && ((previous?.role === 'user' && lastStaff?.role === 'assistant') || prevDiagnosis?.fromStaff)
       && (Object.keys(facts).length>0 || isAnswerContinuation(input.userText, [previous?.content, prevDiagnosis?.goal].join(' ')));
@@ -317,15 +326,9 @@ export class ReplyOrchestrator {
       Date.now() - history.at(-1)!.timestamp < 15 * 60_000
     ) {
       const trimmedInput = input.userText.trim();
-      const explicitConfirmed =
-        /^(?:我|我已经|已经|刚才|刚刚)?(?:好了|搞定了|找到了|弄好了|弄完了|可以了|可以用了|已解决|解决了|改好了|打出来了|成功了)(?:[，,。！!\s~～啊哈哦啦]|谢谢|感谢|辛苦了?|好的|好哒|明白[了啦]?|收到[了啦]?|懂了|有其他[再在]问你们|有问题再问)*$/.test(
-          trimmedInput,
-        );
-      const pureThanks =
-        !followUp &&
-        /^(?:(?:好的|好哒|好滴|行|嗯|明白[了啦]?|收到[了啦]?|懂了|知道了)[，,。！!\s~～]*)*(?:谢谢(?:老师|您|你|啦|哈|啊)?|多谢|感谢(?:老师|您|你)?|辛苦了?)(?:[，,。！!\s~～]|好的|明白[了啦]?|收到[了啦]?|有问题再问|有其他[再在]问你们)*$/.test(
-          trimmedInput,
-        );
+      const feedback = classifyResolutionFeedback(trimmedInput);
+      const explicitConfirmed = feedback==='explicit_confirmed' && !confirmsThenSwitches(trimmedInput);
+      const pureThanks = !followUp && feedback==='ack_thanks';
       const checkingSelf =
         /^(?:我看看啊|我先看看|我看一下)(?:[，,。！!\s]|谢谢|好的)*$/.test(trimmedInput) ||
         /^(?:我(?:先)?(?:看看|看一下|看下|去看看|去看下|查一下|查下)|稍等(?:一下|会|哈)?|等一下)(?:.{0,12}(?:上面|单据|状态|页面|写了啥字?|写了什么|什么字|什么状态|怎么样|再说|哈|啊|哦))?[，,。！!\s]*$/.test(
@@ -629,6 +632,10 @@ export class ReplyOrchestrator {
       userText;
     if(!vision){
       const progress=prevDiagnosis?.progress;
+      if(!hasImages && !input.expectedImages && !followUp && /^(?:我|药房|已经|只)*(?:退了药|退药了|已退药)(?:还没有|还没|未|没有|没)退费(?:现在|要|想)*(?:怎么|如何)重新收费$/.test(short.replace(/[，,。\s]/g,''))){
+        routingText='已在药房完成退药但还未退费，怎么操作退费';
+        confirmedScene=true;
+      }
       if(progress==='待确认打印故障'&&/处方|病历|收费单|小票/.test(short+' '+(previous?.content ?? ''))&&
          /(?:其他|其它|别的)(?:软件|文档|文件)(?:可以|能|正常)/.test(short)&&!/预览|报错|提示|医嘱|签名|纸张/.test(short)){
         if(!input.deferState)store.incrementClarificationCount?.(sessionId);
@@ -636,8 +643,11 @@ export class ReplyOrchestrator {
       }
       const missing=/^(?:我这边|我这里|我|还是|这里)?(?:没有|没看到|看不到|找不到|没找到|不显示|没有看到|点不了|还是不行|改不了)(?:这个|那个|修改|修改的)?(?:按钮|入口|修改按钮|选项)?$/.test(short);
       const entryMissing = missing || (answerFollowUp || followUp) && (diagPatch.editButton === '未显示' || diagPatch.editButton === '灰色');
+      // 客户确认已打开原单时，继续使用先前明确反馈的入口状态。
+      const knownMissing = (facts.orderOpened || facts.account || diagPatch.terminal) && activeDiagnosis.orderOpened && (activeDiagnosis.editButton==='未显示'||activeDiagnosis.editButton==='灰色');
       if((progress==='已建议修改入库单' || (progress !== '待确认入库单状态' &&
-         prevDiagnosis?.workflowId==='采购入库纠错' && !!prevDiagnosis?.orderOpened)) && entryMissing){
+         prevDiagnosis?.workflowId==='采购入库纠错' && (prevDiagnosis.orderOpened || knownMissing))) && (entryMissing||knownMissing)){
+        if(knownMissing && activeDiagnosis.askedSlots?.includes('orderStatus')) return handoff('已核对原单和修改入口，需人工核实单据状态及权限');
         if (activeDiagnosis.orderOpened && activeDiagnosis.editButton && activeDiagnosis.orderStatus)
           return handoff('已打开原单并反馈单据状态，需核实修改权限');
         const plannedEdit = planNextQuestion(routingText, activeDiagnosis);
@@ -653,7 +663,7 @@ export class ReplyOrchestrator {
         return {action:'reply',source:'clarify',hits:[],workflowIds:['采购入库纠错'],askedSlot:slot,
           replyText:question};
       }
-      if(progress==='待确认入库单状态'&&(entryMissing||facts.orderStatus||facts.account||/^(?:是的?|对|不知道|不清楚|按钮是灰的)$/.test(short)))
+      if(progress==='待确认入库单状态'&&(knownMissing||entryMissing||facts.orderStatus||facts.account||/^(?:是的?|对|不知道|不清楚|按钮是灰的)$/.test(short)))
         return handoff('已核对修改入口，仍需人工确认入库单状态和权限');
       // 采购入库单修改流程中，客户单纯补充终端/已打开原单/账号角色/核对明细等进度事实时，
       // 绝不拿“电脑客户端”等短句去乱搜客户端安装文档，而是承接已确认信息继续推进排查
@@ -677,7 +687,7 @@ export class ReplyOrchestrator {
         // 已经明确让客户找入口时，针对这次补充回应，避免每句话都重复同一段操作。
         if (activeDiagnosis.orderOpened && (facts.account || /数量|多输/.test(short)) && !diagPatch.terminal) {
           const replyText = facts.account
-            ? '收到，您用的是'+facts.account+'账号。仅凭账号类型还不能确定权限，麻烦看下单据当前显示什么状态。'
+            ? '收到，您用的是'+facts.account+'账号。仅凭账号类型还不能确定权限，请告诉我原单右侧目前能用的操作。'
             : '明白，您正在核对原单上的数量。请先对照实际到货数量，确认这张单据要改成的数值。';
           return {action:'reply',source:'clarify',hits:[],workflowIds:['采购入库纠错'],replyText};
         }
@@ -828,7 +838,7 @@ export class ReplyOrchestrator {
       return handoff('业务问题缺少可核对的资料或涉及过多模块');
     }
     const intent = analyzeClinicTurn(routingText, followUp);
-    const targeted=!vision&&!hasImages&&!confirmedScene&&!workflow.question?targetedQuestion(routingText,
+    const targeted=!vision&&!hasImages&&!confirmedScene&&!workflow.question?targetedQuestion(questionAfterConfirmation(routingText),
       previous&&Date.now()-previous.timestamp<15*60_000?previous.content:''):{};
     if(targeted.reason)return handoff(targeted.reason);
     const question = workflow.question ?? targeted.ask ?? (guided ? undefined : intent.question);
@@ -1309,7 +1319,7 @@ export class ReplyOrchestrator {
     const before = store.getDiagnosisState?.(sessionId);
     const revision=!hadImage&&!vision ? conversationRevision(messages,before,userText,now) : undefined;
     const current = revision ?? correctedOrder(userText) ?? userText;
-    const patch = {...(hadImage ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(current,vision), ...customerFacts(current)};
+    const patch = {...(hadImage ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(current,vision), ...orderReplyFacts(current,!hadImage&&!vision&&!revision&&before?.workflowId==='采购入库纠错'&&!startsNewTask(messages,userText,now)?messages.at(-1)?.content:undefined)};
     if (revision || ((messages.length || before?.fromStaff) && startsNewTask(messages,userText,now)) ||
         (before?.pendingTopics?.length && !meta?.pendingTopics?.length)) store.clearTask(sessionId);
     const prior = store.getDiagnosisState?.(sessionId);

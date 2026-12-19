@@ -2420,7 +2420,7 @@
       if (resolveLayers && rs) {
         const expTxt = rs.explicitResolutionRate == null ? '—' : rs.explicitResolutionRate + '%';
         const unresTotal = (rs.unresolved || 0) + (rs.escalatedAfterReply || 0);
-        resolveLayers.textContent = '显式确认 ' + expTxt + ' · 静默疑似解决 ' + (rs.silentResolved || 0) + ' · 未解决/升级 ' + unresTotal + ' · 重开 ' + (rs.reopened || 0);
+        resolveLayers.textContent = '显式确认 ' + expTxt + ' · 仅致谢 ' + (rs.thanked || 0) + ' · 静默疑似解决 ' + (rs.silentResolved || 0) + ' · 未解决/升级 ' + unresTotal + ' · 重开 ' + (rs.reopened || 0);
       }
       document.getElementById('avgLatency').textContent = totalDecisions > 0
         ? (q.totalMs / totalDecisions / 1000).toFixed(1) + ' s'

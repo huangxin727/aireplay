@@ -1,6 +1,6 @@
 import {manualFile,type ManualSection,type ManualStep} from './manual.js';
 import {disabledCases} from '../learning/caseBatches.js';
-import { loadCorrections, reviewKey } from './corrections.js';
+import { loadCorrections, reviewKey, type Correction } from './corrections.js';
 import { validCase,type ReviewedCase } from '../learning/cases.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -436,7 +436,7 @@ async function walkFiles(dir: string): Promise<string[]> {
 /**
  * 递归扫描知识库目录，加载所有 .xlsx / .csv / .docx / .md / .txt 文件。
  */
-export async function loadKnowledgeDirectory(kbDir: string): Promise<KnowledgeItem[]> {
+export async function loadKnowledgeDirectory(kbDir: string,corrections?:readonly Correction[]): Promise<KnowledgeItem[]> {
   const files = await walkFiles(kbDir);
   const allItems: KnowledgeItem[] = [];
 
@@ -474,7 +474,7 @@ export async function loadKnowledgeDirectory(kbDir: string): Promise<KnowledgeIt
 
   // 案例独立加载，待审稿、原始记录和不完整数据不进入任何索引。
   allItems.push(...(await loadReviewedCases(kbDir)));
-  for(const row of await loadCorrections(kbDir)){
+  for(const row of corrections??await loadCorrections(kbDir)){
     if(row.enabled)allItems.push({exchangeKey:row.context?reviewKey(row.question,row.context):undefined,id:'correction:'+reviewKey(row.question,row.context),source:'控制台审核口径',correction:true,isFaq:true,
       question:row.question,answer:row.answer,content:row.answer});
   }

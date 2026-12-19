@@ -5,16 +5,13 @@ import path from 'node:path';
 export type ResolutionIssueStatus =
   | 'open'
   | 'confirmed'
+  | 'thanked'
   | 'silent_resolved'
   | 'unresolved'
   | 'escalated'
   | 'reopened';
 
-export type ResolutionFeedbackKind =
-  | 'explicit_confirmed'
-  | 'ack_thanks'
-  | 'explicit_unresolved'
-  | 'neutral';
+export {classifyResolutionFeedback, type ResolutionFeedbackKind} from '../ai/resolutionFeedback.js';
 
 export interface ResolutionIssueRecord {
   issueId: string;
@@ -26,6 +23,7 @@ export interface ResolutionIssueRecord {
   status: ResolutionIssueStatus;
   firstReplyAt: number;
   lastReplyAt: number;
+  lastEventAt?: number;
   resolvedAt?: number;
   hadClarification: boolean;
   answered: boolean;
@@ -37,6 +35,7 @@ export interface DailyResolutionBucket {
   date: string;
   served: number;
   confirmed: number;
+  thanked: number;
   silentResolved: number;
   unresolved: number;
   escalatedAfterReply: number;
@@ -52,6 +51,7 @@ export interface ResolutionDayStats extends DailyResolutionBucket {
 export interface ResolutionStatsSummary {
   served: number;
   confirmed: number;
+  thanked: number;
   silentResolved: number;
   unresolved: number;
   escalatedAfterReply: number;
@@ -104,36 +104,6 @@ function sanitizeTag(raw?: string): string | undefined {
   return s || undefined;
 }
 
-const EXPLICIT_UNRESOLVED_RE =
-  /还是不行|还是没用|仍然不行|仍然没用|依然不行|依然没用|没解决|未解决|没有解决|还是找不到|仍然找不到|依然找不到|还是报错|依然报错|仍然报错|还是打不出来|还是打印不了|还是不显示|还是不对|还是没变化|操作了还是|试了还是|照做了还是|改了还是|试过了还是|点不了还是|还是失败|依旧不行/;
-
-const EXPLICIT_CONFIRMED_RE =
-  /^(?:嗯+|哦+|好[的啊嘞呀哦]?|行[的]?|可以|我|我已经|已经|这下|现在|刚刚|终于|都|谢谢[您你]?|[，,。！!~～\s])*(?:好了|搞定了|弄好了|弄完了|可以了|可以用了|解决了|已解决|改好了|打出来了|打印出来了|成功了|正常了|能用了|找到了|弄出来了|设置好了)(?:[，,。！!~～\s]|谢谢[您你]?|感谢[您你]?|多谢[您你]?|老师|好的|辛苦了|啦|哈|啊|哦|了|有其他[再在]问你们?|有问题再问)*$/;
-
-const TOPIC_SWITCH_CONFIRMED_RE =
-  /^(?:嗯+|好[的啊]?|已经|我)?(?:好了|搞定了|弄好了|弄完了|可以了|可以用了|解决了|已解决|改好了|打出来了|成功了|找到了)[，,。！!\s]*(?:另外|再问|还有|顺便|想再|请问|问下|问一下|再请问|麻烦再|对了)/;
-
-const ACK_THANKS_RE =
-  /^(?:好[的啊哦呢]?|收到[了啦哦]?|明白[了啦]?|懂了|了解[了]?|行[的]?|嗯+[嗯]?|[，,。！!~～\s])*(?:谢谢[您你啦哦]?|感谢[您你啦哦]?|多谢[您你]?|辛苦了|辛苦老师|明白[了啦]?谢谢|收到谢谢|好的谢谢)(?:老师|您|你|啦|哈|啊|哦|了|好的|明白|收到|[，,。！!~～\s])*$/;
-
-/**
- * 统一客户解决反馈分类器：
- * - explicit_unresolved: 明确未解决/仍然异常（优先判定，避免“好了但还是报错”误算解决）
- * - explicit_confirmed: 明确确认已解决（含“好了，另外问...”换题附带确认）
- * - ack_thanks: 答复后的纯感谢短句（“谢谢/好的谢谢/明白了谢谢/收到谢谢”）
- * - neutral: 普通提问或过渡短语（如“我先看看”“好的”）
- */
-export function classifyResolutionFeedback(text: string): ResolutionFeedbackKind {
-  const cleaned = (text ?? '').trim();
-  if (!cleaned) return 'neutral';
-  if (EXPLICIT_UNRESOLVED_RE.test(cleaned)) return 'explicit_unresolved';
-  if (EXPLICIT_CONFIRMED_RE.test(cleaned) || TOPIC_SWITCH_CONFIRMED_RE.test(cleaned)) {
-    return 'explicit_confirmed';
-  }
-  if (ACK_THANKS_RE.test(cleaned)) return 'ack_thanks';
-  return 'neutral';
-}
-
 function isValidBucket(x: unknown): x is DailyResolutionBucket {
   if (!x || typeof x !== 'object') return false;
   const b = x as Record<string, unknown>;
@@ -153,7 +123,7 @@ function isValidIssue(x: unknown): x is ResolutionIssueRecord {
     typeof r.hadClarification === 'boolean' &&
     typeof r.answered === 'boolean' &&
     (r.status === 'open' ||
-      r.status === 'confirmed' ||
+      r.status === 'confirmed' || r.status === 'thanked' ||
       r.status === 'silent_resolved' ||
       r.status === 'unresolved' ||
       r.status === 'escalated' ||
@@ -172,7 +142,12 @@ export class ResolutionTracker {
   private readonly issues = new Map<string, ResolutionIssueRecord>();
   private readonly filePath?: string;
 
-  constructor(filePath?: string) {
+  private dirty = false;
+  private timer?: NodeJS.Timeout;
+  private writing?: Promise<void>;
+  private failures = 0;
+
+  constructor(filePath?: string, private readonly warn?: (message:string)=>void) {
     const trimmed = (filePath ?? '').trim();
     this.filePath = trimmed ? path.resolve(trimmed) : undefined;
     this.loadFromDisk();
@@ -189,6 +164,7 @@ export class ResolutionTracker {
         date,
         served: 0,
         confirmed: 0,
+        thanked: 0,
         silentResolved: 0,
         unresolved: 0,
         escalatedAfterReply: 0,
@@ -210,6 +186,7 @@ export class ResolutionTracker {
           this.days.set(b.date, {
             date: b.date,
             served: Math.max(0, Number(b.served) || 0),
+            thanked: Math.max(0, Number(b.thanked) || 0),
             confirmed: Math.max(0, Number(b.confirmed) || 0),
             silentResolved: Math.max(0, Number(b.silentResolved) || 0),
             unresolved: Math.max(0, Number(b.unresolved) || 0),
@@ -233,6 +210,7 @@ export class ResolutionTracker {
             status: item.status,
             firstReplyAt: item.firstReplyAt,
             lastReplyAt: item.lastReplyAt,
+            lastEventAt: typeof item.lastEventAt==='number' ? item.lastEventAt : undefined,
             resolvedAt: typeof item.resolvedAt === 'number' ? item.resolvedAt : undefined,
             hadClarification: Boolean(item.hadClarification),
             answered: Boolean(item.answered),
@@ -262,32 +240,49 @@ export class ResolutionTracker {
   }
 
   private persistToDisk(now = Date.now()): void {
-    if (!this.filePath) return;
     this.pruneIssues(now);
-    const dir = path.dirname(this.filePath);
-    fsSync.mkdirSync(dir, { recursive: true });
-    const sortedDays = Array.from(this.days.values())
-      .sort((a, b) => a.date.localeCompare(b.date))
-      .slice(-MAX_DAYS_RETAINED);
-    const activeIssues = Array.from(this.issues.values()).sort((a, b) => a.lastReplyAt - b.lastReplyAt);
-    const payload: PersistedResolutionLedger = {
-      version: 1,
-      savedAt: now,
-      days: sortedDays,
-      issues: activeIssues,
-    };
-    const tmp = `${this.filePath}.${randomUUID()}.tmp`;
-    try {
-      fsSync.writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: 'utf8', flag: 'wx' });
-      fsSync.renameSync(tmp, this.filePath);
-    } catch (err) {
-      try {
-        if (fsSync.existsSync(tmp)) fsSync.unlinkSync(tmp);
-      } catch {
-        // ignore cleanup failure
+    if (!this.filePath) return;
+    this.dirty = true;
+    if (!this.timer && !this.writing) this.scheduleFlush(250);
+  }
+
+  private scheduleFlush(delay:number){
+    this.timer=setTimeout(()=>{ void this.flush() },delay);
+    this.timer.unref();
+  }
+
+  // 串行保存内存快照。失败时保留最新状态并重试，不向回复和转接流程抛出存储异常。
+  async flush():Promise<void>{
+    if (this.timer) clearTimeout(this.timer);
+    this.timer=undefined;
+    if (this.writing) return this.writing;
+    if (!this.filePath || !this.dirty) return;
+    const file=this.filePath;
+    this.writing=(async()=>{
+      while(this.dirty){
+        this.dirty=false;
+        const tmp=file+'.'+randomUUID()+'.tmp';
+        try {
+          const payload:PersistedResolutionLedger={
+            version:1,savedAt:Date.now(),
+            days:Array.from(this.days.values()).sort((a,b)=>a.date.localeCompare(b.date)).slice(-MAX_DAYS_RETAINED),
+            issues:Array.from(this.issues.values()),
+          };
+          const data=JSON.stringify(payload);
+          await fsSync.promises.mkdir(path.dirname(file),{recursive:true});
+          await fsSync.promises.writeFile(tmp,data,{flag:'wx'});
+          await fsSync.promises.rename(tmp,file);
+          this.failures=0;
+        } catch {
+          this.dirty=true;
+          await fsSync.promises.unlink(tmp).catch(()=>{});
+          if (++this.failures===1) this.warn?.('解决率统计暂时无法保存，已保留内存记录，将自动重试。请检查磁盘空间及写入权限。');
+          this.scheduleFlush(Math.min(60000,1000*2**Math.min(6,this.failures-1)));
+          break;
+        }
       }
-      throw err;
-    }
+    })().finally(()=>{this.writing=undefined});
+    return this.writing;
   }
 
   private findLatestIssue(
@@ -301,11 +296,18 @@ export class ResolutionTracker {
       if (issue.sessionId !== sessionId) continue;
       if (issue.lastReplyAt < cutoff) continue;
       if (predicate && !predicate(issue)) continue;
-      if (!best || issue.lastReplyAt >= best.lastReplyAt) {
+      if (!best || (issue.lastEventAt??issue.lastReplyAt) >= (best.lastEventAt??best.lastReplyAt)) {
         best = issue;
       }
     }
     return best;
+  }
+
+  // 工作台可能在同一毫秒收到答复和转接通知，按事件先后顺序稳定消除时间并列。
+  private touch(issue:ResolutionIssueRecord,now:number){
+    issue.lastEventAt=now;
+    this.issues.delete(issue.issueId);
+    this.issues.set(issue.issueId,issue);
   }
 
   private matchesModuleOrWorkflow(
@@ -313,9 +315,9 @@ export class ResolutionTracker {
     module?: string,
     workflowId?: string,
   ): boolean {
-    if (module && issue.module) return issue.module === module;
     if (workflowId && issue.workflowId) return issue.workflowId === workflowId;
-    return true;
+    if (module && issue.module) return issue.module === module;
+    return !module && !workflowId || !issue.workflowId && !issue.module;
   }
 
   /**
@@ -333,57 +335,24 @@ export class ResolutionTracker {
     const wf = sanitizeTag(meta.workflowId);
 
     if (!meta.forceNewIssue) {
-      // 1. 若存在当前未闭环问题（open / unresolved / reopened），继续归属同一问题
-      const active = this.findLatestIssue(
-        sessionId,
-        now,
-        (i) => i.status === 'open' || i.status === 'unresolved' || i.status === 'reopened',
-      );
-      if (active && this.matchesModuleOrWorkflow(active, mod, wf)) {
-        active.turns += 1;
-        active.lastReplyAt = now;
-        active.hadClarification = active.hadClarification || isClarify;
-        active.answered = active.answered || !isClarify;
-        active.lastWasClarify = isClarify;
-        if (mod && !active.module) active.module = mod;
-        if (wf && !active.workflowId) active.workflowId = wf;
+      // 同模块可能同时有多个操作。先按业务范围筛选，再定位最近一次互动。
+      const active=this.findLatestIssue(sessionId,now,i=>this.matchesModuleOrWorkflow(i,mod,wf));
+      if(active && meta.isUnresolvedFeedback) this.markUnresolved(active,now);
+      if(active && (active.status==='open'||active.status==='reopened'||active.status==='unresolved')){
+        active.turns++;
+        active.lastReplyAt=now;
+        this.touch(active,now);
+        active.hadClarification ||= isClarify;
+        active.answered ||= !isClarify;
+        active.lastWasClarify=isClarify;
+        active.module ??= mod;
+        active.workflowId ??= wf;
         this.persistToDisk(now);
-        return { ...active };
-      }
-
-      // 2. 若 24h 内该会话同模块曾标记 confirmed / silent_resolved，且本次为未解决反馈引发的新回复 -> 标记 reopened 并回退确认数
-      if (meta.isUnresolvedFeedback) {
-        const resolved = this.findLatestIssue(
-          sessionId,
-          now,
-          (i) =>
-            (i.status === 'confirmed' || i.status === 'silent_resolved') &&
-            this.matchesModuleOrWorkflow(i, mod, wf),
-        );
-        if (resolved) {
-          const bucket = this.ensureBucket(resolved.date);
-          if (resolved.status === 'confirmed') {
-            bucket.confirmed = Math.max(0, bucket.confirmed - 1);
-          } else if (resolved.status === 'silent_resolved') {
-            bucket.silentResolved = Math.max(0, bucket.silentResolved - 1);
-          }
-          bucket.reopened += 1;
-          bucket.unresolved += 1;
-          resolved.status = 'reopened';
-          resolved.reopenedCount += 1;
-          resolved.resolvedAt = undefined;
-          resolved.turns += 1;
-          resolved.lastReplyAt = now;
-          resolved.hadClarification = resolved.hadClarification || isClarify;
-          resolved.answered = resolved.answered || !isClarify;
-          resolved.lastWasClarify = isClarify;
-          this.persistToDisk(now);
-          return { ...resolved };
-        }
+        return {...active};
       }
     }
 
-    // 3. 新建问题记录
+    // 新建问题记录
     const date = localDateKey(now);
     const bucket = this.ensureBucket(date);
     bucket.served += 1;
@@ -417,73 +386,48 @@ export class ResolutionTracker {
     now = Date.now(),
   ): boolean {
     if (kind !== 'explicit_confirmed' && kind !== 'ack_thanks') return false;
-    const issue = this.findLatestIssue(
-      sessionId,
-      now,
-      (i) => i.status === 'open' || i.status === 'unresolved' || i.status === 'reopened' || i.status === 'silent_resolved',
-    );
-    if (!issue || !issue.answered) return false;
-
-    const bucket = this.ensureBucket(issue.date);
-    if (issue.status === 'silent_resolved') {
-      bucket.silentResolved = Math.max(0, bucket.silentResolved - 1);
-    } else if (issue.status === 'unresolved' || issue.status === 'reopened') {
-      bucket.unresolved = Math.max(0, bucket.unresolved - 1);
-    }
-    bucket.confirmed += 1;
-    issue.status = 'confirmed';
-    issue.resolvedAt = now;
+    const issue=this.findLatestIssue(sessionId,now);
+    if(!issue || !issue.answered || issue.status==='confirmed'||issue.status==='escalated')return false;
+    const bucket=this.ensureBucket(issue.date);
+    // 致谢结束对话，但不能抵消明确的未解决反馈，也不能充当成功确认。
+    if(kind==='ack_thanks' && issue.status!=='open' && issue.status!=='silent_resolved')return false;
+    if(issue.status==='silent_resolved')bucket.silentResolved=Math.max(0,bucket.silentResolved-1);
+    if(issue.status==='thanked')bucket.thanked=Math.max(0,bucket.thanked-1);
+    if(issue.status==='unresolved'||issue.status==='reopened')bucket.unresolved=Math.max(0,bucket.unresolved-1);
+    issue.status=kind==='ack_thanks'?'thanked':'confirmed';
+    bucket[issue.status]++;
+    issue.resolvedAt=issue.lastEventAt=now;
     this.persistToDisk(now);
     return true;
   }
 
-  /**
-   * 登记客户显式反馈未解决（“还是不行/没解决/还是找不到”）：
-   * - 对 open 问题转为 unresolved
-   * - 对 24h 内已确认或静默解决的同模块问题，标记 reopened 并回退原确认/静默解决计数
-   */
-  recordUnresolved(
-    sessionId: string,
-    opts?: { module?: string; workflowId?: string; now?: number },
-  ): ResolutionIssueRecord | null {
-    const now = opts?.now ?? Date.now();
-    const mod = sanitizeTag(opts?.module);
-    const wf = sanitizeTag(opts?.workflowId);
-
-    const openIssue = this.findLatestIssue(sessionId, now, (i) => i.status === 'open');
-    if (openIssue) {
-      const bucket = this.ensureBucket(openIssue.date);
-      openIssue.status = 'unresolved';
-      openIssue.resolvedAt = undefined;
-      bucket.unresolved += 1;
-      this.persistToDisk(now);
-      return { ...openIssue };
+  private markUnresolved(issue:ResolutionIssueRecord,now:number){
+    if(issue.status==='escalated')return null;
+    const bucket=this.ensureBucket(issue.date);
+    if(issue.status==='confirmed'||issue.status==='silent_resolved'||issue.status==='thanked'){
+      const key=issue.status==='silent_resolved'?'silentResolved':issue.status;
+      bucket[key]=Math.max(0,bucket[key]-1);
+      if(issue.status!=='thanked'){
+        bucket.reopened++;
+        issue.reopenedCount++;
+        issue.status='reopened';
+      } else issue.status='unresolved';
+      bucket.unresolved++;
+    }else if(issue.status==='open'){
+      bucket.unresolved++;
+      issue.status='unresolved';
     }
+    issue.resolvedAt=undefined;
+    this.touch(issue,now);
+    return issue;
+  }
 
-    const resolvedIssue = this.findLatestIssue(
-      sessionId,
-      now,
-      (i) =>
-        (i.status === 'confirmed' || i.status === 'silent_resolved') &&
-        this.matchesModuleOrWorkflow(i, mod, wf),
-    );
-    if (resolvedIssue) {
-      const bucket = this.ensureBucket(resolvedIssue.date);
-      if (resolvedIssue.status === 'confirmed') {
-        bucket.confirmed = Math.max(0, bucket.confirmed - 1);
-      } else if (resolvedIssue.status === 'silent_resolved') {
-        bucket.silentResolved = Math.max(0, bucket.silentResolved - 1);
-      }
-      resolvedIssue.status = 'reopened';
-      resolvedIssue.reopenedCount += 1;
-      resolvedIssue.resolvedAt = undefined;
-      bucket.reopened += 1;
-      bucket.unresolved += 1;
-      this.persistToDisk(now);
-      return { ...resolvedIssue };
-    }
-
-    return null;
+  recordUnresolved(sessionId:string,opts?:{module?:string;workflowId?:string;now?:number}):ResolutionIssueRecord|null{
+    const now=opts?.now??Date.now();
+    const issue=this.findLatestIssue(sessionId,now,i=>this.matchesModuleOrWorkflow(i,opts?.module,opts?.workflowId));
+    if(!issue || !this.markUnresolved(issue,now))return null;
+    this.persistToDisk(now);
+    return {...issue};
   }
 
   /**
@@ -491,13 +435,10 @@ export class ResolutionTracker {
    * 独立于 memoryStore.clearTask 生命周期，避免转人工时丢失负向解决归因。
    */
   recordEscalated(sessionId: string, now = Date.now()): ResolutionIssueRecord | null {
-    const issue = this.findLatestIssue(
-      sessionId,
-      now,
-      (i) => i.status === 'open' || i.status === 'unresolved' || i.status === 'reopened',
-    );
-    if (!issue) return null;
-
+    // 重复的接管、转接通知只能作用于同一个问题，不能向前寻找另一条未结记录。
+    const issue=this.findLatestIssue(sessionId,now);
+    if(!issue || !['open','unresolved','reopened'].includes(issue.status))return null;
+    issue.lastEventAt=now;
     const bucket = this.ensureBucket(issue.date);
     if (issue.status === 'unresolved' || issue.status === 'reopened') {
       bucket.unresolved = Math.max(0, bucket.unresolved - 1);
@@ -549,6 +490,7 @@ export class ResolutionTracker {
 
     let served = 0;
     let confirmed = 0;
+    let thanked = 0;
     let silentResolved = 0;
     let unresolved = 0;
     let escalatedAfterReply = 0;
@@ -557,6 +499,7 @@ export class ResolutionTracker {
     const days: ResolutionDayStats[] = sortedBuckets.map((b) => {
       served += b.served;
       confirmed += b.confirmed;
+      thanked += b.thanked;
       silentResolved += b.silentResolved;
       unresolved += b.unresolved;
       escalatedAfterReply += b.escalatedAfterReply;
@@ -580,6 +523,7 @@ export class ResolutionTracker {
     return {
       served,
       confirmed,
+      thanked,
       silentResolved,
       unresolved,
       escalatedAfterReply,

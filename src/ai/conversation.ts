@@ -1,3 +1,4 @@
+import {confirmsThenSwitches} from './resolutionFeedback.js';
 import {leavesPrompt,revisedOperation} from './targetedQuestions.js';
 import {taskTtlMs, type ChatMessage, type SessionDiagnosisState} from '../store/memoryStore.js';
 
@@ -6,7 +7,7 @@ export function rejectsScreenshot(text: string) {
 }
 
 export function switchesTask(text: string) {
-  return /换(?:一)?个问题|另外问|另一个问题|另外.{0,5}(?:打印|入库|库存|收费|问诊|处方|医保|导出)|(?:好了|搞定了|弄好了|弄完了|可以了|可以用了|找到了|已解决|解决了|改好了|打出来了|成功了)[，,。！!\s~～]*(?:(?:谢谢|感谢|好的)[，,。！!\s~～]*)?(?:另外|再问|还有|顺便)/.test(text);
+  return confirmsThenSwitches(text) || /换(?:一)?个问题|另外问|另一个问题|另外.{0,5}(?:打印|入库|库存|收费|问诊|处方|医保|导出)/.test(text);
 }
 
 // 仅在客户明确否定新增、又指出原单填错时转换操作。安全检查始终读取完整原话。

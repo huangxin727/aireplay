@@ -237,7 +237,7 @@ article button{padding:4px 10px;font-size:12.5px}
 <script>
 const $=id=>document.getElementById(id), add=(parent,tag,text,cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;parent.append(e);return e};
 const ACTION_NAME={answer:'回答',clarify:'追问',handoff:'转人工',silent:'静默'};
-let data,tab='回放复核',last=null,showResolvedReplay=false,showAllHandoffLearnings=false,activeHandoffLearningId=null;
+let data,tab='回放复核',last=null,showResolvedReplay=false,showAllHandoffLearnings=false,activeHandoffLearningId=null,activeHandoffVersion;
 async function api(path,body){
  const r=await fetch('/quality/'+path,body?{method:'POST',headers:{'content-type':'application/json','x-quality':'local'},body:JSON.stringify(body)}:{});
  const result=await r.json();if(!r.ok)throw Error(result.error||result.message||'操作失败');return result;
@@ -272,6 +272,7 @@ $('continueTurn').onclick=()=>{
    answer:last.text,
    clarification:last.action==='追问',
    workflowIds:last.recordedWorkflows,
+   askedSlot:last.askedSlot,
    hadImage:!!last.hadImage,
    vision:last.vision,
    pendingTopics:last.pendingTopics,
@@ -323,7 +324,7 @@ function edit(q,a,c){
  approve();$('cq').value=q;$('ca').value=a||'';$('ca').focus()}
 function editFromHandoff(v){
  scope=undefined;
- activeHandoffLearningId=v.id;
+ activeHandoffLearningId=v.id;activeHandoffVersion=v.updatedAt;
  $('scope').textContent='来自「人工经验待审」· 需人工核对后勾选确认，保存将写入正式知识库并标记已采纳';
  approve();$('cq').value=v.suggestedQuestion||v.customerQuestion||'';$('ca').value=v.suggestedAnswer||(v.staffMessages||[]).join('\n');
  $('editor')?.scrollIntoView({behavior:'smooth',block:'start'});
@@ -740,8 +741,8 @@ function render(){
     btnDismiss.onclick=async()=>{
      btnDismiss.disabled=true;
      try{
-      await api('handoff-learning/dismiss',{id:v.id});
-      if(activeHandoffLearningId===v.id){activeHandoffLearningId=null;$('scope').textContent=''}
+      await api('handoff-learning/dismiss',{id:v.id,updatedAt:v.updatedAt});
+      if(activeHandoffLearningId===v.id){edit('','');$('scope').textContent=''}
       $('msg').textContent='已忽略该条人工经验待审记录。';
       await refresh();
      }catch(e){$('msg').textContent=e.message;alert(e.message)}
@@ -839,10 +840,11 @@ async function refresh(){
    resBox.style.margin='0 0 6px';
    const tags=add(resBox,'div','','row');
    add(tags,'span',`显式确认解决率 ${pct(rs.explicitResolutionRate)} (${rs.confirmed}/${rs.served})`,'chip');
+   add(tags,'span',`仅致谢 ${rs.thanked??0}`,'chip neutral');
    add(tags,'span',`静默疑似解决 ${rs.silentResolved} (综合估算 ${pct(rs.estimatedResolutionRate)})`,'chip neutral');
    add(tags,'span',`未解决/回复后升级 ${rs.unresolved+rs.escalatedAfterReply} (未解决 ${rs.unresolved} · 升级 ${rs.escalatedAfterReply} · ${pct(rs.unresolvedRate)})`,(rs.unresolved+rs.escalatedAfterReply)>0?'chip warn':'chip neutral');
    add(tags,'span',`重开次数 ${rs.reopened}`,rs.reopened>0?'chip warn':'chip neutral');
-   add(resBox,'small','三层口径隔离统计：显式确认仅计客户明确确认/答复后感谢；静默疑似解决指 AI 实质答复后 20 分钟无追问且未转人工（绝不混入显式确认）；24h 内同模块再次反馈未解决自动回退确认并计入重开。','muted');
+   add(resBox,'small','仅致谢单独统计。AI 实质答复后 20 分钟无追问且未转人工计为静默疑似解决。24 小时内同一问题反馈未解决，回退原确认或静默计数。升级前的历史确认数可能包含致谢。','muted');
   }
   if(s7.total>0 || s7.transferred>0 || s7.served>0){
    $('trendSummary').textContent=`7 日累计 ${s7.total} 次决策 · 客户确认解决 ${s7.confirmed}/${s7.served}（${pct(s7.resolutionRate)}） · 转人工率 ${s7.handoffRate}% · 均耗时 ${s7.avgMs} ms · 已转接 ${s7.transferred} 次`;
@@ -880,7 +882,7 @@ $('save').onclick=async()=>{if(!$('approved').checked)return;
  $('msg').textContent='正在保存并重载知识库…';
  try{
   if(handoffId){
-   await api('handoff-learning/approve',{id:handoffId,question:body.question,answer:body.answer});
+   await api('handoff-learning/approve',{id:handoffId,question:body.question,answer:body.answer,updatedAt:activeHandoffVersion});
    activeHandoffLearningId=null;
   }else{
    await api('correct',body);

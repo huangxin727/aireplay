@@ -4,6 +4,8 @@ import path from 'node:path';
 import OpenAI from 'openai';
 import type { AppConfig } from '../config/env.js';
 import { evaluateMessageGuard } from '../ai/guard.js';
+import { switchesTask } from '../ai/conversation.js';
+import { detectDomains } from '../ai/multiQuestion.js';
 import { classifyBusiness } from '../domain/business.js';
 import { unsafe } from './cases.js';
 
@@ -317,72 +319,58 @@ function buildSuggestedAnswer(staffMessages: string[]): string {
  * 分析已转人工/人工接管会话中的真人客服实际解决回复，提取脱敏后的待审核经验候选。
  * 绝不自动发布，所有结果默认 `status: 'pending'`，必须经过人工复核确认后方可入库。
  */
-export function extractHandoffCandidate(
-  session: HandoffSessionLike,
-  now = Date.now(),
-): HandoffLearningCandidate | null {
-  const isHandedOff =
-    session.status === 'human' ||
-    session.status === 'transferred' ||
-    Boolean(session.handoffReason && session.handoffReason.trim());
-  if (!isHandedOff) return null;
+export function extractHandoffCandidate(session:HandoffSessionLike,now=Date.now()){
+  return extractHandoffCandidates(session,now).at(-1)??null;
+}
 
-  const messages = Array.isArray(session.messages) ? session.messages : [];
-  if (messages.length === 0) return null;
-
-  // 定位转人工锚点：优先使用最近一次转接系统消息或转接前的最后一条 AI 回复之后的人工回复
-  let anchorIndex = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.role === 'system' && /转接|人工|接管/.test(m.text)) {
-      if (messages.slice(i + 1).some((x) => x.role === 'staff')) {
-        anchorIndex = i;
-        break;
+// 只处理最近一次接管之后的连续人工回复。一次同步可能包含多组问答，逐组送审。
+export function extractHandoffCandidates(session:HandoffSessionLike,now=Date.now()){
+  const result:HandoffLearningCandidate[]=[];
+  if(session.status!=='human'&&session.status!=='transferred'&&!session.handoffReason?.trim())return result;
+  const messages=session.messages;
+  let anchor=-1;
+  for(let i=messages.length-1;i>=0;i--){
+    const m=messages[i];
+    if(m.role==='ai'||(m.role==='system'&&/转接|人工|接管/.test(m.text))){anchor=i;break}
+  }
+  let questions:string[]=[];
+  let answers:string[]=[];
+  let replied=false;
+  const finish=()=>{
+    if(questions.length && answers.length){
+      const question=questions.join('，').length<=160?questions.join('，'):questions.at(-1)!;
+      const item=buildCandidate(session,question,answers,now);
+      if(item)result.push(item);
+    }
+    questions=[];answers=[];replied=false;
+  };
+  for(const [i,m] of messages.entries()){
+    if(i && m.time-messages[i-1].time>=15*60_000)finish();
+    if(m.role==='visitor'){
+      if(replied)finish();
+      if(!isSubstantiveVisitorQuestion(m.text))continue;
+      const current=stripLeadingHandoffTrigger(m.text.trim());
+      const previous=questions.at(-1);
+      const topics=detectDomains(current);
+      if(previous && (switchesTask(current)||/[?？]$/.test(previous)||
+        (topics.length&&detectDomains(previous).length&&!detectDomains(previous).some(d=>topics.some(t=>t.id===d.id))))){
+        questions=[];
+      }
+      questions=[...questions.slice(-1),current];
+    }else if(m.role==='staff'){
+      if(i<=anchor){finish();continue}
+      const checked=isSubstantiveStaffReply(m.text);
+      if(checked.ok){
+        answers.push(checked.text);
+        replied=true;
       }
     }
   }
-  if (anchorIndex === -1) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'ai' && messages.slice(i + 1).some((x) => x.role === 'staff')) {
-        anchorIndex = i;
-        break;
-      }
-    }
-  }
+  finish();
+  return result;
+}
 
-  const afterAnchor = anchorIndex >= 0 ? messages.slice(anchorIndex + 1) : messages;
-  const firstStaffOffset = afterAnchor.findIndex((m) => m.role === 'staff');
-  if (firstStaffOffset === -1) return null;
-
-  const firstStaffGlobalIndex = (anchorIndex >= 0 ? anchorIndex + 1 : 0) + firstStaffOffset;
-
-  // 收集转人工后的有效真人客服回复
-  const staffMessages: string[] = [];
-  for (const m of afterAnchor.slice(firstStaffOffset)) {
-    if (m.role !== 'staff') continue;
-    const checked = isSubstantiveStaffReply(m.text);
-    if (checked.ok) {
-      staffMessages.push(checked.text);
-    }
-  }
-  if (staffMessages.length === 0) return null;
-
-  // 定位客户核心问题：优先取首个真人回复前的有效访客提问，避免把末尾"谢谢/好的"当成问题
-  const visitorBeforeStaff = messages
-    .slice(0, firstStaffGlobalIndex)
-    .filter((m) => m.role === 'visitor');
-
-  let rawQuestion = '';
-  const substantiveVisitors = visitorBeforeStaff.filter((m) => isSubstantiveVisitorQuestion(m.text));
-  if (substantiveVisitors.length > 0) {
-    const recent = substantiveVisitors.slice(-2).map((m) => stripLeadingHandoffTrigger(m.text.trim()));
-    rawQuestion = recent.length === 2 && recent.join('，').length <= 160 ? recent.join('，') : recent.at(-1)!;
-  } else if (session.lastVisitorText && isSubstantiveVisitorQuestion(session.lastVisitorText)) {
-    rawQuestion = stripLeadingHandoffTrigger(session.lastVisitorText.trim());
-  }
-
-  if (!rawQuestion) return null;
-
+function buildCandidate(session:HandoffSessionLike,rawQuestion:string,staffMessages:string[],now:number):HandoffLearningCandidate|null{
   // 检查访客问题本身是否命中安全/合规/隐私拦截（医疗用药、投诉、密码等绝不进入学习队列）
   const sanitizedQuestion = stripLeadingHandoffTrigger(redactSensitiveText(rawQuestion));
   if (meaningfulContentLength(sanitizedQuestion) < 4) return null;
@@ -531,8 +519,14 @@ export class HandoffLearningStore {
   }
 
   ingestSession(session: HandoffSessionLike, now = Date.now()): HandoffLearningCandidate | null {
-    const extracted = extractHandoffCandidate(session, now);
-    if (!extracted) return null;
+    let last:HandoffLearningCandidate|null=null;
+    for(const extracted of extractHandoffCandidates(session,now)){
+      last=this.ingestCandidate(extracted,now);
+    }
+    return last;
+  }
+
+  private ingestCandidate(extracted:HandoffLearningCandidate, now:number):HandoffLearningCandidate{
 
     const fp = computeHandoffFingerprint(extracted.customerQuestion, extracted.staffMessages);
     const existingIdByFp = this.fingerprintToId.get(fp);
@@ -560,7 +554,7 @@ export class HandoffLearningStore {
       existingPendingSameSession.suggestedAnswer = extracted.suggestedAnswer;
       existingPendingSameSession.suggestedModule = extracted.suggestedModule;
       existingPendingSameSession.handoffReason = extracted.handoffReason;
-      existingPendingSameSession.updatedAt = now;
+      existingPendingSameSession.updatedAt = Math.max(now,existingPendingSameSession.updatedAt+1);
       this.fingerprintToId.set(fp, existingPendingSameSession.id);
       this.persistToDisk();
       return { ...existingPendingSameSession, staffMessages: [...existingPendingSameSession.staffMessages] };
@@ -603,16 +597,28 @@ export class HandoffLearningStore {
     return count;
   }
 
+  private saveReview(item:HandoffLearningCandidate){
+    const before=this.items.get(item.id)!;
+    this.items.set(item.id,item);
+    try{ this.persistToDisk() }
+    catch(error){ this.items.set(item.id,before);throw error }
+    return {...item,staffMessages:[...item.staffMessages]};
+  }
+
+  private pendingItem(id:string,expectedVersion?:number){
+    const item=this.get(id);
+    if(!item)throw Error('未找到对应的人工经验待审记录');
+    if(item.status!=='pending')throw Error('该记录已处理，请刷新待审核列表');
+    if(expectedVersion!==undefined&&expectedVersion!==item.updatedAt)throw Error('待审内容已更新，请重新核对');
+    return item;
+  }
+
   updateDraft(
     id: string,
     draft: { suggestedQuestion?: string; suggestedAnswer?: string; suggestedModule?: string },
     now = Date.now(),
   ): HandoffLearningCandidate {
-    const item = this.items.get(id);
-    if (!item) throw new Error('未找到对应的人工经验待审记录');
-    if (item.status !== 'pending') {
-      throw new Error('仅支持对「待审核」状态的记录更新草稿');
-    }
+    const item=this.pendingItem(id);
     if (draft.suggestedQuestion !== undefined) {
       const q = redactSensitiveText(draft.suggestedQuestion).slice(0, 180);
       if (q) item.suggestedQuestion = q;
@@ -625,18 +631,17 @@ export class HandoffLearningStore {
       const m = draft.suggestedModule.trim().slice(0, 40);
       if (m) item.suggestedModule = m;
     }
-    item.updatedAt = now;
-    this.persistToDisk();
-    return { ...item, staffMessages: [...item.staffMessages] };
+    item.updatedAt = Math.max(now,item.updatedAt+1);
+    return this.saveReview(item);
   }
 
   approve(
     id: string,
     edited: { question: string; answer: string },
     now = Date.now(),
+    expectedVersion?:number,
   ): HandoffLearningCandidate {
-    const item = this.items.get(id);
-    if (!item) throw new Error('未找到对应的人工经验待审记录');
+    const item=this.pendingItem(id,expectedVersion);
     const question = (edited.question ?? '').trim();
     const answer = (edited.answer ?? '').trim();
     if (!question || !answer) {
@@ -645,20 +650,15 @@ export class HandoffLearningStore {
     item.suggestedQuestion = question.slice(0, 180);
     item.suggestedAnswer = answer.slice(0, 500);
     item.status = 'approved';
-    item.reviewedAt = now;
-    item.updatedAt = now;
-    this.persistToDisk();
-    return { ...item, staffMessages: [...item.staffMessages] };
+    item.reviewedAt = item.updatedAt = now;
+    return this.saveReview(item);
   }
 
-  dismiss(id: string, now = Date.now()): HandoffLearningCandidate {
-    const item = this.items.get(id);
-    if (!item) throw new Error('未找到对应的人工经验待审记录');
+  dismiss(id: string, now = Date.now(), expectedVersion?:number): HandoffLearningCandidate {
+    const item=this.pendingItem(id,expectedVersion);
     item.status = 'dismissed';
-    item.reviewedAt = now;
-    item.updatedAt = now;
-    this.persistToDisk();
-    return { ...item, staffMessages: [...item.staffMessages] };
+    item.reviewedAt = item.updatedAt = now;
+    return this.saveReview(item);
   }
 }
 

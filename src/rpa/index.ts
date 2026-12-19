@@ -89,6 +89,8 @@ async function main() {
     persistedStore?.flushNow();
     await rpa.stop();
     await consoleServer.close();
+    runtime.flushMetricsNow();
+    await runtime.flushResolutionStats();
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown());
