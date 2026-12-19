@@ -522,3 +522,73 @@ test('待审版本、重复审批和失败回滚保护已有纠正及线上索�
  await assert.rejects(runtime.approveHandoffLearning(row.id,edited),/已处理/);
  assert.throws(()=>runtime.dismissHandoffLearning(row.id),/已处理/);
 });
+
+test('转人工后迟到的反馈按会话更新，重复同步不改版本，解决后换题分别记录',()=>{
+ const session=makeHandedOffSession({messages:[
+  {role:'visitor',text:'采购入库有效期录错怎么修改',time:1},
+  {role:'staff',text:'在采购入库找到原单核对有效期并保存。',time:2},
+ ]});
+ const store=new HandoffLearningStore();
+ const v=store.ingestSession(session,10)!;
+ assert.equal(v.feedback,'neutral');
+ session.messages.push({role:'visitor',text:'谢谢',time:3});
+ const thanks=store.ingestSession(session,11)!;
+ assert.equal(thanks.feedback,'ack_thanks');
+ session.messages.push({role:'visitor',text:'改好了，另外小票打印的纸张怎么设置',time:4},
+  {role:'staff',text:'进入打印设置选择小票纸张后保存。',time:5});
+ store.ingestSession({...session,sessionId:'other'},12);
+ assert.equal(store.get(v.id)?.feedback,'ack_thanks');
+ store.ingestSession(session,13);
+ assert.equal(store.get(v.id)?.feedback,'explicit_confirmed');
+ const updated=store.get(v.id)!.updatedAt;
+ store.ingestSession(session,14);
+ assert.equal(updated,store.get(v.id)!.updatedAt);
+ assert.throws(()=>store.dismiss(v.id,16,thanks.updatedAt),/更新/);
+ const rows=store.list('pending');
+ assert.equal(rows.length,2);
+ const second=rows.find(x=>x.customerQuestion.includes('小票'))!;
+ assert.doesNotMatch(second.customerQuestion,/改好了/);assert.equal(second.feedback,'neutral');
+});
+
+test('未解决不以致谢抵消，后续重试成功只保留新方案，过期确认不算解决',()=>{
+ const session=makeHandedOffSession({messages:[
+  {role:'visitor',text:'打印收费单怎么设置纸张',time:1},
+  {role:'staff',text:'请先在打印设置里面选择默认打印机。',time:2},
+  {role:'visitor',text:'还是不行',time:3},
+  {role:'visitor',text:'谢谢',time:4},
+ ]});
+ const store=new HandoffLearningStore();
+ const first=store.ingestSession(session)!;
+ assert.equal(first.feedback,'explicit_unresolved');
+ session.messages.push({role:'staff',text:'请到打印设置里核对收费单纸张规格并保存。',time:5},
+  {role:'visitor',text:'打印出来了，谢谢',time:6});
+ const second=store.ingestSession(session)!;
+ assert.equal(second.feedback,'explicit_confirmed');assert.equal(second.id,first.id);
+ assert.doesNotMatch(second.suggestedAnswer,/默认打印机/);assert.equal(store.pendingCount(),1);
+ session.messages.at(-1)!.time+=16*60_000;
+ assert.equal(extractHandoffCandidate(session)?.feedback,'neutral');
+});
+
+test('只新增客户气泡也更新结果，未解决禁止直接润色或原样入库',async t=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'handoff-feedback-'));
+ t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+ const c=loadConfig();c.kb.dir=dir;c.kb.vectorEnabled=false;c.console.stateFile=path.join(dir,'state.json');c.console.metricsFile='';
+ const runtime=new RpaRuntimeController(c,new InMemorySessionStore());
+ runtime.setSessionTakeover('feedback',true,'待核对');
+ runtime.syncDomTimeline('feedback','测试',[
+  {role:'visitor',text:'打印收费单怎么调整纸张规格'},
+  {role:'staff',text:'请到打印设置里核对收费单纸张规格并保存。'}
+ ]);
+ const original=runtime.listHandoffLearnings()[0];
+ runtime.appendSessionMessage('feedback','测试',{role:'visitor',text:'找到了'});
+ assert.equal(runtime.listHandoffLearnings()[0].feedback,'neutral');
+ runtime.syncDomTimeline('feedback','测试',[{role:'visitor',text:'还是不行'}]);
+ const current=runtime.listHandoffLearnings()[0];
+ assert.equal(current.feedback,'explicit_unresolved');assert.ok(current.updatedAt>original.updatedAt);
+ const body={question:current.suggestedQuestion,answer:current.suggestedAnswer+'！'};
+ await assert.rejects(runtime.approveHandoffLearning(current.id,{...body,updatedAt:original.updatedAt}),/已更新/);
+ await assert.rejects(runtime.approveHandoffLearning(current.id,body),/未解决/);
+ await assert.rejects(runtime.polishHandoffLearning(current.id),/未解决/);
+ assert.equal(runtime.listHandoffLearnings('pending').length,1);
+ assert.equal((await loadCorrections(dir)).length,0);
+});

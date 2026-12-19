@@ -149,6 +149,11 @@ function serviceSetup(){
   重新收费:'在收费页面的右下角点击重新收费即可。',
   收费与药房:'退费同时进行退药，也可在药房退药后返回收费页面点击退费，已执行项目先撤销执行。',
   收费扫码识别药品:'先核对追溯码标识码和条形码，也可以直接输入药品名称查找。',
+  收费后库存未变化:'先在药房查看发药记录，已经发药请到库存信息查看变动记录中的出入库明细。',
+  处方医嘱打印:'在管理的打印设置，处方打印配置勾选医嘱后保存。',
+  复诊未生成新记录:'右下角显示保存说明还在编辑历史处方，显示编辑时再点复诊。',
+  医保对码入口:'按规格和两定核对医保码，点击名称输入框选择档案。',
+  医保对码提醒:'先核对药品规格，再核对生产厂家。',
   有库存提示库存不足:'请核对规格和生产厂家是否一致。',
   补录历史处方:'接诊时间实时生成，无法修改，补录历史处方是不可以的。',
   零售选择接诊人:'零售收费时选择接诊人。',
@@ -393,4 +398,67 @@ test('原单追问中的“是的”仅用于确认已打开，不再次要求�
  const next=await ask('opened','是的');
  assert.equal(next.action,'reply');assert.equal(next.askedSlot,'orderStatus');
  assert.doesNotMatch(next.replyText,/有没有|点击修改/);
+});
+
+test('采购原单纠错保留首轮图文视频，已看到修改按钮后直接核对有效期并保存',async()=>{
+ const ask=serviceConversation();
+ const first=await ask('edit-step','采购入库有效期填错怎么改');
+ assert.equal(first.action,'reply');assert.deepEqual(first.replyImages,['demo.png']);
+ assert.match(first.replyText,/weixin\.qq\.com/);
+ const opened=await ask('edit-step','原单已打开');
+ assert.match(opened.replyText,/右侧.*修改/);
+ const next=await ask('edit-step','看到了修改按钮，下一步呢');
+ assert.deepEqual(next.workflowIds,['采购入库纠错']);
+ assert.match(next.replyText,/修改.*有效期.*保存/);
+ assert.doesNotMatch(next.replyText,/有没有|打开.*原单|手动入库/);
+ await ask('gray','采购入库有效期填错怎么改');
+ const blocked=await ask('gray','看到了修改按钮，但是灰色的点不了');
+ assert.doesNotMatch(blocked.replyText??'',/修改.*有效期.*保存/);
+});
+
+test('有重收诉求且原收费单明确已退费才推进，仍在退款或换题时不套用重收',async()=>{
+ const ask=serviceConversation();
+ for(const id of ['ok','pending','switch','conditional']){
+  const first=await ask(id,'退药了还没退费怎么重新收费');
+  assert.deepEqual(first.workflowIds,['收费与药房']);
+ }
+ const next=await ask('ok','原单显示已退费，下一步呢');
+ assert.deepEqual(next.workflowIds,['重新收费']);
+ assert.match(next.replyText,/右下角.*重新收费/);
+ assert.equal((await ask('pending','原单显示退费中，下一步呢')).action,'handoff');
+ for(const [id,q] of [['switch','另外问下采购入库有效期填错怎么改'],['conditional','如果显示已退费，下一步呢']]){
+  const result=await ask(id,q);
+  assert.doesNotMatch(result.replyText??'',/点击.*重新收费/);
+ }
+});
+
+test('已发药继续查变动记录，库存不足已核对规格和厂家则带核对结果转人工',async()=>{
+ const ask=serviceConversation();
+ const d=await ask('s','收费后库存没有变化');
+ assert.match(d.replyText,/发药记录/);assert.doesNotMatch(d.replyText,/扫码/);
+ const next=await ask('s','药房显示已发药，下一步呢');
+ assert.match(next.replyText,/库存信息.*变动记录/);assert.doesNotMatch(next.replyText,/是否.*发药/);
+ const end=await ask('s','变动记录里也没有');
+ assert.equal(end.action,'handoff');assert.match(end.reason,/变动记录/);
+ await ask('stock','库存有药收费选不到');
+ await ask('stock','我输入药名能找到，但是提示库存不足');
+ const blocked=await ask('stock','规格厂家都一致，还是不足');
+ assert.equal(blocked.action,'handoff');assert.match(blocked.reason,/已核对规格和生产厂家一致/);
+});
+
+test('复诊、打印和医保追问按上一次的实际操作继续核对',async()=>{
+ const ask=serviceConversation();
+ await ask('consult','复诊没有生成新的接诊记录');
+ const before=await ask('consult','右下角显示保存');
+ assert.match(before.replyText,/还在编辑历史处方/);
+ const ready=await ask('consult','现在变成编辑了，下一步呢');
+ assert.match(ready.replyText,/现在可以点击.*复诊/);
+ await ask('print','处方医嘱怎么打印');
+ const settings=await ask('print','已经打开打印设置了');
+ assert.match(settings.replyText,/勾选.*医嘱.*保存/);
+ const failed=await ask('print','已经勾选并保存了还是不显示医嘱');
+ assert.equal(failed.action,'handoff');assert.match(failed.reason,/打印预览/);
+ await ask('code','医保对码在哪里');
+ const warning=await ask('code','提示不合规怎么办');
+ assert.deepEqual(warning.workflowIds,['医保对码提醒']);assert.match(warning.replyText,/规格.*厂家/);
 });

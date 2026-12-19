@@ -4,6 +4,7 @@ import path from 'node:path';
 import OpenAI from 'openai';
 import type { AppConfig } from '../config/env.js';
 import { evaluateMessageGuard } from '../ai/guard.js';
+import { classifyResolutionFeedback, confirmsThenSwitches, questionAfterConfirmation, type ResolutionFeedbackKind } from '../ai/resolutionFeedback.js';
 import { switchesTask } from '../ai/conversation.js';
 import { detectDomains } from '../ai/multiQuestion.js';
 import { classifyBusiness } from '../domain/business.js';
@@ -16,6 +17,8 @@ export interface HandoffLearningCandidate {
   customerQuestion: string;
   handoffReason: string;
   staffMessages: string[];
+  /** 只记录反馈分类，旧记录和没有反馈的记录均视为未确认。 */
+  feedback?: ResolutionFeedbackKind;
   suggestedQuestion: string;
   suggestedAnswer: string;
   suggestedModule: string;
@@ -335,21 +338,41 @@ export function extractHandoffCandidates(session:HandoffSessionLike,now=Date.now
   }
   let questions:string[]=[];
   let answers:string[]=[];
-  let replied=false;
+  let feedback: ResolutionFeedbackKind = 'neutral';
+  let retry=false;
   const finish=()=>{
     if(questions.length && answers.length){
       const question=questions.join('，').length<=160?questions.join('，'):questions.at(-1)!;
       const item=buildCandidate(session,question,answers,now);
-      if(item)result.push(item);
+      if(item)result.push({...item,feedback});
     }
-    questions=[];answers=[];replied=false;
+    questions=[];answers=[];feedback='neutral';retry=false;
   };
   for(const [i,m] of messages.entries()){
     if(i && m.time-messages[i-1].time>=15*60_000)finish();
     if(m.role==='visitor'){
-      if(replied)finish();
-      if(!isSubstantiveVisitorQuestion(m.text))continue;
-      const current=stripLeadingHandoffTrigger(m.text.trim());
+      let text=m.text.trim();
+      if(answers.length){
+        // 找到入口仍可能只完成了中间一步。
+        const progressOnly=/找到了/.test(text)&&!/解决了|改好了|成功了/.test(text);
+        const kind=classifyResolutionFeedback(text);
+        const changed=switchesTask(text) || /^(?:另外|再问|还有个|顺便|换个问题)/.test(text);
+        if(confirmsThenSwitches(text)){
+          if(!progressOnly)feedback='explicit_confirmed';
+          text=questionAfterConfirmation(text);
+        }else if(!changed && kind!=='neutral'){
+          // “谢谢”不代表解决，更不能覆盖此前的失败反馈。
+          if(progressOnly&&kind==='explicit_confirmed')continue;
+          if(kind!=='ack_thanks'||feedback==='neutral')feedback=kind;
+          retry=feedback==='explicit_unresolved';
+          continue;
+        }else if(!changed && !isSubstantiveVisitorQuestion(text)){
+          continue;
+        }
+        finish();
+      }
+      if(!isSubstantiveVisitorQuestion(text))continue;
+      const current=stripLeadingHandoffTrigger(text);
       const previous=questions.at(-1);
       const topics=detectDomains(current);
       if(previous && (switchesTask(current)||/[?？]$/.test(previous)||
@@ -361,8 +384,11 @@ export function extractHandoffCandidates(session:HandoffSessionLike,now=Date.now
       if(i<=anchor){finish();continue}
       const checked=isSubstantiveStaffReply(m.text);
       if(checked.ok){
+        // 同题重试只将新方案送审，避免把客户明确否定的步骤一起写入草稿。
+        if(retry){answers=[];feedback='neutral';retry=false}
+        if(feedback==='explicit_confirmed')continue;
         answers.push(checked.text);
-        replied=true;
+        feedback='neutral';
       }
     }
   }
@@ -532,7 +558,12 @@ export class HandoffLearningStore {
     const existingIdByFp = this.fingerprintToId.get(fp);
     if (existingIdByFp && this.items.has(existingIdByFp)) {
       // 相同归一化问题 + 解决指纹已存在（无论 pending / approved / dismissed），不重复入队
-      return this.items.get(existingIdByFp)!;
+      const existing=this.items.get(existingIdByFp)!;
+      if(existing.status==='pending' && existing.sessionId===extracted.sessionId &&
+          extracted.feedback && extracted.feedback!=='neutral' && existing.feedback!==extracted.feedback){
+        return this.saveReview({...existing,feedback:extracted.feedback,updatedAt:Math.max(now,existing.updatedAt+1)});
+      }
+      return existing;
     }
 
     // 同一会话、同一客户问题在 pending 状态下陆续收到人工新气泡时，就地合并更新而不是制造多条重复待审记录
@@ -550,6 +581,7 @@ export class HandoffLearningStore {
         existingPendingSameSession.staffMessages,
       );
       this.fingerprintToId.delete(oldFp);
+      existingPendingSameSession.feedback = extracted.feedback;
       existingPendingSameSession.staffMessages = extracted.staffMessages;
       existingPendingSameSession.suggestedAnswer = extracted.suggestedAnswer;
       existingPendingSameSession.suggestedModule = extracted.suggestedModule;

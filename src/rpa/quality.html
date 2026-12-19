@@ -237,7 +237,7 @@ article button{padding:4px 10px;font-size:12.5px}
 <script>
 const $=id=>document.getElementById(id), add=(parent,tag,text,cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;parent.append(e);return e};
 const ACTION_NAME={answer:'回答',clarify:'追问',handoff:'转人工',silent:'静默'};
-let data,tab='回放复核',last=null,showResolvedReplay=false,showAllHandoffLearnings=false,activeHandoffLearningId=null,activeHandoffVersion;
+let data,tab='回放复核',last=null,showResolvedReplay=false,showAllHandoffLearnings=false,confirmedOnly=false,activeHandoffLearningId=null,activeHandoffVersion;
 async function api(path,body){
  const r=await fetch('/quality/'+path,body?{method:'POST',headers:{'content-type':'application/json','x-quality':'local'},body:JSON.stringify(body)}:{});
  const result=await r.json();if(!r.ok)throw Error(result.error||result.message||'操作失败');return result;
@@ -325,7 +325,7 @@ function edit(q,a,c){
 function editFromHandoff(v){
  scope=undefined;
  activeHandoffLearningId=v.id;activeHandoffVersion=v.updatedAt;
- $('scope').textContent='来自「人工经验待审」· 需人工核对后勾选确认，保存将写入正式知识库并标记已采纳';
+ $('scope').textContent=v.feedback==='explicit_unresolved'?'客户反馈未解决，请核实并改写方案后再入库。':'来自「人工经验待审」· 需人工核对后勾选确认，保存将写入正式知识库并标记已采纳';
  approve();$('cq').value=v.suggestedQuestion||v.customerQuestion||'';$('ca').value=v.suggestedAnswer||(v.staffMessages||[]).join('\n');
  $('editor')?.scrollIntoView({behavior:'smooth',block:'start'});
  $('ca').focus();
@@ -355,7 +355,7 @@ function rows(t){
  if(t==='转人工聚类')return data.handoffClusters||[];
  if(t==='人工经验待审'){
   const all=data.handoffLearnings||[];
-  return showAllHandoffLearnings?all:all.filter(x=>x.status==='pending');
+  return all.filter(x=>(showAllHandoffLearnings||x.status==='pending')&&(!confirmedOnly||x.feedback==='explicit_confirmed'));
  }
  if(t==='回放复核'&&showResolvedReplay&&data.replay?.failed)return data.replay.failed;
  return data.queue.filter(r=>r.group===t);
@@ -566,6 +566,10 @@ function labCard(card,v){
   if(lab.changes[t.key])add(card,'small','人工核对 · '+lab.changes[t.key]);
  }
 }
+function showOperation(id){
+ tab='业务理解';$('filter').value=id;render();
+ $('list').scrollIntoView({block:'start'});
+}
 function render(){
  $('tabs').replaceChildren();$('list').replaceChildren();
  for(const t of ['待处理','人工经验待审','转人工聚类','人工回复','AI 回复','回放复核','云端评测','错误分析','口语学习','学习版本','待复测','现场核对','发送异常','长对话评测','学习复测','图文手册','业务理解','业务规则','业务剧本','已审核']){
@@ -579,6 +583,8 @@ function render(){
   const bar=add($('list'),'div','','row');
   bar.style.marginBottom='10px';
   add(bar,'span','自动捕获 AI 转人工后的真人客服解决经验（已脱敏），仅作待审草稿，必须人工复核确认后才会写入正式知识库。当前待审 '+pendingCnt+' 条 / 累计 '+all.length+' 条。','muted');
+  const confirmed=all.filter(x=>(showAllHandoffLearnings||x.status==='pending')&&x.feedback==='explicit_confirmed').length;
+  add(bar,'button',confirmedOnly?'显示全部反馈':'只看客户确认解决 ('+confirmed+')').onclick=()=>{confirmedOnly=!confirmedOnly;render()};
   if(all.length>pendingCnt){
    const toggle=add(bar,'button',showAllHandoffLearnings?'仅看待审核 ('+pendingCnt+')':'查看全部状态 ('+all.length+')');
    toggle.onclick=()=>{showAllHandoffLearnings=!showAllHandoffLearnings;render()};
@@ -632,7 +638,8 @@ function render(){
  if(tab==='图文手册'&&focusStep)add($('list'),'button','返回全部章节').onclick=()=>{focusStep=null;render()};
  if(labTabs.includes(tab))drawLab();
  const query=$('filter').value.trim();
- const items=rows(tab).filter(v=>tab==='图文手册'?
+ const exactOperation=tab==='业务理解'&&rows(tab).some(v=>v.id===query);
+ const items=rows(tab).filter(v=>exactOperation?v.id===query:tab==='图文手册'?
   (!focusStep||focusStep.id===v.id)&&query.toLowerCase().split(/\s+/).every(k=>[v.module,v.title,...v.steps.map(x=>x.text)].join(' ').toLowerCase().includes(k)):
   JSON.stringify(v).includes(query));
  if(!items.length&&!labTabs.includes(tab))add($('list'),'p','当前没有匹配记录。','muted');
@@ -699,7 +706,21 @@ function render(){
   if(tab==='业务理解'){
    add(card,'span',v.domain,'chip');add(card,'strong',v.id);
    add(card,'p',v.flow);add(card,'p',v.distinguish);
-   add(card,'small','易混操作　'+v.related.join('、'));
+   if(v.process){
+    const details=add(card,'details','');details.open=exactOperation;
+    add(details,'summary','查看前提、步骤和异常处理');
+    for(const p of v.process.preconditions)add(details,'p',p,'muted');
+    const steps=add(details,'ol','');
+    for(const s of v.process.steps)add(steps,'li',s);
+    for(const e of v.process.exceptions){
+     add(details,'strong',e.label+(e.escalate?' · 需人工核实':''));
+     add(details,'p',e.guidance);
+    }
+   }
+   const nav=add(card,'div','','row');
+   add(nav,'small','易混操作');
+   for(const id of v.related)add(nav,'button',id).onclick=()=>showOperation(id);
+   if(exactOperation)add(nav,'button','全部业务').onclick=()=>showOperation('');
    add(card,'p',(v.ready?'正式依据已匹配':'正式依据缺失')+' · 已发布案例 '+v.examples+' 条',v.ready?'muted':'error');
    add(card,'small',v.title||'');continue;
   }
@@ -709,6 +730,9 @@ function render(){
    const tags=add(card,'div','','row');
    add(tags,'span',statusLabel,v.status==='pending'?'chip warn':v.status==='approved'?'chip':'chip neutral');
    if(v.suggestedModule)add(tags,'span',v.suggestedModule,'chip');
+   const unresolved=v.feedback==='explicit_unresolved';
+   const feedback={explicit_confirmed:'客户确认解决',ack_thanks:'仅致谢，未确认',explicit_unresolved:'客户反馈未解决'};
+   add(tags,'span',feedback[v.feedback]||'未确认结果',unresolved?'chip warn':v.feedback==='explicit_confirmed'?'chip':'chip neutral');
    if(v.sessionTitle)add(tags,'span','会话：'+v.sessionTitle,'chip neutral');
    if(v.updatedAt)add(tags,'span',new Date(v.updatedAt).toLocaleString('zh-CN'),'chip neutral');
    add(card,'strong',v.suggestedQuestion||v.customerQuestion);
@@ -726,7 +750,10 @@ function render(){
    }
    const actions=add(card,'div','','row');
    if(v.status==='pending'){
+    if(v.workflowId)add(actions,'button','核对流程 · '+v.workflowId).onclick=()=>showOperation(v.workflowId);
+    if(unresolved)add(card,'p','客户反馈此方案未解决问题，请核对正式资料并改写后再入库。','error');
     const btnPolish=add(actions,'button','AI 润色草稿');
+    btnPolish.disabled=unresolved;
     btnPolish.onclick=async()=>{
      btnPolish.disabled=true;btnPolish.textContent='润色中…';$('msg').textContent='正在调用配置模型生成待审草稿…';
      try{
@@ -749,7 +776,7 @@ function render(){
      finally{btnDismiss.disabled=false}
     };
    }
-   add(actions,'button','带入测试').onclick=()=>question(v.suggestedQuestion||v.customerQuestion);
+   add(actions,'button','带入测试').onclick=()=>question(v.customerQuestion||v.suggestedQuestion);
    continue;
   }
   if(tab==='转人工聚类'){

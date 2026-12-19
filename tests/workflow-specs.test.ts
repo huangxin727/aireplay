@@ -98,7 +98,7 @@ test('findWorkflowSpecs 支持 workflowId 精确/关联匹配、文本兜底识�
   );
   assert.deepEqual(
     findWorkflowSpecs(['手机出库追溯码']).map((s) => s.workflowId),
-    ['零售扫码'],
+    ['手机出库追溯码'],
   );
   assert.deepEqual(
     findWorkflowSpecs(['码上放心一键入库']).map((s) => s.workflowId),
@@ -106,11 +106,11 @@ test('findWorkflowSpecs 支持 workflowId 精确/关联匹配、文本兜底识�
   );
   assert.deepEqual(
     findWorkflowSpecs(['诊疗项目打印']).map((s) => s.workflowId),
-    ['处方医嘱打印'],
+    ['诊疗项目打印'],
   );
   assert.deepEqual(
     findWorkflowSpecs(['补录历史处方']).map((s) => s.workflowId),
-    ['已接诊记录删除'],
+    ['补录历史处方'],
   );
 
   // 3. 无 workflowId 时按文本兜底识别
@@ -124,7 +124,7 @@ test('findWorkflowSpecs 支持 workflowId 精确/关联匹配、文本兜底识�
   );
   assert.deepEqual(
     findWorkflowSpecs([], '医保对码时提示不合规提醒怎么办').map((s) => s.workflowId),
-    ['医保对码入口'],
+    ['医保对码提醒'],
   );
 
   // 4. 否定与跨平台排除
@@ -379,4 +379,43 @@ test('ReplyOrchestrator 转人工时 handoffSummary 自动附带命中的业务�
   assert.match(dEdit.handoffSummary ?? '', /【命中流程】采购入库纠错\(库存管理\)/);
   assert.match(dEdit.handoffSummary ?? '', /【异常分支】原单未显示修改按钮或按钮变灰/);
   assert.doesNotMatch(dEdit.handoffSummary ?? '', /新到货|权限不足/);
+});
+
+test('业务理解中的每个操作都能显示前提、步骤和异常，收费状态与入库单状态隔离',async()=>{
+ const {businessCatalog}=await import('../src/domain/business.js');
+ for(const node of businessCatalog){
+  const [spec]=findWorkflowSpecs([node.id]);
+  assert.equal(spec?.workflowId,node.id==='账实不符盘点'?'临时盘点':node.id);
+  assert.ok(spec.preconditions.length&&spec.steps.length&&spec.exceptions.length);
+ }
+ for(const id of ['部分退费','收费与药房','重新收费']){
+  const ctx=formatWorkflowSpecContext(findWorkflowSpecs([id]),{billStatus:'已退费',orderStatus:'已入库',turn:2,startedAt:1,updatedAt:1});
+  assert.match(ctx!,/业务状态=已退费/);
+  assert.doesNotMatch(ctx!,/已入库/);
+ }
+ const ctx=formatWorkflowSpecContext(findWorkflowSpecs(['有库存提示库存不足']));
+ assert.match(ctx!,/规格和生产厂家/);
+ assert.doesNotMatch(ctx!.split('前置条件：')[1],/退费|退药/);
+});
+
+test('进度仅在原任务中生效，医保对码提醒不提供具体编码',async()=>{
+ const {workflowProgress}=await import('../src/ai/workflowProgress.js');
+ const state={workflowId:'医保对码入口',lastReply:'请进入医保对码。',turn:1,startedAt:1,updatedAt:1};
+ const next=workflowProgress(state,'现在提示不合规怎么办？');
+ assert.ok(next&&'id' in next&&next.id==='医保对码提醒');
+ assert.match(next.draft!,/规格.*生产厂家/);
+ assert.equal(workflowProgress(state,'现在提示不合规，替我选哪个码'),undefined);
+ assert.equal(workflowProgress({...state,workflowId:'收费与药房',billStatus:'未退费',goal:'退药',lastReply:'收费页面退费'},'原单显示已退费'),undefined);
+});
+
+test('挂单、迁移、解绑和医疗票据都不带入邻近业务操作',()=>{
+ for(const [id,expected,wrong] of [
+  ['收费挂单操作',/点击挂单/,/重新收费|已退费/],
+  ['数据迁移导入',/Excel/,/录入本次新到货数量/],
+  ['解绑药师帮',/解除光谱云诊绑定/,/订单入库/],
+  ['医疗收费票据打印',/针式打印机/,/小票/],
+ ] as const){
+  const ctx=formatWorkflowSpecContext(findWorkflowSpecs([id]))!;
+  assert.match(ctx,expected);assert.doesNotMatch(ctx,wrong);
+ }
 });

@@ -1,6 +1,8 @@
+import { operationSpecs } from './operationSpecs.js';
+import { planWorkflow } from './workflows.js';
 import type { SessionDiagnosisState } from '../store/memoryStore.js';
 
-export type RequiredDiagnosisFact = 'terminal' | 'orderOpened' | 'orderStatus' | 'account' | 'preview';
+export type RequiredDiagnosisFact = 'terminal' | 'orderOpened' | 'orderStatus' | 'billStatus' | 'account' | 'preview';
 
 export interface WorkflowExceptionBranch {
   symptom: RegExp;
@@ -33,10 +35,11 @@ export interface MatchedWorkflowException {
 }
 
 export const workflowSpecs: readonly WorkflowProcessSpec[] = [
+  ...operationSpecs,
   {
     workflowId: '新到货入库',
     module: '库存管理',
-    relatedWorkflowIds: ['拆零药品入库', '重复入库退货', 'GSP验收', '拍单入库教程', '数据迁移导入'],
+    relatedWorkflowIds: ['拆零药品入库', 'GSP验收', '拍单入库教程'],
     routingPatterns: [
       /(?:新到货|新进货|刚到货|补货|又进了|拍单入库|手动入库|拆零.{0,4}入库|重复入库|采购退货|验收记录|gsp.*验收)/i,
     ],
@@ -78,7 +81,6 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
   {
     workflowId: '药师帮订单入库',
     module: '库存管理',
-    relatedWorkflowIds: ['解绑药师帮'],
     routingPatterns: [/药师帮/],
     excludeRoutingPattern: /码上放心|马上放心/,
     preconditions: [
@@ -241,7 +243,7 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
   {
     workflowId: '收费与药房',
     module: '收费与药房',
-    relatedWorkflowIds: ['收费后库存未变化', '有库存提示库存不足', '收费扫码识别药品', '药房分次发药'],
+    relatedWorkflowIds: ['药房分次发药'],
     routingPatterns: [
       /退费.{0,8}退药|退药|药房.*发药|分次发药|收费.{0,8}库存.{0,8}(?:没变|未减少|没扣|没回来)|有库存.*库存不足/,
     ],
@@ -283,7 +285,7 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
         escalate: true,
       },
     ],
-    requiredFacts: ['orderStatus'],
+    requiredFacts: ['billStatus'],
   },
   {
     workflowId: '部分退费',
@@ -312,13 +314,12 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
         escalate: true,
       },
     ],
-    requiredFacts: ['orderStatus'],
+    requiredFacts: ['billStatus'],
   },
   {
     workflowId: '重新收费',
     module: '收费与药房',
-    relatedWorkflowIds: ['收费挂单操作', '零售选择接诊人'],
-    routingPatterns: [/重新收费|重收|收费.*挂单|零售.*接诊人/],
+    routingPatterns: [/重新收费|重收/],
     preconditions: [
       '仅适用于已完成退费的单据（原单状态须为已退费；若仅退药未退费，须先完成原单退费）。',
       '核对单据状态避免重复收费，且收费页面右下角“重新收费”按钮可正常点击。',
@@ -340,7 +341,7 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
         guidance: '不可直接重新收费，需先回到收费页面对原单完成退费后再操作。',
       },
     ],
-    requiredFacts: ['orderStatus'],
+    requiredFacts: ['billStatus'],
   },
   {
     workflowId: '入库追溯码',
@@ -382,7 +383,7 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
   {
     workflowId: '零售扫码',
     module: '医保与追溯码',
-    relatedWorkflowIds: ['手机出库追溯码', '扫码提示不存在'],
+    relatedWorkflowIds: ['扫码提示不存在'],
     routingPatterns: [
       /(?:追溯码|追索码|追朔码|条形码).{0,12}(?:出库|发药|收费|零售|不存在|未绑定|识别不出)/,
       /(?:零售|收费|出库|发药).{0,12}(?:追溯码|追索码|追朔码)/,
@@ -419,7 +420,7 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
   {
     workflowId: '码上放心发货单',
     module: '医保与追溯码',
-    relatedWorkflowIds: ['码上放心一键入库', '码上放心绑定核对', '码上放心对接流程', '码上放心自动上传'],
+    relatedWorkflowIds: ['码上放心一键入库', '码上放心对接流程', '码上放心自动上传'],
     routingPatterns: [/码上放心|马上放心/],
     preconditions: [
       '已完成“入驻码上放心 → 审核后绑定API → 光谱云诊绑定”的完整对接顺序。',
@@ -453,7 +454,6 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
   {
     workflowId: '处方医嘱打印',
     module: '管理菜单',
-    relatedWorkflowIds: ['处方签名打印', '诊疗项目打印'],
     routingPatterns: [
       /(?:处方|病历).{0,10}(?:打印|打不出|医嘱|审核人|调配人|签名)/,
       /打印.{0,10}(?:处方|医嘱|诊疗项目|审核人|调配人|签名)/,
@@ -464,8 +464,6 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
     ],
     steps: [
       '处方不显示医嘱：确认处方内已录入医嘱后，在【打印设置】中勾选显示医嘱并保存。',
-      '处方不显示审核/调配人员签名：先在【药房】菜单选择对应审核、调配人员后再打印。',
-      '打印诊疗项目：请打印检验检查单、治疗理疗单、病历或收费单，而非普通处方单。',
     ],
     exceptions: [
       {
@@ -485,7 +483,6 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
   {
     workflowId: '收费打印纸张',
     module: '管理菜单',
-    relatedWorkflowIds: ['医疗收费票据打印'],
     routingPatterns: [
       /(?:收费单|小票|医疗(?:收费)?票据).{0,10}(?:打印|纸张|纸型|尺寸|针式)/,
       /打印.{0,10}(?:收费单|小票|医疗(?:收费)?票据|纸张|纸型)/,
@@ -541,7 +538,6 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
   {
     workflowId: '医保对码入口',
     module: '医保与追溯码',
-    relatedWorkflowIds: ['医保对码提醒'],
     routingPatterns: [/医保对码|医保.{0,6}对码|医保编码|医保代码|对码.{0,6}不合规/],
     preconditions: [
       '区分“医保对码（目录编码匹配）”与“药盒追溯码”两个不同业务。',
@@ -568,36 +564,16 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
   {
     workflowId: '处方模板设置',
     module: '问诊',
-    relatedWorkflowIds: ['开处方搜不到药', '未收费不能改处方', '复诊未生成新记录'],
     routingPatterns: [
       /处方模板/,
-      /(?:开处方|问诊|开药).{0,8}(?:搜不到|找不到|查不到)/,
-      /(?:未收费|没收费).{0,8}(?:不能|无法|改不了).{0,4}处方/,
-      /复诊.{0,10}(?:没生成|没有生成|新记录)/,
     ],
     preconditions: [
       '确认配置的是处方模板（区分病历模板、现病史模板或打印模板），并区分个人模板与通用模板。',
     ],
     steps: [
       '进入【管理】页面的【问诊设置】，选择对应处方模板分类点击新建并保存。',
-      '开处方时若搜不到已入库药品，核对库存信息中的药品类型与所开处方类型（如成药处方）是否一致。',
     ],
     exceptions: [
-      {
-        symptom: /搜不到|找不到|查不到/,
-        label: '开处方搜不到已入库药品',
-        guidance: '引导核对库存信息中的药品类型与所开处方类型是否一致，不代替客户判断具体药品分类。',
-      },
-      {
-        symptom: /未收费.*(?:不能|无法|改不了)|没收费.*改不了/,
-        label: '未收费却不能修改处方',
-        guidance: '若处方已经执行，即使未收费也需先撤销执行才能修改处方。',
-      },
-      {
-        symptom: /复诊.*(?:没有生成|没生成|没新建|原记录)/,
-        label: '复诊未生成新接诊记录',
-        guidance: '右下角显示“保存”说明仍在编辑原处方，需先保存使按钮变为“编辑”后再点复诊才会生成新记录。',
-      },
       {
         symptom: /现病史.*模板|报错|失败/,
         label: '非处方模板或模板设置报错',
@@ -609,19 +585,15 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
   {
     workflowId: '已接诊记录删除',
     module: '问诊',
-    relatedWorkflowIds: ['补录历史处方'],
     routingPatterns: [
       /(?:已.{0,2}接诊|接诊记录|就诊记录|病历).{0,8}(?:删|删除)/,
-      /接诊(?:时间|日期).{0,6}改/,
-      /补录.{0,8}处方/,
     ],
     preconditions: [
       '先核实记录是否已保存并完成接诊，以及要删的是整条就诊记录还是处方内的药品。',
-      '系统边界：已接诊记录不能直接删除，接诊时间实时生成无法修改，也不能补录历史处方，严禁承诺后台代删。',
+      '系统边界：已接诊记录不能直接删除，严禁承诺后台代删。',
     ],
     steps: [
       '已接诊记录不可直接删除；如仅调整用药可删除处方内药品，若处于候诊未接诊状态可办理退号。',
-      '接诊时间由系统实时生成不可手动修改，历史处方不支持补录。',
     ],
     exceptions: [
       {
@@ -656,6 +628,10 @@ const FACT_META: Record<
     label: '单据当前状态',
     confirmedValue: (s) => (s?.orderStatus ? `单据状态=${s.orderStatus}` : undefined),
   },
+  billStatus: {
+    label: '收费、发药或执行状态',
+    confirmedValue: (s) => s?.billStatus ? '业务状态='+s.billStatus : undefined,
+  },
   account: {
     label: '当前登录账号类型/权限',
     confirmedValue: (s) => (s?.account ? `账号类型=${s.account}` : undefined),
@@ -682,8 +658,10 @@ export function findWorkflowSpecs(
     }
   };
 
-  if (workflowIds.length > 0) {
-    for (const id of workflowIds) {
+  const clean = routingText.replace(/\s+/g, '');
+  const ids = workflowIds.length || !clean ? workflowIds : planWorkflow(clean).rules.map(rule => rule.id);
+  if (ids.length > 0) {
+    for (const id of ids) {
       const exact = workflowSpecs.find((s) => s.workflowId === id);
       if (exact) {
         add(exact);
@@ -698,7 +676,6 @@ export function findWorkflowSpecs(
     return matched.slice(0, 3);
   }
 
-  const clean = routingText.replace(/\s+/g, '');
   if (!clean) return [];
 
   for (const spec of workflowSpecs) {

@@ -50,7 +50,7 @@ export function conversationRevision(messages:ChatMessage[],state:SessionDiagnos
 
 // 只从业务词表提取目标，避免把人名、联系方式或指令带出滚动窗口。
 export function goalTerms(text: string) {
-  const words = text.match(/不需要|并非|不要|不是|别改|采购入库单?|入库单|新到货|库存|有效期|效期|数量|进价|供应商|生产日期|药品|药师帮|码上放心|追溯码|报损|盘点|零售|扫码|打印机|打印|收费单|小票|处方|医保|结算|挂号|排班|发票|密码|微诊所|退费|退药|收费|报表|导出|查询|数据|修改|填错|录错|无法|不能|不显示|看不到|找不到|失败|报错|设置|退货|病历|接诊|删除|作废|绑定|审核|权限|登录/g);
+  const words = text.match(/不需要|并非|不要|不想|不用|不是|别改|采购入库单?|入库单|新到货|库存|有效期|效期|数量|进价|供应商|生产日期|药品|药师帮|码上放心|追溯码|报损|盘点|零售|扫码|打印机|打印|收费单|小票|处方|医保|结算|挂号|排班|发票|密码|微诊所|退费|退药|重新收费|重收|部分|收费|报表|导出|查询|数据|修改|填错|录错|无法|不能|不显示|看不到|找不到|失败|报错|设置|退货|病历|接诊|删除|作废|绑定|审核|权限|登录/g);
   if (!words || words.every(w=>/^(?:不需要|并非|不要|不是|别改|无法|不能|不显示|看不到|找不到|失败|报错|修改|填错|录错)$/.test(w))) return;
   return words.slice(0, 12).join('');
 }
@@ -98,6 +98,8 @@ export function customerFacts(text: string): Partial<SessionDiagnosisState> {
   for (const part of text.split(/[，,。\n；;]/)) {
     const trimmed = part.trim();
     if (!trimmed) continue;
+    const openedNow = /(?:已经|已|刚刚|我)打开.{0,8}(?:入库单|原单)|(?:入库单|原单)(?:已经|已|刚刚)打开|(?:入库单|原单).{0,4}打开了|打开的是.{0,10}那张单/.test(trimmed)
+      && !/没|未|不/.test(trimmed);
     if (!/如果|假如|并非|不是|别人的/.test(trimmed)) {
       const model = extractPrinterModel(trimmed);
       if (model) facts.printerModel = model;
@@ -110,8 +112,6 @@ export function customerFacts(text: string): Partial<SessionDiagnosisState> {
           facts.connectionType = '蓝牙';
         }
       }
-      const openedNow = /(?:已经|已|刚刚|我)打开.{0,8}(?:入库单|原单)|(?:入库单|原单).{0,4}打开了|打开的是.{0,10}那张单/.test(trimmed)
-        && !/没|未|不/.test(trimmed);
       const docType = extractDocType(trimmed, openedNow);
       if (docType && !/请问|是不是|能不能/.test(trimmed)) facts.docType = docType;
     }
@@ -122,11 +122,10 @@ export function customerFacts(text: string): Partial<SessionDiagnosisState> {
     if (status === '已完成' || status === '已审核' || status === '未审核' || status === '已入库') facts.orderStatus = status;
     const role = trimmed.match(/(?:我(?:这边|现在)?(?:用的?)?是|当前是|用的是|登录的是|^(?:是)?)(店员|管理员|医生)(?:账号|帐号|账户|号)?(?=$|[，,。！!、\s]|登录|操作|权限|的)/)?.[1];
     if (role === '店员' || role === '管理员' || role === '医生') facts.account = role;
-    if (/(?:已经|已|刚刚|我)打开.{0,8}(?:入库单|原单)|(?:入库单|原单).{0,4}打开了|打开的是.{0,10}那张单/.test(trimmed)
-        && !/没|未|不/.test(trimmed)) facts.orderOpened = true;
+    if (openedNow) facts.orderOpened = true;
     if (/(?:找不到|看不到|没有|没看到|未显示|不显示)(?:这个|那个)?修改(?:按钮|入口|选项)?|(?:右侧|右边)只有查看和打印|修改按钮.{0,2}(?:不显示|没有)/.test(trimmed)) facts.editButton = '未显示';
     else if (!/没|未|不/.test(trimmed) && /修改按钮.{0,3}灰/.test(trimmed)) facts.editButton = '灰色';
-    else if (!/没|未|不/.test(trimmed) && /(?:看到|找到|出现)修改按钮了/.test(trimmed)) facts.editButton = '可见';
+    else if (!/没|未|不/.test(trimmed) && /(?:看到|找到|出现)了?[“【]?修改[”】]?(?:按钮|入口)了?/.test(trimmed)) facts.editButton = '可见';
     if (/(?:没有|看不到|没看到|不显示)打印预览/.test(trimmed)) facts.preview = '未显示';
     else if (!/没|未|不/.test(trimmed) && /(?:能看到|可以看到|已打开)打印预览/.test(trimmed)) facts.preview = '可见';
 

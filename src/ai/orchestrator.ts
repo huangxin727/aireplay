@@ -4,6 +4,7 @@ import {readRules,resolveRule} from '../learning/guideRules.js';
 import type { AppConfig } from '../config/env.js';
 import type { KnowledgeBaseRetriever, KnowledgeHit } from '../kb/retriever.js';
 import { buildGreetingReply, isGreetingQuery, isVagueUserQuery } from '../kb/synonyms.js';
+import {workflowProgress} from './workflowProgress.js';
 import {conversationRevision, correctedOrder, customerFacts, goalTerms, startsNewTask, switchesTask, taskSummary} from './conversation.js';
 import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQuestion.js';
 import { InMemorySessionStore, mergeDiagnosis, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
@@ -623,13 +624,18 @@ export class ReplyOrchestrator {
           .filter(Boolean)
           .join(' ')
       : '';
-    let confirmedScene=false;
-    let routingText = quantityCorrection?'采购入库单数量填错 '+userText:
+    const continuation = !vision && !hasImages && !input.expectedImages && !pendingList.length && !revision &&
+      prevDiagnosis && !prevDiagnosis.fromStaff && !lastCustomer?.hadImage && previous?.role==='user' &&
+      lastStaff?.role==='assistant' && lastStaff.content.slice(0,240)===prevDiagnosis.lastReply
+        ? workflowProgress(prevDiagnosis,input.userText) : undefined;
+    if (continuation && 'reason' in continuation) return handoff(continuation.reason);
+    let confirmedScene=!!continuation;
+    let routingText = continuation?.route ?? (quantityCorrection?'采购入库单数量填错 '+userText:
       stockFollowUp ? previous.content+' '+(knownFile?'已有药品档案':userText) :
       visual?.routingText ??
       (visualCarryTerms ? `${visualCarryTerms} ${userText}`.trim() : undefined) ??
       correctedOrder(userText) ??
-      userText;
+      userText);
     if(!vision){
       const progress=prevDiagnosis?.progress;
       if(!hasImages && !input.expectedImages && !followUp && /^(?:我|药房|已经|只)*(?:退了药|退药了|已退药)(?:还没有|还没|未|没有|没)退费(?:现在|要|想)*(?:怎么|如何)重新收费$/.test(short.replace(/[，,。\s]/g,''))){
@@ -674,7 +680,7 @@ export class ReplyOrchestrator {
         (prevDiagnosis?.workflowId === '采购入库纠错' || progress === '已建议修改入库单') &&
         !/怎么|如何|在哪里|在哪儿|支持吗|换个问题|另外/.test(short) &&
         (Boolean(diagPatch.terminal) || Boolean(facts.orderOpened) || Boolean(facts.account) || /明细|数量|多输|填错|写错|录错|核对/.test(short));
-      if (isPureOrderFactUpdate) {
+      if (!continuation && isPureOrderFactUpdate) {
         if (activeDiagnosis.orderOpened && activeDiagnosis.editButton && activeDiagnosis.orderStatus) {
           return handoff('已打开原单并反馈单据状态，需核实修改权限');
         }
@@ -730,7 +736,7 @@ export class ReplyOrchestrator {
         if(!input.deferState)store.resetClarificationCount?.(sessionId);
         return {action:'reply',source:'kb_faq_direct',replyText,hits:[hit]};
       }
-      if(followUp){
+      if(!continuation && followUp){
         const prior=history.at(-1)!.content;
         if(detailReply&&(!originalText||/^(?:不知道|还是不行|没有|是的?|对|嗯+)[。！!]*$/.test(input.userText.trim()))){
           return handoff('排查信息仍不足，上轮追问：'+prior);
@@ -741,7 +747,7 @@ export class ReplyOrchestrator {
           return {action:'reply',source:'clarify',replyText:detail,hits:[]};
         }
       }
-      if(followUp&&!hasImages){
+      if(!continuation && followUp&&!hasImages){
         const next=afterTargetedQuestion(history.at(-1)!.content,input.userText);
         if(next.reason)return handoff(next.reason);
         if(next.ask){
@@ -771,7 +777,9 @@ export class ReplyOrchestrator {
     if(localCoverage && !this.deps.lookupTools?.some(tool=>tool.matches(routingText))) {
       return handoff('医保接入范围需要核实当地支持情况');
     }
-    let workflow = planWorkflow(routingText, followUp ? input.userText : undefined);
+    let workflow = planWorkflow(routingText, followUp && !continuation ? input.userText : undefined);
+    if (continuation && (workflow.rules.length!==1 || workflow.rules[0].id!==continuation.id))
+      return handoff('当前操作进度与正式流程不一致，需要核实');
     // 口语只能补齐无明确匹配的独立问法。风险、截图、追问、人工精确纠正及内置规则优先。
     let phraseMatched=false;
     if (!vision && !hasImages && !followUp && !answerFollowUp && !workflow.rules.length &&
@@ -828,7 +836,7 @@ export class ReplyOrchestrator {
       if(!input.deferState)store.resetClarificationCount?.(sessionId);
       return {action:'reply',source:'kb_faq_direct',replyText:text,hits:[hit]};
     }
-    const correction = !vision && !hasImages && !followUp && !stockFollowUp && config.kb.enabled &&
+    const correction = !continuation && !vision && !hasImages && !followUp && !stockFollowUp && config.kb.enabled &&
       !workflow.question && !lockedStock && !expiryEdit ? kbRetriever?.correctionFor(userText) : undefined;
     if(correction?.answer) {
       if(!input.deferState)store.resetClarificationCount?.(sessionId);
@@ -1129,7 +1137,7 @@ export class ReplyOrchestrator {
     }
 
     // 有规范草稿时无需额外案例。草稿仍走操作校验及模型复核。
-    const approvedDraft = guided && !vision && !followUp && !stockFollowUp && !workflow.rules.some(r=>r.id==='新到货入库')
+    const approvedDraft = guided && !continuation && !vision && !followUp && !stockFollowUp && !workflow.rules.some(r=>r.id==='新到货入库')
       ? kbRetriever?.correctionFor(userText)?.answer : undefined;
     const confirmedOrder=followUp&&workflow.rules[0]?.id==='采购入库纠错'&&
       /^(?:是|在|就是|已找到)?(?:采购)?入库单(?:上|里|上的)?$/.test(short);
@@ -1140,7 +1148,7 @@ export class ReplyOrchestrator {
       ruleIds.length===1 && ruleIds[0]==='零售扫码' && sources.some(s=>/零售收费.*扫.*追溯码/.test(s))
         ? '老师您好，上一张截图里【零售收费】页面有“扫码”入口，请在这里扫描这盒药的追溯码。如果已经扫过仍有提示，麻烦告诉我扫码后显示的内容。'
         : undefined;
-    const rawDraft = scoped?.answer ?? approvedDraft ?? scanFollowUp ?? (!vision && workflow.rules.length===1 && (confirmedScene||userText.length<=70) && !/另外|还有一个|顺便/.test(userText)
+    const rawDraft = continuation?.draft ?? scoped?.answer ?? approvedDraft ?? scanFollowUp ?? (!vision && workflow.rules.length===1 && (confirmedScene||userText.length<=70) && !/另外|还有一个|顺便/.test(userText)
       ? workflow.rules[0].draft?.(draftInput) : undefined);
     // 防机械复读：若草稿与上一轮客服回复归一化后完全一致，在 LLM 模式下交由模型针对客户新疑虑差异化作答
     const wouldRepeatDraft = Boolean(

@@ -16,6 +16,7 @@ import {AiReplyGenerator} from '../ai/llm.js';
 import {OpenAiVisionAnalyzer,actionLabels,pages as visionPages,terminals as visionTerminals,type VisionAnalysis} from '../ai/vision.js';
 import {InMemorySessionStore,type PendingTopic} from '../store/memoryStore.js';
 import type {LongEvalReport} from '../evaluation/longDialogMetrics.js';
+import {findWorkflowSpecs} from '../domain/workflowSpecs.js';
 import {businessCatalog,businessNodes,classifyBusiness} from '../domain/business.js';
 import {getAllWorkflows,workflows,workflowHit,planWorkflow} from '../domain/workflows.js';
 import {compilePlaybook,loadPlaybooks,savePlaybook,validatePlaybook,type SopPlaybookRecord} from '../domain/sopPlaybooks.js';
@@ -309,9 +310,17 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     const examples=index?.listItems().filter(i=>i.type==='reviewed').map(i=>classifyBusiness(i.question)?.id)??[];
     const business=businessCatalog.map(node=>{
       const rule=rules.find(r=>r.id===node.id);
-      return {...node,title:rule?.title,ready:!!rule?.ready,examples:examples.filter(id=>id===node.id).length};
+      const [spec]=findWorkflowSpecs([node.id]);
+      const process=spec && {
+        preconditions:spec.preconditions,steps:spec.steps,
+        exceptions:spec.exceptions.map(({label,guidance,escalate})=>({label,guidance,escalate})),
+      };
+      return {...node,process,title:rule?.title,ready:!!rule?.ready,examples:examples.filter(id=>id===node.id).length};
     });
-    const handoffLearnings=runtime.listHandoffLearnings();
+    const handoffLearnings=runtime.listHandoffLearnings().map(item=>{
+      const workflowId=classifyBusiness(item.customerQuestion)?.id;
+      return {...item,workflowId};
+    });
     const resolutionStats=runtime.getResolutionStats(7);
     return {correctionVersion:3,business,evaluation,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,resolutionStats,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,handoffLearnings,rules,playbooks,corrections};
   });

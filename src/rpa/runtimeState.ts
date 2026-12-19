@@ -4,6 +4,7 @@ import {configurePhrases} from '../learning/phrases.js';
 import {loadCorrections, prepareCorrection, reviewKey, commitReviewedCorrection, type Correction} from '../kb/corrections.js';
 import {
   HandoffLearningStore,
+  normalizeFingerprintText,
   draftResolutionWithLlm,
   type HandoffLearningCandidate,
   type LlmPolishedDraft,
@@ -984,7 +985,7 @@ export class RpaRuntimeController {
     }
     const tail = domMessages.slice(-12);
     let added = false;
-    let addedStaff = false;
+    let addedLearningTurn = false;
     for (const m of tail) {
       const key = `${m.role}:${m.text.replace(/\s+/g, '')}`;
       const prev = existingByKey.get(key);
@@ -999,8 +1000,8 @@ export class RpaRuntimeController {
       existing.messages.push(entry);
       existingByKey.set(key, entry);
       added = true;
-      if (m.role === 'staff') {
-        addedStaff = true;
+      if (m.role === 'staff' || m.role === 'visitor') {
+        addedLearningTurn = true;
       }
     }
     if (added) {
@@ -1009,7 +1010,7 @@ export class RpaRuntimeController {
       }
       existing.updatedAt = Date.now();
     }
-    if (addedStaff) {
+    if (addedLearningTurn) {
       this.tryIngestHandoffLearning(existing);
     }
   }
@@ -1025,7 +1026,7 @@ export class RpaRuntimeController {
       existing.messages.splice(0, existing.messages.length - 80);
     }
     existing.updatedAt = Date.now();
-    if (entry.role === 'staff') {
+    if (entry.role === 'staff' || entry.role === 'visitor') {
       this.tryIngestHandoffLearning(existing);
     }
   }
@@ -1068,6 +1069,10 @@ export class RpaRuntimeController {
       }
       if(existing.status!=='pending')throw Error('该记录已处理，请刷新待审核列表');
       if(edited.updatedAt!==undefined && edited.updatedAt!==existing.updatedAt)throw Error('待审内容已更新，请重新核对');
+      if(existing.feedback==='explicit_unresolved' &&
+        [existing.suggestedAnswer,existing.staffMessages.join('')].some(answer=>
+          normalizeFingerprintText(edited.answer??'')===normalizeFingerprintText(answer)))
+        throw Error('客户反馈未解决，请核实并改写方案后再入库');
       const correction=prepareCorrection({
         question:edited.question,answer:edited.answer,enabled:true,updatedAt:Date.now(),
       });
@@ -1104,6 +1109,7 @@ export class RpaRuntimeController {
     if (existing.status !== 'pending') {
       throw new Error('仅支持对「待审核」状态的记录生成 AI 润色草稿');
     }
+    if(existing.feedback==='explicit_unresolved')throw Error('客户反馈未解决，请人工核实并改写方案');
     const draft = await draftResolutionWithLlm(existing, this.config);
     if(this.handoffLearningStore.get(id)?.updatedAt!==existing.updatedAt)throw Error('待审内容已更新，请重新核对');
     const candidate = this.handoffLearningStore.updateDraft(id, {
