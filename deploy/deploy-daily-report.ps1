@@ -8,8 +8,10 @@
     设置北京时间 Asia/Shanghai 与每晚 21:10 定时任务（幂等不重复）。
 
 .EXAMPLE
-    # 首次部署（推荐带 -DryRun 立即验证拉取与分析，不推企微群）
-    .\deploy\deploy-daily-report.ps1 -WecomWebhook "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx" -DryRun
+    # 先在临时目录中验证拉取与分析，不更新正式代码、补跑日期或定时任务，不推企微群
+    .\deploy\deploy-daily-report.ps1 -DryRun
+    # 验证成功后再部署
+    .\deploy\deploy-daily-report.ps1
 
 .EXAMPLE
     # 后续只更新 .py 规则脚本（保留云端 .env 密钥，跳过依赖安装）
@@ -76,17 +78,18 @@ foreach ($name in $requiredFiles) {
 
 $target = "$ServerUser@$ServerHost"
 $tmpArchive = Join-Path ([System.IO.Path]::GetTempPath()) ("spectrum-daily-report-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + ".tar.gz")
+$remoteArchive = '/tmp/' + [System.IO.Path]::GetFileName($tmpArchive)
 
 try {
     Write-Host "[1/3] 打包 7 个核心 Python 脚本（跳过 Windows/SCF 旧依赖目录）..." -ForegroundColor Yellow
-    $tarArgs = @('-czf', $tmpArchive, '-C', $SourceDir) + $requiredFiles
+    $tarArgs = @('-czf', $tmpArchive, '-C', $SourceDir) + $requiredFiles + @('-C', $PSScriptRoot, 'report_runner.py')
     & tar @tarArgs
     if ($LASTEXITCODE -ne 0) {
         throw "tar 打包失败（退出码 $LASTEXITCODE）"
     }
 
     Write-Host "[2/3] 上传代码包到 $target ..." -ForegroundColor Yellow
-    & scp $tmpArchive "${target}:/tmp/spectrum-daily-report.tar.gz"
+    & scp $tmpArchive "${target}:$remoteArchive"
     if ($LASTEXITCODE -ne 0) {
         throw "scp 上传失败（退出码 $LASTEXITCODE）"
     }
@@ -102,6 +105,7 @@ try {
     $remoteScript = @'
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 REMOTE_DIR="__REMOTE_DIR__"
 SKIP_DEPS="__SKIP_DEPS__"
@@ -111,9 +115,24 @@ QIYU_KEY_VAL="$(printf '%s' '__B64_APPKEY__' | base64 -d)"
 QIYU_SECRET_VAL="$(printf '%s' '__B64_APPSECRET__' | base64 -d)"
 CRON_EXPR="$(printf '%s' '__B64_CRON__' | base64 -d)"
 
+PROD_DIR="$REMOTE_DIR"
+ARCHIVE="__REMOTE_ARCHIVE__"
+if [ "$DRY_RUN" = "1" ]; then
+  REMOTE_DIR="$(mktemp -d /tmp/spectrum-report-test.XXXXXXXX)"
+  readonly TEST_DIR="$REMOTE_DIR"
+  trap '[[ "$TEST_DIR" == /tmp/spectrum-report-test.???????? ]] && rm -rf -- "$TEST_DIR"' EXIT
+  if [ -f "$PROD_DIR/.env" ]; then cp "$PROD_DIR/.env" "$REMOTE_DIR/.env"; fi
+  if [ -x "$PROD_DIR/.venv/bin/python" ] && [ -x "$PROD_DIR/.venv/bin/pip" ]; then
+    ln -s "$PROD_DIR/.venv" "$REMOTE_DIR/.venv"
+    SKIP_DEPS=1
+  fi
+elif ! command -v flock >/dev/null; then
+  echo "[remote] 缺少 flock，未安装日报定时任务。" >&2
+  exit 1
+fi
 mkdir -p "$REMOTE_DIR/out"
-tar -xzf /tmp/spectrum-daily-report.tar.gz -C "$REMOTE_DIR"
-rm -f /tmp/spectrum-daily-report.tar.gz
+tar -xzf "$ARCHIVE" -C "$REMOTE_DIR"
+rm -f -- "$ARCHIVE"
 
 # 1. 配置独立 Python 虚拟环境（不污染系统 Python，不冲突 Docker）
 if [ "$SKIP_DEPS" != "1" ] || [ ! -x "$REMOTE_DIR/.venv/bin/pip" ]; then
@@ -176,6 +195,15 @@ upsert_env "QIYU_APP_KEY" "$QIYU_KEY_VAL"
 upsert_env "QIYU_APP_SECRET" "$QIYU_SECRET_VAL"
 chmod 600 "$ENV_FILE"
 
+if [ "$DRY_RUN" = "1" ]; then
+  cd "$REMOTE_DIR"
+  set -a
+  source "$ENV_FILE"
+  set +a
+  REPORT_STATE_FILE="$PROD_DIR/out/last_report_date.txt" "$REMOTE_DIR/.venv/bin/python" "$REMOTE_DIR/report_runner.py" --dry-run </dev/null
+  exit 0
+fi
+
 # 3. 生成定时运行入口脚本（nice -n 10 降低 CPU 优先级，不影响在线 RPA）
 cat > "$REMOTE_DIR/run_daily.sh" <<EOF
 #!/usr/bin/env bash
@@ -185,7 +213,7 @@ set -a
 source "$ENV_FILE"
 set +a
 echo "====== \$(date '+%F %T %Z') 启动光谱云诊日报 ======"
-exec nice -n 10 "$REMOTE_DIR/.venv/bin/python" "$REMOTE_DIR/index.py"
+exec flock -n "$REMOTE_DIR/out/report.lock" nice -n 10 "$REMOTE_DIR/.venv/bin/python" "$REMOTE_DIR/report_runner.py"
 EOF
 chmod +x "$REMOTE_DIR/run_daily.sh"
 
@@ -206,18 +234,11 @@ if ! grep -qE '^WECOM_WEBHOOK=https://' "$ENV_FILE"; then
   echo "               请重新执行部署脚本传入 -WecomWebhook，或编辑 $ENV_FILE 补填。"
 fi
 
-if [ "$DRY_RUN" = "1" ]; then
-  echo "[remote] 正在执行 --dry-run 干跑测试（仅拉取分析，不向企微群推送）..."
-  cd "$REMOTE_DIR"
-  set -a
-  source "$ENV_FILE"
-  set +a
-  "$REMOTE_DIR/.venv/bin/python" "$REMOTE_DIR/daily_report.py" --dry-run
-fi
 '@
 
     $remoteScript = $remoteScript.
         Replace('__REMOTE_DIR__', $RemoteDir).
+        Replace('__REMOTE_ARCHIVE__', $remoteArchive).
         Replace('__SKIP_DEPS__', $skipDepsFlag).
         Replace('__DRY_RUN__', $dryRunFlag).
         Replace('__B64_WEBHOOK__', $b64Webhook).
@@ -226,13 +247,21 @@ fi
         Replace('__B64_CRON__', $b64Cron).
         Replace("`r`n", "`n")
 
-    Write-Host "[3/3] 远端安装依赖、配置 .env 与北京时间定时任务 ($CronExpr)..." -ForegroundColor Yellow
+    if ($DryRun) {
+        Write-Host '[3/3] 临时目录验证日报，不推送、不安装定时任务...' -ForegroundColor Yellow
+    } else {
+        Write-Host "[3/3] 远端安装依赖、配置 .env 与北京时间定时任务 ($CronExpr)..." -ForegroundColor Yellow
+    }
     $remoteScript | & ssh $target 'bash -s'
     if ($LASTEXITCODE -ne 0) {
         throw "远端配置执行失败（退出码 $LASTEXITCODE）"
     }
 
     Write-Host ''
+    if ($DryRun) {
+        Write-Host '日报试跑完成，正式代码和定时任务未修改。' -ForegroundColor Green
+        return
+    }
     Write-Host '✅ 光谱云诊每日会话质量日报已部署完成！' -ForegroundColor Green
     Write-Host "   - 远端目录：$RemoteDir"
     Write-Host "   - 报告输出：$RemoteDir/out（自动保留最近 7 份）"
