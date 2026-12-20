@@ -1200,3 +1200,82 @@ test('热切换浏览器（启动/关闭 noVNC 画布）期间 pollLoop 不退�
   assert.ok(scans >= 2, `expected >= 2 scans after relaunch, got ${scans}`);
   assert.ok(runtime.getSnapshot().pollCount >= 2);
 });
+
+test('告警推送包含具体影响与处理指引、优雅停机不误报 browser_down、恢复后闭环通知并重置冷却', async () => {
+  const { AlertNotifier } = await import('../src/rpa/alertNotifier.js');
+
+  const sentBodies: Array<Record<string, unknown>> = [];
+  const mockFetch = (async (_url: string | URL, init?: RequestInit) => {
+    sentBodies.push(JSON.parse(String(init?.body || '{}')));
+    return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
+  }) as typeof fetch;
+
+  const notifier = new AlertNotifier(
+    () => 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test',
+    () => 600_000,
+    mockFetch,
+  );
+
+  // 未告警前调用 resolve 不发噪音
+  const noOp = await notifier.resolve('qiyu_captcha', { title: '恢复', detail: '已登录' });
+  assert.equal(noOp.sent, false);
+
+  const t0 = 1_700_000_000_000;
+  const r1 = await notifier.notify(
+    {
+      code: 'qiyu_captcha',
+      severity: 'error',
+      title: '七鱼登录触发人机安全验证，需人工介入',
+      detail: '登录页出现「点击完成验证」安全校验',
+      impact: '云端 AI 暂时无法接收新客户咨询',
+      action: '打开控制台点「登录七鱼」→「启动 noVNC 远程验证」',
+      context: '模式=仅填草稿(演练) ｜ 七鱼=触发安全验证 ｜ 坐席=离线',
+    },
+    { now: t0 },
+  );
+  assert.equal(r1.sent, true);
+  const content1 = String((sentBodies[0].text as { content?: string })?.content || '');
+  assert.ok(content1.includes('🚨【严重告警】七鱼登录触发人机安全验证'));
+  assert.ok(content1.includes('问题现象：登录页出现「点击完成验证」安全校验'));
+  assert.ok(content1.includes('业务影响：云端 AI 暂时无法接收新客户咨询'));
+  assert.ok(content1.includes('建议处理：打开控制台点「登录七鱼」→「启动 noVNC 远程验证」'));
+  assert.ok(content1.includes('当前现场：模式=仅填草稿(演练)'));
+
+  // 故障恢复发送闭环通知并清除冷却
+  const rec = await notifier.resolve(
+    'qiyu_captcha',
+    { title: '七鱼安全验证已通过并恢复登录', detail: '已重新进入七鱼在线会话页' },
+    { now: t0 + 5_000 },
+  );
+  assert.equal(rec.sent, true);
+  const content2 = String((sentBodies[1].text as { content?: string })?.content || '');
+  assert.ok(content2.includes('✅【故障恢复】七鱼安全验证已通过并恢复登录'));
+
+  // 清除冷却后同编码再次故障可立即告警
+  const r2 = await notifier.notify(
+    { code: 'qiyu_captcha', severity: 'error', title: '再次触发验证', detail: '需要人工处理' },
+    { now: t0 + 10_000 },
+  );
+  assert.equal(r2.sent, true);
+
+  // 优雅停机（graceful: true）不触发 browser_down 误报
+  const cfg = loadConfig();
+  cfg.console.metricsFile = '';
+  cfg.console.stateFile = '';
+  cfg.console.alertWebhookUrl = 'http://127.0.0.1:1/never-called';
+  const runtime = new RpaRuntimeController(cfg, new InMemorySessionStore());
+  let emitted = 0;
+  runtime.emitAlert = (async () => {
+    emitted += 1;
+    return { sent: true };
+  }) as typeof runtime.emitAlert;
+
+  runtime.updateBrowserStatus(true, '运行中 (无头)');
+  runtime.updateBrowserStatus(false, '服务正常停止/重启中', { graceful: true });
+  assert.equal(emitted, 0);
+
+  // 非优雅崩溃才触发 browser_down 告警
+  runtime.updateBrowserStatus(true, '运行中 (无头)');
+  runtime.updateBrowserStatus(false, '浏览器实例已关闭或意外断开');
+  assert.equal(emitted, 1);
+});

@@ -504,22 +504,71 @@ export class RpaRuntimeController {
     this.loadMetricsFromDisk();
   }
 
-  updateBrowserStatus(alive: boolean, detail: string): void {
+  private buildAlertContextSnapshot(): string {
+    const modeLabel: Record<RpaRunMode, string> = {
+      auto: '全自动发送',
+      dry_run: '仅填草稿(演练)',
+      paused: '已暂停监听',
+    };
+    const loginLabel = this.qiyuCaptchaBlocked
+      ? '触发安全验证'
+      : this.qiyuLoggedIn === true
+        ? '已登录'
+        : this.qiyuLoggedIn === false
+          ? '未登录/掉线'
+          : '检测中';
+    const agentLabel =
+      this.agentStatus === 'online'
+        ? `在线(${this.agentStatusText || '在线'})`
+        : this.agentStatus === 'offline'
+          ? `离线(${this.agentStatusText || '已下线'})`
+          : '未检测';
+    const sessions = Array.from(this.sessions.values());
+    const activeSessions = sessions.filter((s) => s.status !== 'transferred').length;
+    const humanTakeover = sessions.filter((s) => s.status === 'human').length;
+    const pendingDrafts = sessions.filter((s) => Boolean(s.pendingDraft)).length;
+    return [
+      `模式=${modeLabel[this.mode]}`,
+      `七鱼=${loginLabel}`,
+      `坐席=${agentLabel}`,
+      `活跃会话=${activeSessions}`,
+      pendingDrafts > 0 ? `待发草稿=${pendingDrafts}` : '',
+      humanTakeover > 0 ? `待人工=${humanTakeover}` : '',
+      `模型=${this.config.ai.model}`,
+    ]
+      .filter(Boolean)
+      .join(' ｜ ');
+  }
+
+  updateBrowserStatus(alive: boolean, detail: string, options?: { graceful?: boolean }): void {
     const prev = this.browserAlive;
     this.browserAlive = alive;
     this.browserDetail = detail;
+    if (alive && prev === false) {
+      void this.resolveAlert('browser_down', {
+        title: '云端七鱼浏览器进程已恢复运行',
+        detail: `浏览器已重新拉起并恢复正常（${detail}）`,
+      });
+      return;
+    }
     if (prev !== false && !alive) {
+      if (options?.graceful) {
+        // 发版重启或手动优雅停机不触发「严重告警」，避免误报刷屏
+        return;
+      }
       void this.emitAlert({
         code: 'browser_down',
         severity: 'error',
-        title: '浏览器实例异常/已断开',
+        title: '云端七鱼浏览器进程意外断开',
         detail,
+        impact: 'RPA 无法监听七鱼工作台消息，AI 自动接待与转人工功能均已中断',
+        action: '请查看控制台实时日志或登录服务器检查容器内存/日志（docker logs --tail 80 guangpu-ai-rpa），必要时重启容器恢复',
       });
     }
   }
 
   noteQiyuLoginPage(): void {
-    if (!this.qiyuCaptchaBlocked) this.updateQiyuLoginStatus(false,'七鱼停留在登录页，请重新登录');
+    if (!this.qiyuCaptchaBlocked) this.updateQiyuLoginStatus(false, '七鱼停留在登录页，请重新登录');
   }
 
   updateQiyuLoginStatus(loggedIn: boolean, detail: string, captchaBlocked = false): void {
@@ -528,28 +577,57 @@ export class RpaRuntimeController {
     this.qiyuLoggedIn = loggedIn;
     this.qiyuLoginDetail = detail;
     this.qiyuCaptchaBlocked = captchaBlocked;
+    if (loggedIn) {
+      void this.resolveAlert('qiyu_captcha', {
+        title: '七鱼安全验证已通过并恢复登录',
+        detail: `已重新进入七鱼在线会话页（${detail}）`,
+      });
+      void this.resolveAlert('qiyu_logged_out', {
+        title: '七鱼坐席已重新登录恢复正常',
+        detail: `已重新进入七鱼在线会话页（${detail}）`,
+      });
+      return;
+    }
     if (captchaBlocked && !prevCaptcha) {
       void this.emitAlert({
         code: 'qiyu_captcha',
         severity: 'error',
-        title: '七鱼登录触发图形/滑块验证码，需人工介入',
+        title: '七鱼登录触发人机安全验证，需人工介入',
         detail,
+        impact: '云端坐席停留在登录页，后台自动登录已暂停，暂时无法接收和回复客户消息',
+        action: '请打开 AI 控制台 → 点击「登录七鱼」→「启动 noVNC 远程验证」亲自完成验证并登录，完成后关闭画布省内存并点击「上线」',
       });
     } else if (prevLoggedIn === true && !loggedIn && !captchaBlocked) {
       void this.emitAlert({
         code: 'qiyu_logged_out',
         severity: 'error',
-        title: '七鱼坐席已掉线/被挤出登录页',
+        title: '七鱼坐席已掉线或被其他设备挤出登录页',
         detail,
+        impact: '云端七鱼工作台已退回登录页，AI 暂时无法接待新进线客户',
+        action: '1）若系本人在电脑临时接管请忽略；2）需云端恢复接待时，打开控制台点「登录七鱼」查看画面并重新登录上线（建议为云端配置独立七鱼子账号避免挤号）',
       });
     }
   }
 
   async emitAlert(
-    input: { code: string; severity: AlertSeverity; title: string; detail: string },
+    input: {
+      code: string;
+      severity: AlertSeverity;
+      title: string;
+      detail: string;
+      impact?: string;
+      action?: string;
+      context?: string;
+    },
     bypassCooldown = false,
   ) {
-    const res = await this.alertNotifier.notify(input, { bypassCooldown });
+    const res = await this.alertNotifier.notify(
+      {
+        ...input,
+        context: input.context ?? this.buildAlertContextSnapshot(),
+      },
+      { bypassCooldown },
+    );
     if (res.sent) {
       this.addLog('info', `已推送异常告警通知：${input.title}`);
     } else if (res.error) {
@@ -558,13 +636,29 @@ export class RpaRuntimeController {
     return res;
   }
 
+  async resolveAlert(
+    code: string,
+    input: { title: string; detail: string; context?: string },
+  ) {
+    const res = await this.alertNotifier.resolve(code, {
+      ...input,
+      context: input.context ?? this.buildAlertContextSnapshot(),
+    });
+    if (res.sent) {
+      this.addLog('info', `已推送故障恢复通知：${input.title}`);
+    }
+    return res;
+  }
+
   async sendTestAlert() {
+    const kbCount = this.kbRetriever?.size ?? 0;
     return this.emitAlert(
       {
         code: 'manual_test',
         severity: 'info',
         title: '光谱云诊 AI 客服告警通道测试成功',
-        detail: `当前模式=${this.mode}，模型=${this.config.ai.model}，知识库=${this.kbRetriever?.size ?? 0} 条`,
+        detail: `告警推送通道连通正常，已加载知识库 ${kbCount} 条，当前已接入七鱼异常、安全验证、模型故障、巡检停摆与恢复闭环通知`,
+        action: '无需处理；后续若出现掉线、触发验证、大模型异常或巡检停摆，将按 10 分钟同类冷却自动推送具体原因与处理指引',
       },
       true,
     );
@@ -651,6 +745,17 @@ export class RpaRuntimeController {
         humanTakeover,
       };
       issues.push({ code: 'poll_stalled', level: 'error', message: `RPA 巡检心跳停摆 ${staleSec} 秒` });
+      if ((staleSec ?? 0) >= 60 && this.browserAlive !== false && this.qiyuLoggedIn !== false) {
+        const lastTime = new Date(this.lastPollAt).toLocaleTimeString('zh-CN', { hour12: false });
+        void this.emitAlert({
+          code: 'poll_stalled',
+          severity: 'error',
+          title: 'RPA 消息巡检心跳长时间停摆',
+          detail: `巡检心跳已连续停摆 ${staleSec} 秒（上次巡检时间：${lastTime}，累计巡检 ${this.pollCount} 次）`,
+          impact: '新进线客户消息可能无法被及时抓取、生成回复或自动转人工',
+          action: '请打开控制台查看「实时运行日志」和「登录七鱼」实时画面确认是否卡死，必要时重启云端容器',
+        });
+      }
     } else if (pendingDrafts >= 5 || humanTakeover >= 5) {
       pollingCheck = {
         ok: true,
@@ -755,6 +860,7 @@ export class RpaRuntimeController {
   }
 
   updateAgentStatus(status: AgentOnlineState, rawText?: string): void {
+    const prev = this.agentStatus;
     this.agentStatus = status;
     this.agentStatusCheckedAt = Date.now();
     if (rawText) {
@@ -763,6 +869,26 @@ export class RpaRuntimeController {
       this.agentStatusText = '在线';
     } else if (status === 'offline') {
       this.agentStatusText = '已下线/挂起';
+    }
+    if (status === 'online') {
+      void this.resolveAlert('agent_offline', {
+        title: '七鱼坐席已恢复在线接待',
+        detail: `当前坐席状态已恢复为「${this.agentStatusText}」`,
+      });
+    } else if (
+      prev === 'online' &&
+      status === 'offline' &&
+      (this.desiredAgentOnline || this.mode === 'auto') &&
+      this.qiyuLoggedIn !== false
+    ) {
+      void this.emitAlert({
+        code: 'agent_offline',
+        severity: 'warn',
+        title: '七鱼坐席意外变为离线/挂起状态',
+        detail: `当前运行模式期望坐席保持在线，但检测到七鱼坐席状态变为「${this.agentStatusText}」`,
+        impact: '七鱼将暂停向云端 AI 坐席分配新客户会话',
+        action: '请打开 AI 控制台确认状态后点击「上线」恢复接待；如系人工临时排查请先切换为「暂停监听」',
+      });
     }
   }
 
@@ -786,6 +912,13 @@ export class RpaRuntimeController {
           severity: 'error',
           title: 'AI 大模型接口连续异常/不可用',
           detail,
+          impact: 'AI 暂时无法生成客服回复；为避免误发兜底话术，系统已自动限制或下线坐席接待',
+          action: `请检查模型服务（${this.config.ai.model}）额度、API Key 是否有效及服务器外网连通性；恢复正常后系统会自动发送恢复通知`,
+        });
+      } else if (prev === false) {
+        void this.resolveAlert('llm_down', {
+          title: 'AI 大模型接口已恢复可用',
+          detail: `模型探活已恢复正常（${detail}）`,
         });
       }
     }
@@ -1137,6 +1270,12 @@ export class RpaRuntimeController {
     const now = Date.now();
     this.lastPollAt = now;
     this.pollCount += 1;
+    if (this.alertNotifier.hasActiveAlert('poll_stalled')) {
+      void this.resolveAlert('poll_stalled', {
+        title: 'RPA 消息巡检心跳已恢复正常',
+        detail: `巡检主循环已恢复运行（累计巡检 ${this.pollCount} 次）`,
+      });
+    }
     if (now - this.lastResolutionSweepAt >= 10_000) {
       this.lastResolutionSweepAt = now;
       this.resolutionTracker.sweepSilentResolved(now);

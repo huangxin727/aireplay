@@ -289,7 +289,7 @@ export class QiyuWorkbenchRpa {
   async stop(): Promise<void> {
     this.running = false;
     this.vncManualSessionActive = false;
-    this.deps.runtime.updateBrowserStatus(false, '已手动停止');
+    this.deps.runtime.updateBrowserStatus(false, '服务正常停止/重启中', { graceful: true });
     if (this.context) {
       await this.context.close();
       this.context = undefined;
