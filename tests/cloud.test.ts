@@ -551,6 +551,50 @@ test('草稿确认前核对版本和最新气泡，过期或客户刚补图时�
   assert.equal(calls,0);
 });
 
+test('在线演练确认时重新获取聊天框，文字只提交一次，图片仍核对会话和接管状态',async()=>{
+  const {QiyuWorkbenchRpa}=await import('../src/rpa/qiyuWorkbenchRpa.js');
+  for(const kind of ['sent','switched','takeover','unconfirmed','login']){
+    const store=new InMemorySessionStore();
+    const cfg=loadConfig();
+    Object.assign(cfg.console,{stateFile:'',metricsFile:'',alertWebhookUrl:''});
+    const runtime=new RpaRuntimeController(cfg,store);
+    runtime.setMode('dry_run');
+    runtime.updateAgentStatus('online','在线');
+    const sid='session-22';
+    const draft={text:'操作说明',visitorText:'如何操作',rawVisitorText:'如何操作',source:'clarify',replyImages:['test.png'],createdAt:88};
+    runtime.recordPendingDraft(sid,'New',draft);
+    const turn=[{text:'如何操作',imageUrls:['test.jpg'],afterStaff:true}];
+    const rpa=new QiyuWorkbenchRpa({store,config:cfg,runtime,orchestrator:{recordExchange(){}}} as any);
+    let frames=0,clicks=0,uploads=0,active=sid;
+    const page={url:()=>kind==='login'?'https://example.invalid/login':'https://example.invalid/chat/?id=22'};
+    const input={click:async()=>{},fill:async()=>{},evaluate:async()=>draft.text};
+    const file={count:async()=>1,setInputFiles:async(file:unknown)=>{if(typeof file==='string')uploads++}};
+    const frame={page:()=>page,waitForTimeout:async()=>{},locator:()=>({first:()=>file,last:()=>({count:async()=>0})})};
+    Object.assign(rpa,{
+      resolveWorkbenchPage:()=>page,activateSessionInSidebar:async()=>true,
+      resolveChatFrame:async()=>++frames===1?{frame:{},input:null}:{frame,input},
+      readActiveSessionId:async()=>active,isLastMessageFromVisitor:async()=>true,
+      readVisitorMessages:async()=>turn,
+      findFirstVisible:async()=>({click:async(opts:any)=>{if(!opts.trial)clicks++}}),
+      readMessageTexts:async()=>kind!=='unconfirmed'&&clicks?[draft.text]:[],
+      countRightMsgBubbles:async()=>({total:clicks+uploads,hasUploading:false,failed:false}),
+      prepareFastImage:async()=>{
+        if(kind==='switched')active='session-23';
+        if(kind==='takeover')store.setHumanTakeover(sid,true);
+        return 'test.png';
+      }
+    });
+    (rpa as any).pendingDraftMeta.set(sid,{fingerprint:visitorTurn(turn).fingerprint,rawImageUrls:[]});
+    const result=await rpa.sendPendingDraft(sid,draft.text,draft.createdAt);
+    assert.equal(result.ok,!['unconfirmed','login'].includes(kind),kind);
+    if(kind==='login')assert.match(result.error!,/未登录/);
+    if(['switched','takeover'].includes(kind))assert.match(result.warning!,/0\/1/);
+    assert.equal(uploads,kind==='sent'?1:0);
+    assert.equal((await rpa.sendPendingDraft(sid,draft.text,draft.createdAt)).ok,false);
+    assert.equal(clicks,kind==='login'?0:1);
+  }
+});
+
 test('6 维健康检查 /health 与 /health/ready 精准感知掉线、验证码、模型宕机与巡检停摆', async (t) => {
   const cfg = loadConfig();
   cfg.console.authPassword = '';

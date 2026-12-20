@@ -249,7 +249,7 @@ export async function startConsoleServer(
       sessionId: string,
       text?: string,
       createdAt?: number,
-    ) => Promise<{ ok: boolean; sentText?: string; imageCount?: number; error?: string }>;
+    ) => Promise<{ ok: boolean; sentText?: string; imageCount?: number; error?: string; warning?: string }>;
     setAgentOnline?: (online: boolean) => Promise<{ ok: boolean; statusText: string }>;
     logoutQiyuAgent?: () => Promise<{ ok: boolean; statusText: string }>;
     onAutoLoginChanged?: (enabled: boolean) => void;
@@ -586,10 +586,18 @@ export async function startConsoleServer(
       if (!debugHooks?.sendDraft) {
         return reply.code(503).send({ ok: false, error: 'RPA 工作台未就绪，无法发送草稿' });
       }
+      if (req.body.text!==undefined && typeof req.body.text!=='string') {
+        return reply.code(400).send({ok:false,error:'请检查草稿文字'});
+      }
       const result = await debugHooks.sendDraft(sessionId, req.body?.text, req.body?.createdAt);
       if (!result.ok) {
+        const draft=runtime.getSessionDetail(sessionId)?.pendingDraft;
+        const error=result.error || '草稿发送失败，请核对七鱼工作台';
+        if(draft && draft.createdAt===req.body.createdAt)draft.sendError=error;
+        runtime.addLog('warn','[人工确认发送] '+error,sessionId);
         return reply.code(400).send(result);
       }
+      if(result.warning)runtime.addLog('warn','[人工确认发送] '+result.warning,sessionId);
       return result;
     },
   );

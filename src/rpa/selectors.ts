@@ -63,9 +63,9 @@ export const DEFAULT_QIYU_SELECTORS: QiyuWorkbenchSelectors = {
     'textarea',
   ],
   sendButton: [
+    'button:visible:text-matches("^\\s*发\\s*送\\s*$")',
+    'button[aria-label="发送"]:visible',
     'button.ant-btn-primary.ant-btn-compact-first-item',
-    'button.ant-btn-primary',
-    'button:has-text("发送")',
     '[class*="send-btn"]',
   ],
 };

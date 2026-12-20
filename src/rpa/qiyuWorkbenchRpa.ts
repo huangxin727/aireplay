@@ -74,6 +74,7 @@ export class QiyuWorkbenchRpa {
     {
       vision?: VisionAnalysis;
       fingerprint: string;
+      submitted?: boolean;
       carry: boolean;
       rawImageUrls: string[];
       workflowIds?: string[];
@@ -641,6 +642,7 @@ export class QiyuWorkbenchRpa {
     }
 
     if (pathname.includes('/login')) {
+      this.deps.runtime.noteQiyuLoginPage();
       this.deps.runtime.updateAgentStatus('offline', '未登录(登录页)');
       return;
     }
@@ -648,6 +650,7 @@ export class QiyuWorkbenchRpa {
       this.deps.runtime.updateAgentStatus('unknown', '不在会话页');
       return;
     }
+    this.deps.runtime.updateQiyuLoginStatus(true,'已登录七鱼会话页');
 
     const detected = await page
       .mainFrame()
@@ -1346,25 +1349,30 @@ export class QiyuWorkbenchRpa {
     forceSend=false,
     expectedTurn?: string,
     currentDraft?: () => boolean,
+    onSubmit?: () => void,
   ): Promise<boolean> {
-    await inputLocator.click();
-    const tagName = await inputLocator.evaluate((el) => el.tagName.toLowerCase());
-    if (tagName === 'textarea' || tagName === 'input') {
-      await inputLocator.fill(text);
-    } else {
-      await inputLocator.evaluate((el, value) => {
-        el.textContent = value;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      }, text);
-    }
+    // 七鱼富文本编辑器需要浏览器真实的输入事件，仅修改 textContent 会出现有字却无法发送。
+    await inputLocator.click({timeout:3000});
+    await inputLocator.fill(text,{timeout:3000});
 
     if (!forceSend && this.deps.runtime.getMode() === 'dry_run') {
       this.deps.runtime.addLog('info', `[演练模式] 已填入输入框并推送至控制台待确认发送`, sessionId);
       return false;
     }
 
-    const before = await this.readMessageTexts(frame, this.selectors.staffMessages);
     const sendBtn = await this.findFirstVisible(frame, this.selectors.sendButton);
+    if (forceSend) {
+      // 等待编辑器提交状态更新。此处只检查可点击，不提交，随后重新核对客户消息。
+      if (sendBtn) await sendBtn.click({trial:true,timeout:2500}).catch(()=>{
+        throw Error('七鱼发送按钮不可用，未提交。请检查坐席是否在线、会话是否已结束或有弹窗遮挡');
+      });
+      const value=await inputLocator.evaluate(el=>el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
+        ? el.value : (el as HTMLElement).innerText);
+      if (normalizeForCompare(value)!==normalizeForCompare(text)) {
+        throw Error('七鱼输入框内容与确认的草稿不一致，未提交，请重新核对');
+      }
+    }
+    const before = await this.readMessageTexts(frame, this.selectors.staffMessages);
     if (expectedTurn && (!await this.isLastMessageFromVisitor(frame)
       || visitorTurn(await this.readVisitorMessages(frame)).fingerprint !== expectedTurn
       || (currentDraft && !currentDraft()))) {
@@ -1382,22 +1390,30 @@ export class QiyuWorkbenchRpa {
     const lastSentAt = this.recentSentReplies.get(dedupKey);
     if (!handoff && lastSentAt && Date.now() - lastSentAt < 60_000) {
       this.deps.runtime.addLog('warn', `已拦截 60 秒内重复回复，避免双发 -> [${sessionId}]`, sessionId);
+      if(forceSend)throw Error('本会话最近 60 秒已发送相同内容，已拦截重复发送');
       return false;
     }
+    onSubmit?.();
     if (sendBtn) {
-      await sendBtn.click();
+      await sendBtn.click({timeout:2000});
       this.deps.runtime.addLog('info', `已点击发送 -> [${sessionId}]`, sessionId);
     } else {
-      await inputLocator.press('Enter');
+      await inputLocator.press('Enter',{timeout:2000});
       this.deps.runtime.addLog('info', `已按 Enter 提交回复 -> [${sessionId}]`, sessionId);
     }
     // 单击发送后检查当前会话的新消息气泡。未确认时不自动重发。
-    for(let i=0;i<15;i++){
+    for(let i=0;i<(forceSend?40:15);i++){
       await frame.waitForTimeout(150);
       if(await this.readActiveSessionId(frame.page(),frame)!==sessionId)break;
       const after=await this.readMessageTexts(frame,this.selectors.staffMessages);
       if(!after.length||normalizeForCompare(after.at(-1)!)!==expected)continue;
       if(after.length<=before.length&&normalizeForCompare(before.at(-1)??'')===expected)continue;
+      if(forceSend){
+        const state=await this.countRightMsgBubbles(frame);
+        if(state.failed)throw Error('七鱼标记本条消息发送失败，请在七鱼会话中核对或重试');
+        if(state.hasUploading || !state.total)continue;
+        if(await this.readActiveSessionId(frame.page(),frame)!==sessionId)break;
+      }
       const sentSet=this.aiSentTexts.get(sessionId)??new Set<string>();
       sentSet.add(expected);
       this.aiSentTexts.set(sessionId,sentSet);
@@ -1470,7 +1486,7 @@ export class QiyuWorkbenchRpa {
   /**
    * 统计右侧客服消息气泡总数（含文字和图片），用于严格等待上一张图发出后再发下一张。
    */
-  private async countRightMsgBubbles(frame: Frame): Promise<{ total: number; hasUploading: boolean }> {
+  private async countRightMsgBubbles(frame: Frame) {
     return frame.evaluate(() => {
       const nodes = Array.from(document.querySelectorAll('.msg.msg-right'));
       const last = nodes[nodes.length - 1];
@@ -1481,7 +1497,9 @@ export class QiyuWorkbenchRpa {
             ),
           )
         : false;
-      return { total: nodes.length, hasUploading };
+      const failed=Boolean(last?.matches('.send-failed, .msg-failed, [data-status="failed"]')
+        || last?.querySelector('.send-failed, .msg-failed, [data-status="failed"], [title="发送失败"], [aria-label="发送失败"]'));
+      return { total: nodes.length, hasUploading, failed };
     });
   }
 
@@ -1497,7 +1515,10 @@ export class QiyuWorkbenchRpa {
     forceSend = false,
   ): Promise<number> {
     let confirmed=0;
-    if (!forceSend && this.deps.runtime.getMode() === 'dry_run') {
+    const canUpload = async () => (forceSend || this.deps.runtime.getMode() === 'auto')
+      && !this.deps.store.isHumanTakeover(sessionId)
+      && await this.readActiveSessionId(frame.page(),frame) === sessionId;
+    if (!forceSend && this.deps.runtime.getMode() !== 'auto') {
       this.deps.runtime.addLog(
         'info',
         `[演练模式] 将附带发送 ${imagePaths.length} 张手册截图（演练模式不实际发送）`,
@@ -1518,14 +1539,14 @@ export class QiyuWorkbenchRpa {
     for (let idx = 0; idx < imagePaths.length; idx += 1) {
       const imgPath = imagePaths[idx];
       try {
-        const fastPath = await this.prepareFastImage(frame, imgPath);
         const before = await this.countRightMsgBubbles(frame);
 
         // 先清空 input 值，确保连续上传时必定触发 change 事件
-        if (this.deps.runtime.getMode() !== 'auto' || this.deps.store.isHumanTakeover(sessionId)
-          || await this.readActiveSessionId(frame.page(), frame) !== sessionId) return confirmed;
+        if (!await canUpload()) return confirmed;
         await fileInput.setInputFiles([]);
-        await fileInput.setInputFiles(fastPath);
+        const upload=await this.prepareFastImage(frame,imgPath);
+        if (!await canUpload()) return confirmed;
+        await fileInput.setInputFiles(upload);
 
         // 若七鱼弹出图片预览/发送确认弹窗，自动点击确认发送按钮
         await frame.waitForTimeout(250);
@@ -1533,14 +1554,17 @@ export class QiyuWorkbenchRpa {
           .locator('.ant-modal-content button.ant-btn-primary, .ant-modal-content button:has-text("发送"), .ant-modal-content button:has-text("确定")')
           .last();
         if ((await confirmBtn.count()) > 0 && (await confirmBtn.isVisible().catch(() => false))) {
-          await confirmBtn.click();
+          if (!await canUpload()) return confirmed;
+          await confirmBtn.click({timeout:2000});
         }
 
         // 严格等待当前这张图出现在右侧气泡且上传状态结束（最多 8 秒），确保顺序不乱
         let uploaded=false;
         for (let step = 0; step < 50; step += 1) {
           await frame.waitForTimeout(160);
+          if(!await canUpload())return confirmed;
           const cur = await this.countRightMsgBubbles(frame);
+          if (cur.total > before.total && cur.failed) throw Error('七鱼提示图片发送失败');
           if (cur.total > before.total && !cur.hasUploading) {
             uploaded=true;
             break;
@@ -1556,7 +1580,7 @@ export class QiyuWorkbenchRpa {
 
         this.deps.runtime.addLog(
           'info',
-          `已按序发送手册截图 (${idx + 1}/${imagePaths.length}) -> [${sessionId}] (${path.basename(fastPath)})`,
+          `已按序发送操作截图 (${idx + 1}/${imagePaths.length}) -> [${sessionId}] (${path.basename(upload)})`,
           sessionId,
         );
       } catch (err) {
@@ -2293,12 +2317,14 @@ export class QiyuWorkbenchRpa {
     sessionId: string,
     overrideText?: string,
     createdAt?: number,
-  ): Promise<{ ok: boolean; sentText?: string; imageCount?: number; error?: string }> {
+  ): Promise<{ ok: boolean; sentText?: string; imageCount?: number; error?: string; warning?: string }> {
     const session = this.deps.runtime.getSessionDetail(sessionId);
     const draft = session?.pendingDraft;
     const meta = this.pendingDraftMeta.get(sessionId);
     const stale = {ok:false,error:'草稿已过期或客户消息已变化，请核对最新会话后再发送'};
     if (!draft || !meta || draft.createdAt !== createdAt) return stale;
+    const uncertain = {ok:false,error:'已尝试提交，但未确认七鱼发送结果。请先查看七鱼会话，已阻止重复提交这份草稿'};
+    if(meta.submitted)return uncertain;
     const finalText = (overrideText !== undefined ? overrideText : draft?.text ?? '').trim();
     if (!finalText) {
       return { ok: false, error: '没有可发送的草稿内容' };
@@ -2310,11 +2336,6 @@ export class QiyuWorkbenchRpa {
       return { ok: false, error: '该会话当前处于人工接管状态，请先恢复 AI 托管或在七鱼发送' };
     }
 
-    const page = this.resolveWorkbenchPage();
-    if (!page) {
-      return { ok: false, error: '未检测到七鱼工作台页面，请先登录七鱼' };
-    }
-
     for (let i = 0; i < 30 && this.processingLock; i += 1) {
       await new Promise((r) => setTimeout(r, 200));
     }
@@ -2323,11 +2344,21 @@ export class QiyuWorkbenchRpa {
     }
 
     this.processingLock = true;
+    let textConfirmed=false;
+    let imageCount=0;
     try {
-      let chat = await this.resolveChatFrame(page);
+      const currentDraft = () => this.pendingDraftMeta.get(sessionId) === meta
+        && this.deps.runtime.getSessionDetail(sessionId)?.pendingDraft?.createdAt === createdAt;
+      if (!currentDraft()) return stale;
+      if (meta.submitted) return uncertain;
+      const page = this.resolveWorkbenchPage();
+      if (!page || /\/login/i.test(page.url?.()??'')) {
+        return {ok:false,error:'云端七鱼未登录，未提交。请先恢复云端登录，若已在本机接管请直接在七鱼回复'};
+      }
+      const previous = await this.resolveChatFrame(page);
       const switched = await this.activateSessionInSidebar(
         page,
-        chat?.frame ?? page.mainFrame(),
+        previous?.frame ?? page.mainFrame(),
         sessionId,
         session.title,
       );
@@ -2337,21 +2368,20 @@ export class QiyuWorkbenchRpa {
           error: `未能切到会话 [${session.title}]，可能已结束或被转接，已取消发送以防串线`,
         };
       }
-      for (let i = 0; i < 8 && !chat; i += 1) {
-        chat = await this.resolveChatFrame(page);
-        if (!chat) await page.waitForTimeout(200);
+      // 切换时地址栏可能先更新，编辑器和本轮图片稍后才挂载。只在完全匹配原草稿时放行。
+      let chat=null;
+      for(let attempt=0;attempt<12;attempt++){
+        if(attempt)await new Promise(resolve=>setTimeout(resolve,180));
+        if(!currentDraft() || this.deps.store.isHumanTakeover(sessionId))return stale;
+        chat=await this.resolveChatFrame(page);
+        if(!chat)continue;
+        if(await this.readActiveSessionId(page,chat.frame)!==sessionId)return stale;
+        if((/^session-\d+$/.test(sessionId) || await this.readActiveSessionTitle(chat.frame,sessionId)===session.title)
+          && await this.isLastMessageFromVisitor(chat.frame)
+          && visitorTurn(await this.readVisitorMessages(chat.frame)).fingerprint===meta.fingerprint)break;
+        if(attempt===11)return stale;
       }
-      if (!chat) {
-        return { ok: false, error: '未在七鱼工作台检测到聊天输入框，请确认处于在线会话页' };
-      }
-
-      const currentDraft = () => this.pendingDraftMeta.get(sessionId) === meta
-        && this.deps.runtime.getSessionDetail(sessionId)?.pendingDraft?.createdAt === createdAt;
-      if (!currentDraft() || this.deps.store.isHumanTakeover(sessionId) ||
-          await this.readActiveSessionId(page,chat.frame) !== sessionId ||
-          (!/^session-\d+$/.test(sessionId) && await this.readActiveSessionTitle(chat.frame,sessionId) !== session.title) ||
-          !await this.isLastMessageFromVisitor(chat.frame) ||
-          visitorTurn(await this.readVisitorMessages(chat.frame)).fingerprint !== meta.fingerprint) return stale;
+      if (!chat) return {ok:false,error:'未检测到七鱼聊天输入框，请核对会话是否已结束或转接'};
       const sent = await this.fillAndOptionallySend(
         chat.frame,
         chat.input,
@@ -2361,14 +2391,14 @@ export class QiyuWorkbenchRpa {
         true,
         meta.fingerprint,
         currentDraft,
+        ()=>{meta.submitted=true},
       );
-      if (!sent) {
-        return { ok: false, error: '已点击发送但未检测到七鱼新消息气泡，请核对工作台状态' };
-      }
-
+      if (!sent) return uncertain;
+      textConfirmed=true;
       this.pendingDraftMeta.delete(sessionId);
+      this.deps.runtime.clearPendingDraft(sessionId);
 
-      const imageCount = draft?.replyImages?.length
+      imageCount = draft?.replyImages?.length
         ? await this.sendImageFiles(chat.frame, sessionId, draft.replyImages, true)
         : 0;
 
@@ -2387,7 +2417,6 @@ export class QiyuWorkbenchRpa {
         },
       );
 
-      this.deps.runtime.clearPendingDraft(sessionId);
       this.deps.runtime.recordReply(
         sessionId,
         session.title,
@@ -2405,11 +2434,17 @@ export class QiyuWorkbenchRpa {
         `[人工确认发送] 已向 [${session.title}] 发送回复${imageCount ? `（附带 ${imageCount} 张截图）` : ''}`,
         sessionId,
       );
-      return { ok: true, sentText: finalText, imageCount };
+      const expected=draft.replyImages?.length??0;
+      const warning=imageCount<expected ? `七鱼已确认文字，截图只确认了 ${imageCount}/${expected} 张。请核对后补发缺少的图片，勿重复发送文字` : undefined;
+      return { ok: true, sentText: finalText, imageCount, warning };
     } catch (err) {
+      if(textConfirmed){
+        this.deps.runtime.addLog('warn','七鱼已确认文字，后续处理异常，请核对附件和会话记录，勿重复发送',sessionId);
+        return {ok:true,sentText:finalText,imageCount,warning:'七鱼已确认文字，请核对附件和会话记录，勿重复发送'};
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      this.deps.runtime.addLog('error', `确认发送草稿失败: ${msg}`, sessionId);
-      return { ok: false, error: msg };
+      if(meta.submitted)return msg.startsWith('七鱼标记')?{ok:false,error:msg}:uncertain;
+      return {ok:false,error:/^[\u4e00-\u9fff]/.test(msg)?msg:'七鱼工作台操作失败，未提交。请检查会话是否可用、输入框和发送按钮是否可操作'};
     } finally {
       this.processingLock = false;
     }

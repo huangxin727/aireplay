@@ -579,6 +579,7 @@
       flex-wrap: wrap;
     }
     .draft-hint { font-size: 12px; color: #92400E; }
+    .draft-error { margin-top:6px; color:var(--danger); font-size:13px; overflow-wrap:anywhere; }
     .kb-hit-src { font-weight: 600; color: var(--ink); word-break: break-all; }
     .kb-hit-body { white-space: pre-wrap; word-break: break-word; color: var(--ink-2); line-height: 1.55; background: #fff; border: 1px solid #EEF2F6; border-radius: 6px; padding: 7px 9px; }
 
@@ -1656,6 +1657,27 @@
     // 演练模式待审核草稿的本地编辑缓存（防止定时刷新冲掉正在修改的文字）
     const draftEdits = {};
     let sendingDraftSid = '';
+    function draftFeedback(s) {
+      const error=s.pendingDraft?.sendError;
+      return '<div role="status" data-draft-status="'+esc(s.sessionId)+'" class="draft-error">'+esc(error||'')+'</div>';
+    }
+    function draftButton(s,textareaId='') {
+      const busy=sendingDraftSid===s.sessionId;
+      const label=textareaId?'确认发送给客户':'确认发送';
+      return `<button class="primary xs" type="button" data-draft-send="${esc(s.sessionId)}" data-label="${label}"
+        ${busy?'disabled':''} onclick="sendDraft(this.dataset.draftSend,'${textareaId}',${s.pendingDraft.createdAt})">${busy?'正在核对七鱼…':label}</button>`;
+    }
+    function updateDraftButtons(sid,error='') {
+      const busy=sendingDraftSid===sid;
+      for(const el of document.querySelectorAll('[data-draft-send]')){
+        if(el.dataset.draftSend!==sid)continue;
+        el.disabled=busy;
+        el.textContent=busy?'正在核对七鱼…':el.dataset.label;
+      }
+      for(const el of document.querySelectorAll('[data-draft-status]')){
+        if(el.dataset.draftStatus===sid)el.textContent=error;
+      }
+    }
 
     function getDraftValue(s) {
       if (!s || !s.pendingDraft) return '';
@@ -1686,9 +1708,10 @@
           <span class="draft-hint">点击「确认发送」后，云端工作台将自动切到该会话并发送给客户</span>
           <div class="op-btns">
             <button class="xs" type="button" ${busy ? 'disabled' : ''} onclick="discardDraft('${esc(s.sessionId)}')">丢弃草稿</button>
-            <button class="primary xs" type="button" ${busy ? 'disabled' : ''} onclick="sendDraft('${esc(s.sessionId)}', '${taId}', ${d.createdAt})">${busy ? '发送中...' : '确认发送给客户'}</button>
+            ${draftButton(s,taId)}
           </div>
         </div>
+        ${draftFeedback(s)}
       </div>`;
     }
     function openDraftEditor(sid) {
@@ -1697,13 +1720,15 @@
       refresh();
     }
     async function sendDraft(sid, textareaId, createdAt) {
-      if (sendingDraftSid) return;
+      if (sendingDraftSid) { showToast('正在处理另一条发送请求，请稍候'); return; }
       const ta = textareaId ? document.getElementById(textareaId) : null;
       const s = latestSessionsMap[sid];
       if (s?.pendingDraft?.createdAt !== createdAt) { showToast('草稿已更新，请重新核对', true); return; }
       const text = ta ? ta.value.trim() : getDraftValue(s).trim();
       if (!text) { showToast('草稿内容不能为空', true); return; }
       sendingDraftSid = sid;
+      updateDraftButtons(sid);
+      let error='';
       lastSessionsRenderKey = '';
       try {
         const res = await fetch('/api/session/send-draft', {
@@ -1713,26 +1738,24 @@
         });
         const data = await res.json();
         if (!res.ok || !data.ok) {
-          showToast(data.error || '发送草稿失败', true);
-          return;
-        }
-        delete draftEdits[sid];
-        showToast('已确认发送给客户' + (data.imageCount ? `（含 ${data.imageCount} 张截图）` : ''));
-        await refresh();
-        if (currentView === 'sessions') await loadSessionsView();
-        if (document.getElementById('sessionDrawerMask').classList.contains('open')) {
-          await openSessionDrawer(sid);
+          error=data.error || '发送草稿失败，请核对七鱼会话';
+        } else {
+          delete draftEdits[sid];
+          showToast(data.warning || ('七鱼已确认发送' + (data.imageCount ? `（含 ${data.imageCount} 张截图）` : '')),Boolean(data.warning));
         }
       } catch (err) {
-        showToast('发送请求失败：' + (err.message || err), true);
+        error='未收到发送结果，请先查看七鱼会话，避免重复发送';
       } finally {
         sendingDraftSid = '';
+        updateDraftButtons(sid,error);
+        if(error)showToast(error,true);
         lastSessionsRenderKey = '';
-        await refresh();
       }
-    }
-    async function sendDraftQuick(sid, createdAt) {
-      await sendDraft(sid, '', createdAt);
+      await refresh();
+      if (currentView === 'sessions') await loadSessionsView();
+      const drawer=document.getElementById('sessionDrawerMask');
+      if (!error && drawer.classList.contains('open') && drawer.dataset.sid===sid) await openSessionDrawer(sid);
+      if(error && latestSessionsMap[sid]?.pendingDraft?.createdAt===createdAt)updateDraftButtons(sid,error);
     }
     async function discardDraft(sid) {
       const res = await fetch('/api/session/discard-draft', {
@@ -2036,7 +2059,7 @@
           <td>${s.pendingDraft ? '<span class="draft-pill">待确认发送</span><div class="clamp-2">' + esc(s.pendingDraft.text) + '</div>' : '<div class="clamp-2">' + esc(s.lastReplyText || '-') + '</div>'}${s.lastSource ? '<div class="src-note">来源: ' + esc(s.lastSource) + '</div>' : ''}</td>
           <td>
             <div class="op-btns">
-              ${s.pendingDraft ? `<button class="primary xs" type="button" onclick="sendDraftQuick('${esc(s.sessionId)}', ${s.pendingDraft.createdAt})">确认发送</button>` : ''}
+              ${s.pendingDraft ? draftButton(s) : ''}
               <button class="xs" type="button" onclick="openSessionDrawer('${esc(s.sessionId)}')">${s.pendingDraft ? '编辑发送' : '查看详情'}</button>
               ${isTransferred
                 ? `<button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
@@ -2044,6 +2067,7 @@
                   ? `<button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
                   : `<button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
             </div>
+            ${s.pendingDraft ? draftFeedback(s) : ''}
           </td>
         </tr>`;
       }).join('');
@@ -2054,6 +2078,7 @@
       if (!res.ok) { showToast('未找到该会话详情', true); return; }
       const s = await res.json();
       latestSessionsMap[s.sessionId] = s;
+      document.getElementById('sessionDrawerMask').dataset.sid=sid;
       document.getElementById('drawerTitle').textContent = s.title;
       document.getElementById('drawerSub').textContent = '会话 ' + s.sessionId + ' · 更新于 ' + new Date(s.updatedAt).toLocaleString();
 
@@ -2686,7 +2711,7 @@
               </td>
               <td>
                 <div class="op-btns">
-                  ${hasDraft ? `<button class="primary xs" type="button" onclick="sendDraftQuick('${esc(s.sessionId)}', ${s.pendingDraft.createdAt})">确认发送</button><button class="xs" type="button" onclick="openDraftEditor('${esc(s.sessionId)}')">编辑草稿</button>` : ''}
+                  ${hasDraft ? draftButton(s)+`<button class="xs" type="button" onclick="openDraftEditor('${esc(s.sessionId)}')">编辑草稿</button>` : ''}
                   <button class="xs" type="button" onclick="toggleContext('${esc(s.sessionId)}')">${isOpen ? '收起上下文' : '查看上下文'}</button>
                   ${isTransferred
                     ? `<button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
@@ -2694,6 +2719,7 @@
                       ? `<button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
                       : `<button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
                 </div>
+                ${hasDraft && !isOpen ? draftFeedback(s) : ''}
               </td>
             </tr>${ctxHtml}`;
           }).join('');

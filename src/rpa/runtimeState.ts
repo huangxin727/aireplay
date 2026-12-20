@@ -79,6 +79,7 @@ export interface AiActivityBanner {
 }
 
 export interface PendingDraft {
+  sendError?: string;
   text: string;
   source: string;
   visitorText: string;
@@ -515,6 +516,10 @@ export class RpaRuntimeController {
         detail,
       });
     }
+  }
+
+  noteQiyuLoginPage(): void {
+    if (!this.qiyuCaptchaBlocked) this.updateQiyuLoginStatus(false,'七鱼停留在登录页，请重新登录');
   }
 
   updateQiyuLoginStatus(loggedIn: boolean, detail: string, captchaBlocked = false): void {
