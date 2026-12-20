@@ -121,15 +121,15 @@ if [ "$SKIP_DEPS" != "1" ] || [ ! -x "$REMOTE_DIR/.venv/bin/pip" ]; then
   if ! python3 -c "import ensurepip" >/dev/null 2>&1; then
     PY_VER="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq
-    apt-get install -y -qq "python${PY_VER}-venv" || apt-get install -y -qq python3-venv
+    apt-get update -qq </dev/null
+    apt-get install -y -qq "python${PY_VER}-venv" </dev/null || apt-get install -y -qq python3-venv </dev/null
   fi
   if [ ! -x "$REMOTE_DIR/.venv/bin/pip" ]; then
     rm -rf "$REMOTE_DIR/.venv"
-    python3 -m venv "$REMOTE_DIR/.venv"
+    python3 -m venv "$REMOTE_DIR/.venv" </dev/null
   fi
-  "$REMOTE_DIR/.venv/bin/pip" install --quiet --upgrade pip -i https://mirrors.aliyun.com/pypi/simple/
-  "$REMOTE_DIR/.venv/bin/pip" install --quiet -i https://mirrors.aliyun.com/pypi/simple/ pandas openpyxl
+  "$REMOTE_DIR/.venv/bin/pip" install --quiet --upgrade pip -i https://mirrors.aliyun.com/pypi/simple/ </dev/null
+  "$REMOTE_DIR/.venv/bin/pip" install --quiet -i https://mirrors.aliyun.com/pypi/simple/ pandas openpyxl </dev/null
 fi
 
 # 2. 幂等生成或增量更新 .env（未传参数时保留服务器上已有密钥）
