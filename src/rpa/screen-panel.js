@@ -2,7 +2,7 @@
  const el=id=>document.getElementById(id);
  const panel=el('screenPanel');
  if(!panel)return;
- const button=add(document.querySelector('header .row'),'button','截图定位');
+ const button=add(el('qualityActions'),'button','截图定位');
  button.style.color='#13584d';
  let index,selected,revision=0,token;
  const follow=el('screenFollow'),history=el('screenHistory'),draft=el('screenDraft');

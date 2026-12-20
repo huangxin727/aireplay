@@ -1,4 +1,5 @@
 import {startsNewTask} from '../ai/conversation.js';
+import {fieldUpload} from '../learning/fieldGuides.js';
 import { resolveTurnImages, TurnDebounce, visitorTurn, type VisitorBubble } from './visitorTurn.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -88,6 +89,8 @@ export class QiyuWorkbenchRpa {
   private lastAutoLoginAt = 0;
   private autoLoginAttempts = 0;
   private navigatedToChatAfterLogin = false;
+  private lastMissingCredWarnAt = 0;
+  private autoLoginPausedWarned = false;
   /** 自动切换「在线」状态冷却与确认标记 */
   private lastOnlineCheckAt = 0;
   private lastStatusPollAt = 0;
@@ -386,14 +389,33 @@ export class QiyuWorkbenchRpa {
   }
 
   /**
-   * 检测到停留在登录页且浏览器已自动填好账号密码时，自动点击「登录」按钮；
+   * 检测到停留在登录页且浏览器已自动填好账号密码（或已配置/手动传入账密）时，自动点击「登录」按钮；
    * 若已登录但停留在首页/后台页，自动跳转进入 /chat 在线会话页。
    * 注意：若检测到图形/滑块验证码弹窗，会立即停止点击并提示人工验证。
    */
-  private async tryAutoLoginAndEnterChat(page: Page): Promise<void> {
+  private async tryAutoLoginAndEnterChat(
+    page: Page,
+    options?: {
+      force?: boolean;
+      username?: string;
+      password?: string;
+      waitForResult?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: 'already_chat' | 'submitted' | 'navigated' | 'captcha' | 'missing_credentials' | 'cooldown' | 'error';
+    detail: string;
+    captchaBlocked?: boolean;
+  }> {
+    const force = Boolean(options?.force);
+    const waitForResult = Boolean(options?.waitForResult);
     const url = page.url();
     const now = Date.now();
-    const isLoginUrl = /\/login/i.test(url);
+    const isLoginUrl = isQiyuLoginUrl(url);
+
+    if (isQiyuChatUrl(url) && !isLoginUrl) {
+      return { ok: true, status: 'already_chat', detail: '已在七鱼在线会话页' };
+    }
 
     // 跨所有 frame 查找登录表单（兼容网易七鱼旧版 u-btn <a>/<div> 按钮以及 iframe 登录框）
     let targetFrame: Frame | null = null;
@@ -408,70 +430,165 @@ export class QiyuWorkbenchRpa {
     }
 
     if (isLoginUrl || (targetFrame && pwdInput)) {
-      if (this.autoLoginAttempts >= 3 || now - this.lastAutoLoginAt < 12000) {
-        return;
+      if (!force) {
+        if (this.autoLoginAttempts >= 3) {
+          if (!this.autoLoginPausedWarned) {
+            this.autoLoginPausedWarned = true;
+            this.deps.runtime.addLog(
+              'warn',
+              '七鱼自动登录连续 3 次未成功已暂停重试；请点击「登录七鱼」查看当前登录画面或重新输入账号密码',
+            );
+          }
+          return {
+            ok: false,
+            status: 'cooldown',
+            detail: '自动登录连续 3 次未成功已暂停，请点击「登录七鱼」重新登录或查看登录画面',
+          };
+        }
+        if (now - this.lastAutoLoginAt < 12000) {
+          return { ok: false, status: 'cooldown', detail: '自动登录冷却中，稍后重试' };
+        }
       }
 
       const workFrame = targetFrame ?? page.mainFrame();
 
-      // 若页面正弹出验证码/滑块验证，不干扰人工操作
-      const hasCaptcha = await workFrame
-        .evaluate(() => {
-          const text = (document.body?.innerText || '').slice(0, 1200);
-          return /拖动滑块|滑动验证|拼图验证|图形验证码|安全验证/.test(text);
-        })
-        .catch(() => false);
-      if (hasCaptcha) {
+      // 跨主文档和登录 iframe 检查是否正弹出验证码/滑块验证，不干扰人工操作
+      const readLoginPageText = async (): Promise<string> => {
+        const parts: string[] = [];
+        for (const f of [workFrame, page.mainFrame()]) {
+          const txt = await f
+            .evaluate(() => (document.body?.innerText || '').slice(0, 1500))
+            .catch(() => '');
+          if (txt && !parts.includes(txt)) parts.push(txt);
+        }
+        return parts.join('\n');
+      };
+
+      const preText = await readLoginPageText();
+      if (detectLoginCaptchaText(preText)) {
         this.lastAutoLoginAt = now;
-        this.deps.runtime.updateQiyuLoginStatus(
-          false,
-          '登录页出现图形/滑块安全验证，需通过 VNC 人工完成验证',
-          true,
-        );
-        this.deps.runtime.addLog('warn', '登录页出现安全验证/验证码，请在浏览器中手动完成验证');
-        return;
+        const msg = '登录页出现图形/滑块或短信安全验证，请查看登录画面或通过 VNC 人工完成验证';
+        this.deps.runtime.updateQiyuLoginStatus(false, msg, true);
+        this.deps.runtime.addLog('warn', msg);
+        return { ok: false, status: 'captcha', detail: msg, captchaBlocked: true };
       }
 
-      // 给浏览器自动填充账号密码留 1.2 秒时间
-      if (this.autoLoginAttempts === 0) {
+      // 给浏览器自动填充账号密码留 1.2 秒时间（仅首轮自动尝试且未手动传入账密时）
+      if (!force && this.autoLoginAttempts === 0 && !options?.username && !options?.password) {
         await page.waitForTimeout(1200);
       }
 
-      // 云端无头模式下，若环境变量配置了坐席账密且输入框为空，自动填入
-      const { loginUsername, loginPassword } = this.deps.config.rpa;
-      if (loginUsername && loginPassword && pwdInput) {
-        const currentPwd = await pwdInput.inputValue().catch(() => '');
-        if (!currentPwd) {
-          const userInput = workFrame
-            .locator('input[type="text"], input[type="email"], input[type="tel"], input:not([type])')
-            .first();
-          if ((await userInput.count().catch(() => 0)) > 0 && (await userInput.isVisible().catch(() => false))) {
-            const currentUser = await userInput.inputValue().catch(() => '');
-            if (!currentUser) {
-              await userInput.fill(loginUsername).catch(() => {});
-            }
-          }
-          await pwdInput.fill(loginPassword).catch(() => {});
-          await page.waitForTimeout(300);
+      // 定位可见的账号输入框（避开隐藏 input 或搜索框）
+      let userInput: Locator | null = null;
+      const userCandidates = workFrame.locator(
+        'input[type="text"], input[type="email"], input[type="tel"], input:not([type])',
+      );
+      const userCount = await userCandidates.count().catch(() => 0);
+      for (let i = 0; i < Math.min(userCount, 12); i += 1) {
+        const cand = userCandidates.nth(i);
+        const visible = await cand.isVisible().catch(() => false);
+        if (!visible) continue;
+        const disabled = await cand.isDisabled().catch(() => false);
+        if (disabled) continue;
+        userInput = cand;
+        const meta = await cand
+          .evaluate((el) => {
+            const inp = el as HTMLInputElement;
+            return `${inp.name || ''} ${inp.id || ''} ${inp.placeholder || ''}`.toLowerCase();
+          })
+          .catch(() => '');
+        if (/account|user|phone|mobile|email|login|账号|手机|邮箱|用户/.test(meta)) {
+          break;
         }
       }
 
-      // 兼容 <button> / <a> / <div> / <input type="submit"> 等各种“登录”按钮
+      // 优先使用本次手动传入的账密；其次使用配置中的账密填补空框
+      const explicitUser = (options?.username ?? '').trim();
+      const explicitPwd = options?.password ?? '';
+      const cfgUser = this.deps.config.rpa.loginUsername;
+      const cfgPwd = this.deps.config.rpa.loginPassword;
+
+      if (pwdInput) {
+        if (explicitUser && userInput) {
+          await userInput.fill(explicitUser).catch(() => {});
+        } else if (cfgUser && userInput) {
+          const curU = await userInput.inputValue().catch(() => '');
+          if (!curU.trim()) {
+            await userInput.fill(cfgUser).catch(() => {});
+          }
+        }
+
+        if (explicitPwd) {
+          await pwdInput.fill(explicitPwd).catch(() => {});
+          await page.waitForTimeout(250);
+        } else if (cfgPwd) {
+          const curP = await pwdInput.inputValue().catch(() => '');
+          if (!curP) {
+            await pwdInput.fill(cfgPwd).catch(() => {});
+            await page.waitForTimeout(250);
+          }
+        }
+      }
+
+      // 检查账号密码是否为空：若为空且未配置账密，绝不空点 3 次锁死，直接给出明确提示！
+      const currentPwd = pwdInput ? await pwdInput.inputValue().catch(() => '') : '';
+      const currentUser = userInput ? await userInput.inputValue().catch(() => '') : '';
+      if (pwdInput && (!currentPwd || (userInput && !currentUser.trim()))) {
+        const missingFields =
+          userInput && !currentUser.trim() && !currentPwd
+            ? '账号和密码'
+            : !currentPwd
+              ? '密码'
+              : '账号';
+        const msg = `停留在七鱼登录页：${missingFields}为空（无头模式不会自动填密码，请点击「登录七鱼」输入账密或配置 RPA_LOGIN_USERNAME/RPA_LOGIN_PASSWORD）`;
+        this.deps.runtime.updateQiyuLoginStatus(false, msg, false);
+        if (force || now - this.lastMissingCredWarnAt >= 60_000) {
+          this.lastMissingCredWarnAt = now;
+          this.deps.runtime.addLog('warn', msg);
+        }
+        return { ok: false, status: 'missing_credentials', detail: msg };
+      }
+
+      // 若页面存在未勾选的用户协议/隐私政策复选框，自动勾选
+      await workFrame
+        .evaluate(() => {
+          const boxes = Array.from(document.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+          for (const box of boxes) {
+            if (box.checked || box.disabled) continue;
+            const labelText = (box.closest('label')?.innerText || box.parentElement?.innerText || '').trim();
+            if (/同意|协议|隐私|条款|agree|terms|privacy/i.test(labelText)) {
+              box.click();
+            }
+          }
+        })
+        .catch(() => {});
+
+      // 兼容 <button> / <a> / <div> / <input type="submit"> 以及中英文“登录/立即登录/Sign in/Login”按钮
       const btnBox = await workFrame
         .evaluate(() => {
           const candidates = Array.from(
             document.querySelectorAll('button, a, div, span, input[type="submit"], input[type="button"]'),
           );
-          let best: { x: number; y: number; area: number; tag: string } | null = null;
+          let best: { x: number; y: number; area: number; tag: string; label: string } | null = null;
           for (const el of candidates) {
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
             const r = el.getBoundingClientRect();
-            if (r.width < 80 || r.height < 28 || r.width > 520 || r.height > 80) continue;
+            if (r.width < 60 || r.height < 26 || r.width > 540 || r.height > 84) continue;
             const rawText =
               el.tagName === 'INPUT'
                 ? (el as HTMLInputElement).value
                 : ((el as HTMLElement).innerText || el.textContent || '');
             const compact = rawText.replace(/\s+/g, '');
-            if (compact !== '登录') continue;
+            const lower = compact.toLowerCase();
+            const matched =
+              compact === '登录' ||
+              compact === '立即登录' ||
+              compact === '账号登录' ||
+              compact === '登錄' ||
+              lower === 'login' ||
+              lower === 'signin';
+            if (!matched) continue;
             const area = r.width * r.height;
             if (!best || area < best.area) {
               best = {
@@ -479,6 +596,7 @@ export class QiyuWorkbenchRpa {
                 y: Math.round(r.top + r.height / 2),
                 area,
                 tag: el.tagName.toLowerCase(),
+                label: compact,
               };
             }
           }
@@ -490,11 +608,40 @@ export class QiyuWorkbenchRpa {
       this.autoLoginAttempts += 1;
 
       if (btnBox) {
-        await page.mouse.click(btnBox.x, btnBox.y);
-        this.deps.runtime.addLog(
-          'info',
-          `检测到七鱼登录页，已自动点击「登录」按钮 (<${btnBox.tag}>, 第 ${this.autoLoginAttempts} 次)`,
-        );
+        let clickX = btnBox.x;
+        let clickY = btnBox.y;
+        let clicked = false;
+        if (workFrame !== page.mainFrame()) {
+          const frameEl = await workFrame.frameElement().catch(() => null);
+          const frameBox = frameEl ? await frameEl.boundingBox().catch(() => null) : null;
+          if (frameBox) {
+            clickX = Math.round(frameBox.x + btnBox.x);
+            clickY = Math.round(frameBox.y + btnBox.y);
+            await page.mouse.click(clickX, clickY);
+            clicked = true;
+          } else {
+            // iframe 偏移获取失败时直接在 frame 内触发元素点击
+            clicked = await workFrame
+              .evaluate(({ x, y }: { x: number; y: number }) => {
+                const target = document.elementFromPoint(x, y) as HTMLElement | null;
+                if (target) {
+                  target.click();
+                  return true;
+                }
+                return false;
+              }, { x: btnBox.x, y: btnBox.y })
+              .catch(() => false);
+          }
+        } else {
+          await page.mouse.click(clickX, clickY);
+          clicked = true;
+        }
+        if (clicked) {
+          this.deps.runtime.addLog(
+            'info',
+            `检测到七鱼登录页，已点击「${btnBox.label}」按钮 (<${btnBox.tag}>, 第 ${this.autoLoginAttempts} 次)`,
+          );
+        }
       } else if (pwdInput) {
         // 兜底：聚焦密码框直接回车提交
         await pwdInput.press('Enter').catch(() => {});
@@ -502,22 +649,79 @@ export class QiyuWorkbenchRpa {
           'info',
           `检测到七鱼登录页，已通过回车提交登录（第 ${this.autoLoginAttempts} 次）`,
         );
+      } else {
+        const msg = '当前停留在七鱼登录页，但未找到密码输入框或登录按钮（可能为扫码登录页，请点「登录七鱼」查看画面）';
+        this.deps.runtime.updateQiyuLoginStatus(false, msg, false);
+        this.deps.runtime.addLog('warn', msg);
+        return { ok: false, status: 'error', detail: msg };
       }
-      return;
+
+      if (!waitForResult) {
+        return { ok: true, status: 'submitted', detail: '已提交七鱼登录，等待页面跳转' };
+      }
+
+      // 手动登录或点「上线」触发时，等待最多 7.5 秒确认跳转结果与页面错误提示
+      for (let i = 0; i < 15; i += 1) {
+        await page.waitForTimeout(500);
+        const curUrl = page.url();
+        if (isQiyuChatUrl(curUrl) && !isQiyuLoginUrl(curUrl)) {
+          this.deps.runtime.updateQiyuLoginStatus(true, '已登录七鱼会话页', false);
+          this.resetAutoLoginCooldown();
+          return { ok: true, status: 'navigated', detail: '已登录并进入七鱼在线会话页' };
+        }
+        if (curUrl.includes('qiyukf.com') && !isQiyuLoginUrl(curUrl)) {
+          try {
+            const origin = new URL(curUrl).origin;
+            const chatUrl = `${origin}/chat/`;
+            this.deps.runtime.addLog('info', `登录成功，正在自动进入在线会话页: ${chatUrl}`);
+            await page.goto(chatUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+            if (isQiyuChatUrl(page.url()) && !isQiyuLoginUrl(page.url())) {
+              this.deps.runtime.updateQiyuLoginStatus(true, '已登录七鱼会话页', false);
+              this.resetAutoLoginCooldown();
+              return { ok: true, status: 'navigated', detail: '已登录并进入七鱼在线会话页' };
+            }
+          } catch {
+            // 继续检查
+          }
+        }
+      }
+
+      const afterText = await readLoginPageText();
+      if (detectLoginCaptchaText(afterText)) {
+        const msg = '提交登录后触发图形/滑块或短信安全验证，请查看登录画面或通过 VNC 人工验证';
+        this.deps.runtime.updateQiyuLoginStatus(false, msg, true);
+        this.deps.runtime.addLog('warn', msg);
+        return { ok: false, status: 'captcha', detail: msg, captchaBlocked: true };
+      }
+
+      const pageErr = extractLoginErrorText(afterText);
+      const errDetail = pageErr
+        ? `登录未通过：${pageErr}`
+        : '已提交登录但仍停留在登录页（可能触发验证码、需切换账号密码页签或账密有误，请点击「刷新画面」查看）';
+      this.deps.runtime.updateQiyuLoginStatus(false, errDetail, false);
+      this.deps.runtime.addLog('warn', errDetail);
+      return { ok: false, status: 'error', detail: errDetail };
     }
 
     // 已登录但当前页不是 /chat（例如停留在七鱼管理后台首页），尝试自动进入 /chat
-    if (url.includes('qiyukf.com') && !this.navigatedToChatAfterLogin) {
+    if (url.includes('qiyukf.com') && (!this.navigatedToChatAfterLogin || force)) {
       this.navigatedToChatAfterLogin = true;
       try {
         const origin = new URL(url).origin;
         const chatUrl = `${origin}/chat/`;
         this.deps.runtime.addLog('info', `检测到已完成登录，正在自动进入在线会话页: ${chatUrl}`);
-        await page.goto(chatUrl, { waitUntil: 'domcontentloaded' });
+        await page.goto(chatUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+        if (isQiyuChatUrl(page.url()) && !isQiyuLoginUrl(page.url())) {
+          this.deps.runtime.updateQiyuLoginStatus(true, '已登录七鱼会话页', false);
+          this.resetAutoLoginCooldown();
+          return { ok: true, status: 'navigated', detail: '已自动跳转进入七鱼会话页' };
+        }
       } catch {
         // 忽略跳转异常，等待下次巡检
       }
     }
+
+    return { ok: false, status: 'error', detail: `当前不在七鱼会话页 (${url})` };
   }
 
   /**
@@ -1544,7 +1748,7 @@ export class QiyuWorkbenchRpa {
         // 先清空 input 值，确保连续上传时必定触发 change 事件
         if (!await canUpload()) return confirmed;
         await fileInput.setInputFiles([]);
-        const upload=await this.prepareFastImage(frame,imgPath);
+        const upload=await fieldUpload(this.deps.config.kb.dir,imgPath) ?? await this.prepareFastImage(frame,imgPath);
         if (!await canUpload()) return confirmed;
         await fileInput.setInputFiles(upload);
 
@@ -1580,7 +1784,7 @@ export class QiyuWorkbenchRpa {
 
         this.deps.runtime.addLog(
           'info',
-          `已按序发送操作截图 (${idx + 1}/${imagePaths.length}) -> [${sessionId}] (${path.basename(upload)})`,
+          `已按序发送操作截图 (${idx + 1}/${imagePaths.length}) -> [${sessionId}] (${typeof upload==='string'?path.basename(upload):upload.name})`,
           sessionId,
         );
       } catch (err) {
@@ -1854,13 +2058,15 @@ export class QiyuWorkbenchRpa {
    * - online=true：启用自动保持在线、立即将七鱼坐席切为「在线」，并恢复 AI 监听（若原为暂停）
    * - online=false：关闭自动上线防止抢回、立即将七鱼坐席切为「挂起/离线」，并暂停 AI 监听
    */
-  async setAgentOnlineState(online: boolean): Promise<{ ok: boolean; statusText: string }> {
+  async setAgentOnlineState(
+    online: boolean,
+  ): Promise<{ ok: boolean; statusText: string; needLogin?: boolean; captchaBlocked?: boolean }> {
     if (online) {
       // 上线前强制做一次大模型健康检查：模型未启动则严禁上线！
       const llmOk = await this.checkLlmHealth();
       if (!llmOk) {
         this.deps.runtime.setDesiredAgentOnline(false);
-        this.deps.runtime.addLog('error', '拦截「一键上线」：检测到模型服务未启动，请先启动 Ollama 后再上线！');
+        this.deps.runtime.addLog('error', '拦截「一键上线」：检测到模型服务未启动，请先启动模型服务后再上线！');
         return { ok: false, statusText: '模型未启动，禁止上线' };
       }
     }
@@ -1895,40 +2101,76 @@ export class QiyuWorkbenchRpa {
 
     this.processingLock = true;
     try {
+      // 若当前未在 /chat（如停留在七鱼登录页），点「上线」时自动重置重试并尝试登录进入 /chat
+      const curUrl = page.url();
+      if (!isQiyuChatUrl(curUrl) || isQiyuLoginUrl(curUrl)) {
+        if (!online) {
+          this.deps.runtime.updateAgentStatus('offline', '未登录(登录页)');
+          return { ok: true, statusText: '当前未登录七鱼（已保持下线）' };
+        }
+        this.resetAutoLoginCooldown();
+        const loginRes = await this.tryAutoLoginAndEnterChat(page, { force: true, waitForResult: true });
+        if (!loginRes.ok || !isQiyuChatUrl(page.url()) || isQiyuLoginUrl(page.url())) {
+          return {
+            ok: false,
+            statusText: loginRes.detail,
+            needLogin: true,
+            captchaBlocked: loginRes.captchaBlocked,
+          };
+        }
+        // 刚进入 /chat，等待顶部状态栏加载完成
+        await page.waitForTimeout(1800);
+      }
+
       const frame = page.mainFrame();
-      const statusBtn = await frame
-        .evaluate(() => {
-          const allWords = [
-            '在线', '空闲', '挂起', '离线', '小休', '忙碌', '离开', '隐身',
-            'Online', 'Idle', 'Hang up', 'Offline', 'Busy', 'Away', 'Break',
-          ];
-          const nodes = Array.from(document.querySelectorAll('div, span, button, a, li'));
-          let best: { text: string; x: number; y: number; area: number } | null = null;
-          for (const el of nodes) {
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0 || r.top < 0 || r.top > 100 || r.width > 180 || r.height > 56) {
-              continue;
+      const findTopStatusBtn = () =>
+        frame
+          .evaluate(() => {
+            const allWords = [
+              '在线', '空闲', '挂起', '离线', '小休', '忙碌', '离开', '隐身',
+              'Online', 'Idle', 'Hang up', 'Offline', 'Busy', 'Away', 'Break',
+            ];
+            const nodes = Array.from(document.querySelectorAll('div, span, button, a, li'));
+            let best: { text: string; x: number; y: number; area: number } | null = null;
+            for (const el of nodes) {
+              const r = el.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0 || r.top < 0 || r.top > 100 || r.width > 180 || r.height > 56) {
+                continue;
+              }
+              const text = ((el as HTMLElement).innerText || '').trim();
+              if (!text || text.length > 16) continue;
+              if (!allWords.some((w) => text === w || text.startsWith(w))) continue;
+              const area = r.width * r.height;
+              if (!best || area < best.area) {
+                best = {
+                  text,
+                  x: Math.round(r.left + r.width / 2),
+                  y: Math.round(r.top + r.height / 2),
+                  area,
+                };
+              }
             }
-            const text = ((el as HTMLElement).innerText || '').trim();
-            if (!text || text.length > 16) continue;
-            if (!allWords.some((w) => text === w || text.startsWith(w))) continue;
-            const area = r.width * r.height;
-            if (!best || area < best.area) {
-              best = {
-                text,
-                x: Math.round(r.left + r.width / 2),
-                y: Math.round(r.top + r.height / 2),
-                area,
-              };
-            }
-          }
-          return best;
-        })
-        .catch(() => null);
+            return best;
+          })
+          .catch(() => null);
+
+      let statusBtn = await findTopStatusBtn();
+      for (let retry = 0; !statusBtn && retry < 4; retry += 1) {
+        await page.waitForTimeout(600);
+        statusBtn = await findTopStatusBtn();
+      }
 
       if (!statusBtn) {
+        const stillLogin = isQiyuLoginUrl(page.url());
+        if (stillLogin) {
+          return {
+            ok: false,
+            statusText: '当前仍停留在七鱼登录页，请先点击「登录七鱼」完成登录',
+            needLogin: true,
+          };
+        }
         this.deps.runtime.addLog('warn', `未在顶部导航栏找到坐席状态按钮，无法执行${online ? '上线' : '下线'}`);
-        return { ok: false, statusText: '未找到状态按钮' };
+        return { ok: false, statusText: '未找到状态按钮（请稍等页面加载完成或查看七鱼画面）' };
       }
 
       const alreadyTarget = online
@@ -2068,6 +2310,133 @@ export class QiyuWorkbenchRpa {
     this.autoLoginAttempts = 0;
     this.lastAutoLoginAt = 0;
     this.navigatedToChatAfterLogin = false;
+    this.autoLoginPausedWarned = false;
+    this.lastMissingCredWarnAt = 0;
+  }
+
+  /**
+   * 供控制台「登录七鱼」弹窗调用：
+   * 直接向云端浏览器填入账号密码提交登录（绝不将密码写入日志或返回给前端），
+   * 登录成功后可顺带自动将坐席切换为「在线」。
+   */
+  async loginQiyuWithCredentials(input: {
+    username?: string;
+    password?: string;
+    rememberInMemory?: boolean;
+    autoOnline?: boolean;
+  }): Promise<{
+    ok: boolean;
+    status: string;
+    detail: string;
+    agentStatusText?: string;
+    captchaBlocked?: boolean;
+  }> {
+    const page = this.resolveWorkbenchPage();
+    if (!page) {
+      return { ok: false, status: 'error', detail: '未检测到运行中的七鱼浏览器页面' };
+    }
+
+    const username = (input.username ?? '').trim();
+    const password = input.password ?? '';
+    if (input.rememberInMemory && username && password) {
+      this.deps.config.rpa.loginUsername = username;
+      this.deps.config.rpa.loginPassword = password;
+      if (!this.deps.config.rpa.autoLogin) {
+        this.deps.runtime.setAutoLogin(true);
+      }
+      this.deps.runtime.addLog('info', '已在本次运行内存中记住七鱼坐席账密并开启自动登录（不会写入明文日志）');
+    }
+
+    for (let i = 0; i < 30 && this.processingLock; i += 1) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (this.processingLock) {
+      return { ok: false, status: 'busy', detail: '工作台正忙，请 3 秒后重试' };
+    }
+
+    let loginRes: Awaited<ReturnType<QiyuWorkbenchRpa['tryAutoLoginAndEnterChat']>>;
+    this.processingLock = true;
+    try {
+      this.resetAutoLoginCooldown();
+      // 若当前不在七鱼域名，先打开工作台地址（会自动重定向至登录页或会话页）
+      if (!page.url().includes('qiyukf.com')) {
+        await page
+          .goto(this.deps.config.rpa.workbenchUrl, { waitUntil: 'domcontentloaded', timeout: 15000 })
+          .catch(() => {});
+      }
+      loginRes = await this.tryAutoLoginAndEnterChat(page, {
+        force: true,
+        username: username || undefined,
+        password: password || undefined,
+        waitForResult: true,
+      });
+    } finally {
+      this.processingLock = false;
+    }
+
+    if (!loginRes.ok) {
+      return {
+        ok: false,
+        status: loginRes.status,
+        detail: loginRes.detail,
+        captchaBlocked: loginRes.captchaBlocked,
+      };
+    }
+
+    if (input.autoOnline !== false) {
+      const onlineRes = await this.setAgentOnlineState(true);
+      return {
+        ok: true,
+        status: loginRes.status,
+        detail: onlineRes.ok
+          ? `登录成功，坐席已上线（${onlineRes.statusText}）`
+          : `登录已进入会话页，但切换在线未确认：${onlineRes.statusText}`,
+        agentStatusText: onlineRes.statusText,
+      };
+    }
+
+    return {
+      ok: true,
+      status: loginRes.status,
+      detail: loginRes.detail,
+    };
+  }
+
+  /**
+   * 抓取当前云端七鱼浏览器实时画面（仅返回给已鉴权的控制台前端用于排错/查看登录态与二维码）。
+   */
+  async captureWorkbenchScreenshot(): Promise<{
+    ok: boolean;
+    dataUrl?: string;
+    url?: string;
+    isLoginPage?: boolean;
+    hasCaptcha?: boolean;
+    pageError?: string;
+    error?: string;
+  }> {
+    const page = this.resolveWorkbenchPage();
+    if (!page) {
+      return { ok: false, error: '未检测到运行中的七鱼浏览器页面' };
+    }
+    try {
+      const buf = await page.screenshot({ type: 'jpeg', quality: 72, fullPage: false, timeout: 8000 });
+      const url = page.url();
+      let bodyText = '';
+      for (const f of page.frames()) {
+        const t = await f.evaluate(() => (document.body?.innerText || '').slice(0, 1200)).catch(() => '');
+        if (t) bodyText += `\n${t}`;
+      }
+      return {
+        ok: true,
+        dataUrl: `data:image/jpeg;base64,${buf.toString('base64')}`,
+        url,
+        isLoginPage: isQiyuLoginUrl(url),
+        hasCaptcha: detectLoginCaptchaText(bodyText),
+        pageError: extractLoginErrorText(bodyText) ?? '',
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   /**
@@ -2944,4 +3313,54 @@ export class QiyuWorkbenchRpa {
     }
     return null;
   }
+}
+
+export function isQiyuLoginUrl(url: string): boolean {
+  try {
+    return new URL(url).pathname.toLowerCase().includes('/login');
+  } catch {
+    return /\/login/i.test(url);
+  }
+}
+
+export function isQiyuChatUrl(url: string): boolean {
+  try {
+    const pn = new URL(url).pathname.toLowerCase();
+    return pn.includes('/chat') && !pn.includes('/login');
+  } catch {
+    const low = url.toLowerCase();
+    return low.includes('/chat') && !low.includes('/login');
+  }
+}
+
+export function isLoginButtonLabel(rawText: string): boolean {
+  const compact = rawText.replace(/\s+/g, '');
+  const lower = compact.toLowerCase();
+  return (
+    compact === '登录' ||
+    compact === '立即登录' ||
+    compact === '账号登录' ||
+    compact === '登錄' ||
+    lower === 'login' ||
+    lower === 'signin'
+  );
+}
+
+export function detectLoginCaptchaText(bodyText: string): boolean {
+  return /拖动滑块|滑动验证|拼图验证|图形验证码|安全验证|滑块验证|人机验证|行为验证|短信验证码|手机验证|向右滑动/.test(
+    bodyText,
+  );
+}
+
+export function extractLoginErrorText(bodyText: string): string | null {
+  const lines = bodyText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length >= 4 && line.length <= 80);
+  const errorRe =
+    /账号或密码错误|用户名或密码错误|密码错误|账号不存在|请输入账号|请输入密码|请输入正确的|已锁定|已冻结|操作频繁|登录失败|验证失败|请先勾选|请勾选|请同意|invalid\s+password|incorrect/i;
+  for (const line of lines) {
+    if (errorRe.test(line)) return line;
+  }
+  return null;
 }

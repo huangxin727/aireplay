@@ -250,7 +250,30 @@ export async function startConsoleServer(
       text?: string,
       createdAt?: number,
     ) => Promise<{ ok: boolean; sentText?: string; imageCount?: number; error?: string; warning?: string }>;
-    setAgentOnline?: (online: boolean) => Promise<{ ok: boolean; statusText: string }>;
+    setAgentOnline?: (
+      online: boolean,
+    ) => Promise<{ ok: boolean; statusText: string; needLogin?: boolean; captchaBlocked?: boolean }>;
+    loginQiyu?: (input: {
+      username?: string;
+      password?: string;
+      rememberInMemory?: boolean;
+      autoOnline?: boolean;
+    }) => Promise<{
+      ok: boolean;
+      status: string;
+      detail: string;
+      agentStatusText?: string;
+      captchaBlocked?: boolean;
+    }>;
+    captureScreenshot?: () => Promise<{
+      ok: boolean;
+      dataUrl?: string;
+      url?: string;
+      isLoginPage?: boolean;
+      hasCaptcha?: boolean;
+      pageError?: string;
+      error?: string;
+    }>;
     logoutQiyuAgent?: () => Promise<{ ok: boolean; statusText: string }>;
     onAutoLoginChanged?: (enabled: boolean) => void;
     startLlmService?: () => Promise<{ ok: boolean; message: string }>;
@@ -549,6 +572,32 @@ export async function startConsoleServer(
       return reply.code(503).send({ ok: false, statusText: 'RPA 未就绪' });
     }
     return debugHooks.setAgentOnline(Boolean(req.body?.online));
+  });
+
+  app.post<{
+    Body: {
+      username?: string;
+      password?: string;
+      rememberInMemory?: boolean;
+      autoOnline?: boolean;
+    };
+  }>('/api/agent/login', async (req, reply) => {
+    if (!debugHooks?.loginQiyu) {
+      return reply.code(503).send({ ok: false, status: 'error', detail: 'RPA 未就绪' });
+    }
+    return debugHooks.loginQiyu({
+      username: typeof req.body?.username === 'string' ? req.body.username : undefined,
+      password: typeof req.body?.password === 'string' ? req.body.password : undefined,
+      rememberInMemory: Boolean(req.body?.rememberInMemory),
+      autoOnline: req.body?.autoOnline !== false,
+    });
+  });
+
+  app.get('/api/agent/screenshot', async (_req, reply) => {
+    if (!debugHooks?.captureScreenshot) {
+      return reply.code(503).send({ ok: false, error: 'RPA 未就绪' });
+    }
+    return debugHooks.captureScreenshot();
   });
 
   app.post<{ Body: { enabled?: boolean } }>('/api/agent/auto-login', async (req) => {

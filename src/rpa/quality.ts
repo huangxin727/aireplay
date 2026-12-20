@@ -9,6 +9,7 @@ import type {FastifyInstance} from 'fastify';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {manualRoutes} from '../kb/manualRoutes.js';
+import {listFieldGuides,fieldImage,fieldPreview,reviewFieldGuide} from '../learning/fieldGuides.js';
 import {matchedManual,publicSection,stepIndex} from '../kb/manual.js';
 import type {RpaRuntimeController} from './runtimeState.js';
 import {ReplyOrchestrator} from '../ai/orchestrator.js';
@@ -152,11 +153,24 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     }
     if(opts.localScreens){
       const [panel,script]=await Promise.all(['screen-panel.html','screen-panel.js'].map(name=>fs.readFile('src/rpa/'+name,'utf8')));
-      page=page.replace('<main>',()=>'<main>'+panel).replace('</body>',()=>'<script>'+script+'</script></body>');
+      page=page.replace('<!--screen-panel-->',()=>panel).replace('</body>',()=>'<script>'+script+'</script></body>');
     }
     return reply.type('text/html; charset=utf-8').send(page);
   });
   manualRoutes(app,()=>runtime.getKbRetriever()?.guides.sections??[]);
+  app.get<{Params:{id:string;version:string}}>('/quality/field-guides/:id/:version',async(req,reply)=>{
+    if(req.headers['sec-fetch-site']&&!['same-origin','none'].includes(String(req.headers['sec-fetch-site'])))return reply.code(403).send();
+    const bytes=await fieldImage(config.kb.dir,req.params.id,req.params.version,false);
+    if(!bytes)return reply.code(404).send();
+    return reply.header('Cross-Origin-Resource-Policy','same-origin').header('X-Content-Type-Options','nosniff')
+      .type('image/png').send(bytes);
+  });
+  app.post<{Body:Parameters<typeof reviewFieldGuide>[1]}>('/quality/field-guides',async(req,reply)=>{
+    try{
+      await reviewFieldGuide(config.kb.dir,req.body);
+      return {ok:true};
+    }catch(e){return reply.code(400).send({error:e instanceof Error?e.message:'操作失败'})}
+  });
   app.get('/quality/cases',async(_,reply)=>{
     const page=await fs.readFile('drafts/光谱云诊案例复核.html','utf8').catch(()=>null);
     return page?reply.header('Content-Security-Policy',"sandbox allow-scripts allow-downloads; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'").type('text/html; charset=utf-8').send(page):reply.code(404).send('请先运行 npm run cases:extract');
@@ -322,7 +336,8 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       return {...item,workflowId};
     });
     const resolutionStats=runtime.getResolutionStats(7);
-    return {correctionVersion:3,business,evaluation,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,resolutionStats,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,handoffLearnings,rules,playbooks,corrections};
+    const fieldGuides=await listFieldGuides(config.kb.dir);
+    return {correctionVersion:3,business,fieldGuides,evaluation,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,resolutionStats,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,handoffLearnings,rules,playbooks,corrections};
   });
   type SimulationTurn = {
     question: string;
@@ -422,7 +437,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
         section.steps.forEach((step,i)=>step.images.forEach((file,j)=>previews.set(file,view.steps[i].images[j])));
       }
     }
-    const replyPreviews=d.action==='reply'?d.replyImages?.flatMap(file=>previews.get(file)??[]):undefined;
+    const replyPreviews=d.action==='reply'?d.replyImages?.flatMap(file=>fieldPreview(file)??previews.get(file)??[]):undefined;
     return {
       manual,
       business:businessNodes([...new Set([...(d.action==='reply'?d.workflowIds??[]:[]),...ranked])])

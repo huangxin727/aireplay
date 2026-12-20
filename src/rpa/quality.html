@@ -59,7 +59,7 @@ a{color:inherit;text-decoration:none}
 .sidebar-backdrop{display:none;position:fixed;inset:var(--header-h) 0 0 0;background:rgba(15,23,42,.35);z-index:25}
 .sidebar-backdrop.open{display:block}
 
-/* 主内容容器（保持精确 <main> 标签供 screen-panel 注入） */
+/* 主内容容器 */
 .app-main{margin-left:var(--sidebar-w);flex:1;min-width:0;padding:22px 26px 36px}
 main{max-width:1380px;margin:0 auto}
 
@@ -145,7 +145,9 @@ article button{padding:4px 10px;font-size:12.5px}
 }
 @media(max-width:680px){
   .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .ver-badge,.user-chip span{display:none}
+  .ver-badge,.user-chip{display:none}
+  .header-left{gap:6px}
+  .menu-toggle{flex:none}
   .app-header{padding:0 12px}
 }
 .labBox{border:1px solid var(--line);border-radius:12px;background:var(--surface-2);padding:16px;margin:12px 0;overflow-wrap:anywhere}
@@ -156,6 +158,50 @@ article button{padding:4px 10px;font-size:12.5px}
 .labBox select,.labBox input{max-width:100%;width:auto}
 .labBox progress{width:100%;accent-color:var(--primary)}
 .labBox p,article .labText{white-space:pre-line;overflow-wrap:anywhere}
+.layout>*{min-width:0}
+#guideHead{display:none}
+.reading #guideHead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.reading #guideHead h2{font-size:21px;margin:0}
+.reading :is(#metrics,#meta,#trendCard,#tabs,#reviewPanel>h2,#openGuides){display:none}
+.reading .layout{display:flex;flex-direction:column;align-items:stretch}
+.reading #reviewPanel{order:-1;padding:clamp(14px,2vw,30px)}
+.reading #list{overflow:visible;max-height:none;padding:0}
+.reading #list>.muted{font-size:15px;margin-bottom:16px}
+.reading article{display:grid;grid-template-columns:minmax(330px,1fr) minmax(0,1.85fr);gap:24px;padding:26px 0;font-size:16px;line-height:1.75}
+.reading article strong{font-size:19px}
+.reading article p,.reading article small,.reading article label{font-size:15px;color:var(--ink-2)}
+.reading article ol{padding-left:1.5em;margin:8px 0 18px}
+.reading article li{margin:6px 0}
+.reading article li::marker{color:var(--primary);font-weight:600}
+.reading article label{flex-wrap:nowrap;align-items:flex-start;font-weight:400;cursor:pointer}
+.reading article label input{flex:none;margin:6px 0;width:16px;height:16px}
+.reading article button{font-size:15px;padding:8px 14px}
+.guide-photos{display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:12px;min-width:0}
+.guide-photos .expand-image{width:100%;min-width:0;font-weight:500;color:var(--primary);background:var(--surface-2);padding:12px;cursor:zoom-in}
+.expand-image img{display:block;max-width:100%;max-height:680px;object-fit:contain;margin:0 auto 8px}
+#manualLink img{cursor:zoom-in}
+#imageViewer{border:0;border-radius:14px;background:#fff;color:var(--ink);padding:0;width:94vw;max-width:94vw;max-height:94dvh;overflow:hidden}
+#imageViewer::backdrop{background:rgba(15,23,42,.75)}
+#imageViewer[open]{display:flex;flex-direction:column;height:92dvh}
+#imageViewer .row{padding:12px;justify-content:center}
+#imageViewer strong{margin-right:auto}
+#imageViewer button{font-size:15px}
+#imageViewport{overflow:auto;flex:1;display:grid;background:#e6ebf3;padding:16px;overscroll-behavior:contain}
+#imageViewport img{margin:auto;max-width:none;height:auto;cursor:zoom-out}
+#imageViewport.fit img{max-width:100%;max-height:100%;object-fit:contain;cursor:zoom-in}
+#imageViewport.fit{grid-template: minmax(0,1fr) / minmax(0,1fr)}
+body:has(#imageViewer[open]){overflow:hidden}
+@media(max-width:1150px){
+ .reading article{grid-template-columns:minmax(0,1fr);gap:16px}
+ .reading .guide-photos{grid-row:2}
+ #imageViewer strong{width:100%}
+ #imageViewer button{padding:6px 9px}
+}
+@media(max-width:480px){
+ #imageViewer .row{padding:8px;gap:5px}
+ #imageViewer button{font-size:14px;padding:6px}
+ #imageViewport{padding:4px}
+}
 </style></head><body>
 <header class="app-header">
   <div class="header-left">
@@ -213,7 +259,7 @@ article button{padding:4px 10px;font-size:12.5px}
     </div>
   </aside>
   <div class="app-main">
-<main><div class="page-head"><div><h1 class="page-title">质量与学习</h1><p class="page-sub">模拟客服对话验证、标准口径纠正、规则核对、长对话评测与质量趋势</p></div><div><button class="primary" id="refresh">刷新数据</button></div></div><div id="metrics" class="metrics"></div><div class="muted" id="meta">正在读取运行数据…</div><section id="trendCard" style="margin-top:12px"><div class="sec-head"><h2>近 7 天质量趋势（持久化不丢失）</h2><span class="muted" id="trendSummary">加载中…</span></div><div id="trendReasons" class="row" style="margin:6px 0 10px"></div><div id="trendRows" style="display:grid;gap:6px"></div></section>
+<main><!--screen-panel--><div class="page-head"><div><h1 class="page-title">质量与学习</h1><p class="page-sub">模拟客服对话验证、标准口径纠正、规则核对、长对话评测与质量趋势</p></div><div class="row" id="qualityActions"><button id="openGuides">实操图解</button><button class="primary" id="refresh">刷新数据</button></div></div><div id="metrics" class="metrics"></div><div class="muted" id="meta">正在读取运行数据…</div><section id="trendCard" style="margin-top:12px"><div class="sec-head"><h2>近 7 天质量趋势（持久化不丢失）</h2><span class="muted" id="trendSummary">加载中…</span></div><div id="trendReasons" class="row" style="margin:6px 0 10px"></div><div id="trendRows" style="display:grid;gap:6px"></div></section>
 <div class="layout"><div class="stack"><section><div class="sec-head"><h2>模拟客服</h2><div class="row"><button id="stock">新到货</button><button id="inventory">库存差异</button><button id="reset">清空本轮</button></div></div>
 <details id="contrasts"><summary>相似问题对照测试</summary>
 <p class="muted">点选场景带入模拟客服，查看不同条件下的处理方式。</p>
@@ -231,9 +277,16 @@ article button{padding:4px 10px;font-size:12.5px}
 <p class="muted" id="scope"></p><label>标准问法<input id="cq" maxlength="180"></label><label>确认后的回复<textarea id="ca" rows="4" maxlength="500"></textarea></label>
 <label class="switch"><input type="checkbox" id="approved"> 已核对正式资料和适用条件，同意此问法生效</label>
 <button class="primary" id="save" disabled>保存并启用</button><div id="msg" role="status" aria-live="polite"></div></section></div>
-<section id="reviewPanel"><h2>复核队列与规则库</h2><nav id="tabs"></nav><input id="filter" placeholder="搜索问题、规则或处理原因"><div id="list"></div></section></div></main>
+<section id="reviewPanel"><div id="guideHead"><h2>实操图解</h2><button id="backToReview">返回复核队列</button></div><h2>复核队列与规则库</h2><nav id="tabs"></nav><input id="filter" placeholder="搜索问题、规则或处理原因"><div id="list"></div></section></div></main>
   </div>
 </div>
+<dialog id="imageViewer" aria-labelledby="imageName">
+ <div class="row"><strong id="imageName"></strong>
+  <button id="zoomOut" aria-label="缩小">−</button><button id="actualSize">原图 100%</button><button id="zoomIn" aria-label="放大">＋</button>
+  <button id="fitImage">适应窗口</button><button id="closeImage" class="primary" autofocus>关闭</button>
+ </div>
+ <div id="imageViewport" tabindex="0"><img id="bigImage" alt=""></div>
+</dialog>
 <script>
 const $=id=>document.getElementById(id), add=(parent,tag,text,cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;parent.append(e);return e};
 const ACTION_NAME={answer:'回答',clarify:'追问',handoff:'转人工',silent:'静默'};
@@ -350,6 +403,7 @@ function rows(t){
  if(t==='业务剧本')return data.correctionVersion>=3?data.playbooks||[]:[];
  if(t==='图文手册')return data.manual||[];
  if(t==='业务理解')return data.business||[];
+ if(t==='实操图解')return data.fieldGuides||[];
  if(t==='业务规则')return data.rules;
  if(t==='已审核')return data.corrections;
  if(t==='转人工聚类')return data.handoffClusters||[];
@@ -570,12 +624,97 @@ function showOperation(id){
  tab='业务理解';$('filter').value=id;render();
  $('list').scrollIntoView({block:'start'});
 }
+const viewer=$('imageViewer'),viewport=$('imageViewport'),big=$('bigImage');
+let imageWidth=0;
+function resizeImage(zoom){
+ const fit=zoom===null;
+ viewport.classList.toggle('fit',fit);
+ big.style.width=fit?'':Math.round(imageWidth*Math.max(.05,Math.min(4,zoom)))+'px';
+ viewport.scrollTop=viewport.scrollLeft=0;
+}
+function showImage(pic){
+ if(!pic.naturalWidth)return;
+ imageWidth=pic.naturalWidth;
+ $('imageName').textContent=big.alt=pic.alt;
+ big.src=pic.src;
+ viewer.showModal();
+ resizeImage(null);
+}
+big.onclick=e=>{
+ if(!viewport.classList.contains('fit'))return resizeImage(null);
+ const rect=big.getBoundingClientRect();
+ const x=(e.clientX-rect.left)/rect.width,y=(e.clientY-rect.top)/rect.height;
+ resizeImage(Math.max(1,2*rect.width/imageWidth));
+ viewport.scrollLeft=x*big.width-viewport.clientWidth/2;
+ viewport.scrollTop=y*big.height-viewport.clientHeight/2;
+};
+$('zoomIn').onclick=()=>resizeImage(big.width/imageWidth*1.4);
+$('zoomOut').onclick=()=>resizeImage(big.width/imageWidth/1.4);
+$('actualSize').onclick=()=>resizeImage(1);
+$('fitImage').onclick=()=>resizeImage(null);
+$('closeImage').onclick=()=>viewer.close();
+viewer.onclick=e=>{if(e.target===viewer)viewer.close()};
+viewer.onclose=()=>big.removeAttribute('src');
+function selectGuideMode(open){
+ tab=open?'实操图解':'回放复核';
+ $('filter').value='';
+ if(data)render();
+ window.scrollTo(0,0);
+}
+$('openGuides').onclick=()=>selectGuideMode(true);
+$('backToReview').onclick=()=>selectGuideMode(false);
+function drawFieldGuide(article,v){
+ const card=add(article,'div','');
+ const gallery=add(article,'div','','guide-photos');
+ const head=add(card,'div','','row');
+ add(head,'span',v.enabled?'已启用':'待审核',v.enabled?'chip':'chip warn');
+ add(head,'strong',v.workflow+' · '+v.terminal+'端');
+ add(card,'p',v.condition);
+ add(card,'small','示例问法　'+v.sample,'muted');
+ add(card,'p',v.intro);
+ const steps=add(card,'ol','');
+ v.steps.forEach(step=>add(steps,'li',step));
+ const check=add(card,'label','','row');
+ const box=add(check,'input','');box.type='checkbox';box.disabled=true;
+ add(check,'span','已核对步骤和全部截图，确认无隐私信息并允许对客发送');
+ if(v.enabled)check.style.display='none';
+ let loaded=0;
+ for(const [index,url] of v.urls.entries()){
+  const expand=add(gallery,'button','','expand-image');
+  const pic=add(expand,'img','');
+  const caption={'stock-expiry':'有效日期与行末铅笔','stock-lookup':'查找并打开原单','stock-arrival':'新增采购入库与手动入库','billing-hold':'挂单与日期筛选','prescription-instructions':'勾选医嘱并保存'}[v.images[index]]||v.workflow;
+  pic.alt=caption;
+  add(expand,'span',caption+' · 查看大图');
+  expand.onclick=()=>showImage(pic);
+  pic.onload=()=>{if(++loaded===v.urls.length)box.disabled=false};
+  pic.onerror=()=>add(card,'p','截图已变化或无法加载，请刷新核对。','error');
+  pic.src=url;
+ }
+ const bar=add(card,'div','','row');
+ add(bar,'button','带入测试').onclick=()=>{question(v.sample);$('q').scrollIntoView({block:'center'})};
+ const change=add(bar,'button',v.enabled?'停用图解':'审核并启用');
+ change.disabled=!v.enabled;
+ box.onchange=()=>{change.disabled=!box.checked};
+ change.onclick=async()=>{
+  change.disabled=true;
+  try{
+   await api('field-guides',{id:v.id,version:v.version,enabled:!v.enabled,confirmed:box.checked});
+   await refresh();
+   $('msg').textContent=v.enabled?'已停用实操图解':'已启用，可带入测试核对图文和视频。';
+  }catch(e){$('msg').textContent=e.message;change.disabled=!v.enabled&&!box.checked}
+ };
+}
 function render(){
+ const reading=tab==='实操图解';
+ document.querySelector('main').classList.toggle('reading',reading);
+ $('filter').placeholder=reading?'搜索操作、示例问法或步骤':'搜索问题、规则或处理原因';
+ if(reading && location.hash!=='#field-guides')window.history.replaceState(null,'','#field-guides');
+ if(!reading && location.hash==='#field-guides')window.history.replaceState(null,'',location.pathname+location.search);
  $('tabs').replaceChildren();$('list').replaceChildren();
- for(const t of ['待处理','人工经验待审','转人工聚类','人工回复','AI 回复','回放复核','云端评测','错误分析','口语学习','学习版本','待复测','现场核对','发送异常','长对话评测','学习复测','图文手册','业务理解','业务规则','业务剧本','已审核']){
+ for(const t of ['待处理','人工经验待审','转人工聚类','人工回复','AI 回复','回放复核','云端评测','错误分析','口语学习','学习版本','待复测','现场核对','发送异常','长对话评测','学习复测','实操图解','图文手册','业务理解','业务规则','业务剧本','已审核']){
   if(labTabs.includes(t)&&!data.evaluation)continue;
   if(t==='图文手册'&&!data.manual)continue;
-  add($('tabs'),'button',t+' '+rows(t).length,t===tab?'on':'').onclick=()=>{focusStep=null;tab=t;$('filter').value='';render();if(labTabs.includes(t))readLab()}
+  add($('tabs'),'button',t+' '+rows(t).length,t===tab?'on':'').onclick=()=>{focusStep=null;if(t==='实操图解')return selectGuideMode(true);tab=t;$('filter').value='';render();if(labTabs.includes(t))readLab()}
  }
  if(tab==='人工经验待审'){
   const all=data.handoffLearnings||[];
@@ -635,6 +774,7 @@ function render(){
  }
  if(tab==='业务剧本'&&data.correctionVersion>=3)add($('list'),'button','新建业务剧本').onclick=()=>showBook({});
  if(tab==='图文手册')add($('list'),'p','按原文顺序分组，点击章节展开。截图可能含示例信息，仅限本机核对，请勿直接转发。','muted');
+ if(tab==='实操图解')add($('list'),'p','来自光谱云诊测试诊所。仅在操作、终端和正式资料匹配时使用。截图或步骤变更后需重新审核。启用前带入测试可查看原回复。','muted');
  if(tab==='图文手册'&&focusStep)add($('list'),'button','返回全部章节').onclick=()=>{focusStep=null;render()};
  if(labTabs.includes(tab))drawLab();
  const query=$('filter').value.trim();
@@ -646,6 +786,7 @@ function render(){
  for(const v of items){
   const card=add($('list'),'article','');
   if(labTabs.includes(tab)){labCard(card,v);continue}
+  if(tab==='实操图解'){drawFieldGuide(card,v);continue}
   if((tab==='现场核对'||tab==='AI 回复')&&v.sources?.length)add(card,'small','来源　'+v.sources.join(' / '),'muted');
   if(tab==='现场核对'&&v.feedback){
    add(card,'span',v.reason,'chip warn');
@@ -936,6 +1077,7 @@ $('test').onclick=async()=>{
   add(preview,'summary','核对本次回复的截图');
   r.replyPreviews.forEach((src,i)=>{
    const img=add(preview,'img','');img.alt='回复截图 '+(i+1);img.loading='lazy';img.style.width='100%';img.src=src;
+   img.onclick=()=>showImage(img);
   });
  }
  if(chapter)add($('manualLink'),'button','查看图文手册 · '+chapter.title).onclick=()=>{
@@ -944,6 +1086,7 @@ $('test').onclick=async()=>{
  last={q,...r};$('result').textContent=[r.action+'　'+r.ms+' ms',r.action==='转人工'?'内部转接原因　'+r.text:r.text,r.vision?'视觉识别　'+[r.vision.page||r.vision.module,r.vision.terminal,r.vision.state,r.vision.visibleActions?.length?'按钮:'+r.vision.visibleActions.join('/'):'',r.vision.errorText?'报错:'+r.vision.errorText:''].filter(Boolean).join(' | '):'',r.handoffReply?'发给客户的话术　'+r.handoffReply:'',r.handoffSummary?'交接摘要　'+r.handoffSummary:'',...(r.business||[]).map(b=>b.via+'　'+b.domain+' / '+b.id+'　'+b.distinguish),r.rules?.length?'匹配规则　'+r.rules.join('、'):'',...(r.sources||[]).map(s=>'依据　'+s)].filter(Boolean).join('\n\n')
  }catch(e){$('result').textContent=e.message}finally{$('test').disabled=false}
 };
+if(location.hash==='#field-guides')tab='实操图解';
 if(location.hash==='#visit'){
   const visit='已经接诊的患者如何删除';
   question(visit);

@@ -75,6 +75,8 @@ async function main() {
     transferSession: (sessionId) => rpa.triggerTransferCurrentSession(sessionId),
     sendDraft: (sessionId, text, createdAt) => rpa.sendPendingDraft(sessionId, text, createdAt),
     setAgentOnline: (online) => rpa.setAgentOnlineState(online),
+    loginQiyu: (input) => rpa.loginQiyuWithCredentials(input),
+    captureScreenshot: () => rpa.captureWorkbenchScreenshot(),
     logoutQiyuAgent: () => rpa.logoutQiyuAgent(),
     onAutoLoginChanged: (enabled) => {
       if (enabled) rpa.resetAutoLoginCooldown();

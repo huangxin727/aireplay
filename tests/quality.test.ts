@@ -11,6 +11,27 @@ import {KnowledgeBaseRetriever} from '../src/kb/retriever.js';
 import {clusterHandoffs,pendingReview,qualityRoutes} from '../src/rpa/quality.js';
 import {confirmedStockQuestion,planWorkflow} from '../src/domain/workflows.js';
 
+test('质量页的本机截图面板只能出现在正文中，实操图解支持放大预览',async t=>{
+  for(const localScreens of [true,false]){
+    const app=Fastify();
+    t.after(()=>app.close());
+    const config=loadConfig();
+    config.console.stateFile='';config.console.metricsFile='';
+    app.register(qualityRoutes,{runtime:new RpaRuntimeController(config,new InMemorySessionStore()),localScreens});
+    const {body,statusCode}=await app.inject('/quality');
+    assert.equal(statusCode,200);
+    const [head,content]=body.split('</head>');
+    assert.doesNotMatch(head,/<section|<main>|screenPanel/);
+    assert.match(content,/<dialog id="imageViewer"/);
+    assert.match(content,/id="qualityActions"/);
+    if(localScreens){
+      assert.match(content,/<main>\s*<section id="screenPanel" hidden>/);
+      assert.equal(content.match(/id="screenPanel"/g)?.length,1);
+      assert.match(content,/add\(el\('qualityActions'\)/);
+    }else assert.doesNotMatch(content,/id="screenPanel"/);
+  }
+});
+
 test('案例审核台入口拒绝跳转到占用端口的其他服务，恢复后可重试',async t=>{
   const desk=Fastify(),app=Fastify();
   let ready=false;

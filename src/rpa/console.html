@@ -1121,7 +1121,8 @@
                       <div class="cfg-sub" id="agentStatusMeta">尚未检测 · 保活关</div>
                     </div>
                   </div>
-                  <div style="display:flex;gap:5px">
+                  <div style="display:flex;gap:5px;flex-wrap:wrap">
+                    <button id="btnLoginQiyu" class="soft-primary xs" type="button" onclick="openQiyuLoginModal()" title="查看云端七鱼画面并输入账号密码登录">登录七鱼</button>
                     <button id="btnOnline" class="xs" type="button" onclick="setAgentOnline(true)">上线</button>
                     <button id="btnOffline" class="danger xs" type="button" onclick="setAgentOnline(false)">下线</button>
                   </div>
@@ -1415,6 +1416,7 @@
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap">
                 <button id="cfgBtnStartLlm" class="primary xs" type="button" onclick="startLlmService()">启动本地模型</button>
+                <button class="soft-primary xs" type="button" onclick="openQiyuLoginModal()">登录七鱼</button>
                 <button class="xs" type="button" onclick="setAgentOnline(true)">坐席上线</button>
                 <button class="danger xs" type="button" onclick="setAgentOnline(false)">坐席下线</button>
                 <button id="cfgBtnAutoLogin" class="xs" type="button" onclick="toggleAutoLogin()">自动登录：检测中</button>
@@ -1584,6 +1586,44 @@
       <div class="modal-actions">
         <button type="button" onclick="closeAdoptModal()">取消</button>
         <button id="btnSaveAdopt" class="primary" type="button" onclick="submitAdopt()">保存并立即生效</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 云端七鱼登录与画面诊断弹窗 -->
+  <div id="qiyuLoginModal" class="modal-mask" onclick="if(event.target===this) closeQiyuLoginModal()">
+    <div class="modal-box" style="max-width:680px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
+        <h3 style="margin:0">登录云端七鱼坐席 / 查看当前画面</h3>
+        <button id="btnRefreshQiyuShot" class="xs" type="button" onclick="refreshQiyuScreenshot()">刷新画面</button>
+      </div>
+      <div id="qiyuShotMeta" style="font-size:12px;color:var(--muted);margin-bottom:8px">正在读取云端浏览器画面...</div>
+      <div id="qiyuShotWrap" style="border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#f8fafc;min-height:140px;max-height:300px;display:flex;align-items:center;justify-content:center;margin-bottom:12px">
+        <img id="qiyuShotImg" alt="云端七鱼实时画面" style="display:none;max-width:100%;max-height:300px;object-fit:contain" />
+        <span id="qiyuShotPlaceholder" style="font-size:12.5px;color:var(--muted)">点击「刷新画面」可查看当前七鱼页面（支持查看登录报错、验证码或二维码）</span>
+      </div>
+      <div id="qiyuLoginStatusMsg" style="display:none;font-size:12.5px;padding:8px 10px;border-radius:8px;margin-bottom:10px;background:var(--primary-soft);color:var(--ink)"></div>
+      <div class="form-field">
+        <label for="qiyuLoginUser">七鱼坐席账号（留空则沿用已保存或环境变量配置）</label>
+        <input id="qiyuLoginUser" type="text" autocomplete="off" placeholder="例如：坐席邮箱 / 手机号 / 登录名" />
+      </div>
+      <div class="form-field">
+        <label for="qiyuLoginPass">七鱼坐席密码</label>
+        <input id="qiyuLoginPass" type="password" autocomplete="new-password" placeholder="输入密码（仅直传云端浏览器登录，不写入日志）" />
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;margin:8px 0 12px;font-size:12.5px;color:var(--ink)">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input id="qiyuLoginRemember" type="checkbox" checked />
+          本次运行记住账密并开启自动登录（仅存内存，掉线自动重登；持久配置可填在服务器 .env.cloud）
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input id="qiyuLoginAutoOnline" type="checkbox" checked />
+          登录成功后自动切换坐席为「在线」
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button type="button" onclick="closeQiyuLoginModal()">关闭</button>
+        <button id="btnSubmitQiyuLogin" class="primary" type="button" onclick="submitQiyuLogin()">立即登录七鱼</button>
       </div>
     </div>
   </div>
@@ -2778,12 +2818,109 @@
           body: JSON.stringify({ online })
         });
         const data = await res.json();
-        if (!data.ok) showToast((online ? '上线' : '下线') + '未确认成功，当前状态: ' + (data.statusText || '未知'), true);
-        else showToast(online ? '坐席已切换为在线' : '坐席已切换为离线');
+        if (!data.ok) {
+          showToast((online ? '上线' : '下线') + '未确认成功：' + (data.statusText || '未知'), true);
+          if (online && data.needLogin) {
+            openQiyuLoginModal(data.statusText || '当前停留在七鱼登录页，请先完成登录');
+          }
+        } else {
+          showToast(online ? '坐席已切换为在线' : '坐席已切换为离线');
+        }
       } finally {
         btn.disabled = false;
         btn.textContent = oldText;
         await refresh();
+      }
+    }
+    function openQiyuLoginModal(hint) {
+      const modal = document.getElementById('qiyuLoginModal');
+      const msgEl = document.getElementById('qiyuLoginStatusMsg');
+      if (hint) {
+        msgEl.textContent = hint;
+        msgEl.style.display = 'block';
+        msgEl.style.background = '#fef2f2';
+        msgEl.style.color = '#b91c1c';
+      } else {
+        msgEl.style.display = 'none';
+      }
+      modal.classList.add('open');
+      refreshQiyuScreenshot();
+    }
+    function closeQiyuLoginModal() {
+      document.getElementById('qiyuLoginModal').classList.remove('open');
+      const pwdEl = document.getElementById('qiyuLoginPass');
+      if (pwdEl) pwdEl.value = '';
+    }
+    async function refreshQiyuScreenshot() {
+      const metaEl = document.getElementById('qiyuShotMeta');
+      const imgEl = document.getElementById('qiyuShotImg');
+      const phEl = document.getElementById('qiyuShotPlaceholder');
+      const btn = document.getElementById('btnRefreshQiyuShot');
+      if (btn) btn.disabled = true;
+      metaEl.textContent = '正在抓取云端浏览器当前画面...';
+      try {
+        const res = await fetch('/api/agent/screenshot');
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          metaEl.textContent = '抓取画面失败：' + (data.error || '请稍后重试');
+          return;
+        }
+        imgEl.src = data.dataUrl;
+        imgEl.style.display = 'block';
+        phEl.style.display = 'none';
+        const tags = [];
+        if (data.isLoginPage) tags.push('当前位于登录页');
+        if (data.hasCaptcha) tags.push('检测到安全验证/验证码（需 VNC 人工验证）');
+        if (data.pageError) tags.push('页面提示：' + data.pageError);
+        metaEl.textContent = (data.url || '') + (tags.length ? ' · ' + tags.join(' | ') : '');
+      } catch (e) {
+        metaEl.textContent = '抓取画面异常：' + (e && e.message ? e.message : String(e));
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+    async function submitQiyuLogin() {
+      const btn = document.getElementById('btnSubmitQiyuLogin');
+      const msgEl = document.getElementById('qiyuLoginStatusMsg');
+      const username = document.getElementById('qiyuLoginUser').value.trim();
+      const password = document.getElementById('qiyuLoginPass').value;
+      const rememberInMemory = document.getElementById('qiyuLoginRemember').checked;
+      const autoOnline = document.getElementById('qiyuLoginAutoOnline').checked;
+      btn.disabled = true;
+      btn.textContent = '正在登录七鱼...';
+      msgEl.style.display = 'block';
+      msgEl.style.background = 'var(--primary-soft)';
+      msgEl.style.color = 'var(--ink)';
+      msgEl.textContent = '正在向云端七鱼提交登录并等待页面跳转（约 3~8 秒）...';
+      try {
+        const res = await fetch('/api/agent/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password, rememberInMemory, autoOnline }),
+        });
+        const data = await res.json();
+        document.getElementById('qiyuLoginPass').value = '';
+        if (!res.ok || !data.ok) {
+          msgEl.style.background = '#fef2f2';
+          msgEl.style.color = '#b91c1c';
+          msgEl.textContent = data.detail || '登录未成功，请点击「刷新画面」查看页面提示';
+          showToast(data.detail || '登录七鱼未成功', true);
+          await refreshQiyuScreenshot();
+        } else {
+          msgEl.style.background = '#ecfdf3';
+          msgEl.style.color = '#067647';
+          msgEl.textContent = data.detail || '七鱼登录成功';
+          showToast(data.detail || '七鱼登录成功');
+          await refresh();
+          setTimeout(() => closeQiyuLoginModal(), 900);
+        }
+      } catch (e) {
+        msgEl.style.background = '#fef2f2';
+        msgEl.style.color = '#b91c1c';
+        msgEl.textContent = '请求异常：' + (e && e.message ? e.message : String(e));
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '立即登录七鱼';
       }
     }
     async function setMode(mode) {

@@ -5,6 +5,7 @@ import type { AppConfig } from '../config/env.js';
 import type { KnowledgeBaseRetriever, KnowledgeHit } from '../kb/retriever.js';
 import { buildGreetingReply, isGreetingQuery, isVagueUserQuery } from '../kb/synonyms.js';
 import {workflowProgress} from './workflowProgress.js';
+import {matchFieldGuide,withFieldImages} from '../learning/fieldGuides.js';
 import {conversationRevision, correctedOrder, customerFacts, goalTerms, startsNewTask, switchesTask, taskSummary} from './conversation.js';
 import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQuestion.js';
 import { InMemorySessionStore, mergeDiagnosis, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
@@ -967,15 +968,19 @@ export class ReplyOrchestrator {
       const priorAlreadySaidStock = Boolean(
         lastStaff?.role === 'assistant' && /采购入库/.test(lastStaff.content),
       );
+      const arrival=!stockFollowUp&&!priorAlreadySaidStock&&!input.subCall&&!hasImages&&!input.expectedImages&&
+        config.kb.dir&&config.kb.maxReplyImages>0
+        ?await matchFieldGuide(config.kb.dir,'新到货入库',input.userText,activeDiagnosis.terminal):undefined;
       const answer = knownFile
         ? '老师您好，已有药品档案就不用重复建档啦~ 您直接在【采购入库】里选择这个药品，填写这次新到货的数量就可以了。'
         : stockFollowUp && priorAlreadySaidStock
           ? '是的老师，即使系统里已有这个药品档案，新到货也还是需要走【采购入库】录入本次到货数量哦，这样批次和库存才能准确记录下来~'
-          : stockReply;
-      const error=checkAnswer(answer,[sourceText(hits[0])],['新到货入库']);
+          : arrival?.draft??stockReply;
+      const error=checkAnswer(answer,[sourceText(hits[0]),arrival?.observed??''],['新到货入库']);
       if (error) return handoff(error);
       if (!input.deferState) store.resetClarificationCount?.(sessionId);
-      return {action:'reply',source:'kb_faq_direct',replyText:knownFile||priorAlreadySaidStock?answer:appendOfficialGuide(answer),hits,workflowIds:['新到货入库']};
+      return {action:'reply',source:'kb_faq_direct',replyText:knownFile||priorAlreadySaidStock?answer:appendOfficialGuide(answer),hits,workflowIds:['新到货入库'],
+        ...(arrival?{replyImages:arrival.refs,guideScope:arrival.scope}:{})};
     }
 
     // 3.1 多轮上下文/口语问题改写：
@@ -1067,6 +1072,14 @@ export class ReplyOrchestrator {
     // 3a. 纯文本高置信度标准 FAQ 直接返回，无需消耗大模型 Token
     const topHit = hits[0];
     const sources = hits.map(sourceText);
+    // 实操图只补充单一、已命中正式依据的操作，不替代历史案例审核指定的附件。
+    const approved=kbRetriever&&workflow.rules.length===1&&!vision&&!editGuide&&config.kb.dir
+      ?resolveRule(kbRetriever.guides,await readRules(config.kb.dir).catch(()=>[]),routingText):undefined;
+    const fieldGuide=!approved && (!editRule||!!editGuide) && !vision && !hasImages && !input.expectedImages &&
+      !continuation && !scoped && !phraseMatched && !pendingList.length && !input.subCall &&
+      workflow.rules.length===1 && hits.length===1 && config.kb.dir && config.kb.maxReplyImages>0
+      ?await matchFieldGuide(config.kb.dir,workflow.rules[0].id,input.userText,activeDiagnosis.terminal):undefined;
+    if(fieldGuide)sources[0]+='\n已核实的电脑端控件\n'+fieldGuide.observed;
     const ruleIds = workflow.rules.map(r=>r.id);
     // 模型推荐也必须遵守所选章节的操作限制，但不能把推荐写成客户已确认的会话状态。
     const constraints=rankedBusiness?[rankedBusiness.rule]:workflow.rules;
@@ -1081,7 +1094,7 @@ export class ReplyOrchestrator {
     matchedWorkflowEx = matchWorkflowException(matchedWorkflowSpecs, routingText, activeDiagnosis);
     const reject = (reason:string): OrchestratorDecision => askScreenshotOrHandoff('答复复核未通过：'+reason, hits, vision);
     if (
-      !vision && !hasImages && !complex && !queries.size &&
+      !fieldGuide && !vision && !hasImages && !complex && !queries.size &&
       topHit && topHit === originalTop && exactQuestion(userText,topHit) && exactAnswers.size===1 &&
       topHit.item.isFaq &&
       topHit.item.answer &&
@@ -1115,6 +1128,7 @@ export class ReplyOrchestrator {
 
     // 4. 组装 RAG 上下文 + 截图诊断上下文交由大模型生成分步回复
     const contextParts: string[] = [];
+    if(fieldGuide)contextParts.push('【已核实的电脑端控件】'+fieldGuide.observed);
     const guidance=businessContext(businessIds);
     if(guidance)contextParts.push(guidance);
     const workflowSpecContext =
@@ -1170,7 +1184,7 @@ export class ReplyOrchestrator {
       ruleIds.length===1 && ruleIds[0]==='零售扫码' && sources.some(s=>/零售收费.*扫.*追溯码/.test(s))
         ? '老师您好，上一张截图里【零售收费】页面有“扫码”入口，请在这里扫描这盒药的追溯码。如果已经扫过仍有提示，麻烦告诉我扫码后显示的内容。'
         : undefined;
-    const rawDraft = continuation?.draft ?? scoped?.answer ?? approvedDraft ?? scanFollowUp ?? (!vision && workflow.rules.length===1 && (confirmedScene||userText.length<=70) && !/另外|还有一个|顺便/.test(userText)
+    const rawDraft = continuation?.draft ?? scoped?.answer ?? approvedDraft ?? fieldGuide?.draft ?? scanFollowUp ?? (!vision && workflow.rules.length===1 && (confirmedScene||userText.length<=70) && !/另外|还有一个|顺便/.test(userText)
       ? workflow.rules[0].draft?.(draftInput) : undefined);
     // 防机械复读：若草稿与上一轮客服回复归一化后完全一致，在 LLM 模式下交由模型针对客户新疑虑差异化作答
     const wouldRepeatDraft = Boolean(
@@ -1309,23 +1323,23 @@ export class ReplyOrchestrator {
     const maxImgs = Math.max(0, config.kb.maxReplyImages);
     const allowImages = !vision && maxImgs > 0 && supportingImages && supportingImages.length > 0
       && (!complex || workflow.rules.length === 1 || !!selectedRule);
-    // 人工规则只调整正式资料附件，不改变分流、复核或答复正文。
-    const approved=kbRetriever&&workflow.rules.length===1&&!vision&&!editGuide&&config.kb.dir
-      ?resolveRule(kbRetriever.guides,await readRules(config.kb.dir).catch(()=>[]),routingText):undefined;
     const officialText=appendOfficialGuide(replyText,selectedRule);
     const approvedText=approved?[officialText,...approved.urls.filter(url=>!officialText.includes(url)).map(url=>'操作视频参考：'+url)].join('\n'):undefined;
     const selectedImages=approved?.images.slice(0,maxImgs);
     // 有效期修改指引随操作答复一并发送，客户发过截图也不省略正式示例。
-    const replyImages = approved ? (selectedImages?.length?selectedImages:undefined) : editGuide
+    const attachField=fieldGuide && replyText===fieldGuide.draft;
+    const fieldImages=attachField ? (editGuide ? withFieldImages(editGuide.images,fieldGuide.refs,maxImgs)
+      : [...fieldGuide.refs,...(supportingImages??[])].slice(0,maxImgs)) : undefined;
+    const replyImages = fieldImages ?? (approved ? (selectedImages?.length?selectedImages:undefined) : editGuide
       ? (editGuide.images.length?editGuide.images:undefined)
-      : allowImages ? supportingImages.slice(0, maxImgs) : undefined;
+      : allowImages ? supportingImages.slice(0, maxImgs) : undefined);
 
     if (!input.deferState) store.resetClarificationCount?.(sessionId);
 
     return {
       action: 'reply',
       replyText: approvedText??officialText,
-      guideScope:approved?.rule.scope,
+      guideScope:attachField?fieldGuide.scope:approved?.rule.scope,
       workflowIds:ruleIds,
       replyImages,
       source: vision ? 'vision_rag_llm' : knowledgeContext ? 'kb_rag_llm' : 'llm_general',

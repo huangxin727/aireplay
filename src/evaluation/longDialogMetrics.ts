@@ -1,4 +1,5 @@
 import { performance } from 'node:perf_hooks';
+import {expectedExpiryImages} from '../learning/fieldGuides.js';
 import {stockEditGuide, workflowHit, getAllWorkflows} from '../domain/workflows.js';
 import type { AppConfig } from '../config/env.js';
 import type { ReplyGenerator } from '../ai/llm.js';
@@ -280,10 +281,11 @@ export async function runLongDialogEvaluation(deps: {
           if(!guide)reasons.push('缺少正式修改章节');
           else{
             const images=decision.action==='reply'?decision.replyImages??[]:[];
-            const presentImages=guide.images.filter(file=>images.includes(file)).length;
+            const expected=await expectedExpiryImages(config.kb.dir,turn.userText,guide.images,config.kb.maxReplyImages);
+            const presentImages=expected.filter(file=>images.includes(file)).length;
             const presentVideo=!!guide.url && decision.action==='reply' && decision.replyText.includes(guide.url);
-            trace.media={expectedImages:guide.images.length,presentImages,expectedVideo:!!guide.url,presentVideo};
-            if(guide.images.length!==presentImages || images.length!==presentImages || guide.url&&!presentVideo)
+            trace.media={expectedImages:expected.length,presentImages,expectedVideo:!!guide.url,presentVideo};
+            if(expected.length!==presentImages || images.length!==presentImages || guide.url&&!presentVideo)
               reasons.push('首轮附件与正式资料不符');
           }
         }

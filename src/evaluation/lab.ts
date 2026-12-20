@@ -1,4 +1,5 @@
 import path from 'node:path';
+import {expectedExpiryImages} from '../learning/fieldGuides.js';
 import {randomUUID} from 'node:crypto';
 import type {AppConfig} from '../config/env.js';
 import type {KnowledgeBaseRetriever} from '../kb/retriever.js';
@@ -89,9 +90,10 @@ export async function recordCheck(config:AppConfig,index:KnowledgeBaseRetriever,
     const rule=getAllWorkflows().find(w=>w.id==='采购入库纠错')!;
     const hit=workflowHit(index,rule,config.kb.minScore);
     const guide=hit&&stockEditGuide(index,rule,hit);
+    const expected=guide?await expectedExpiryImages(config.kb.dir,row.question,guide.images,config.kb.maxReplyImages):[];
     passed=!!guide&&d.source!=='clarify'&&/修改/.test(d.replyText)&&expiryField.test(d.replyText)&&
-      (!guide.url||d.replyText.includes(guide.url))&&guide.images.every(img=>d.replyImages?.includes(img))&&
-      (d.replyImages?.length??0)===guide.images.length;
+      (!guide.url||d.replyText.includes(guide.url))&&expected.every(img=>d.replyImages?.includes(img))&&
+      (d.replyImages?.length??0)===expected.length;
   }
   await writeState(stateFile(config.kb.dir,'check-'+revision(row)),{passed,env:environment(config,index),at:Date.now()});
 }

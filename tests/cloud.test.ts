@@ -861,3 +861,83 @@ test('实际读取侧栏抛错时不误转接，不清草稿，不累计已转�
   assert.equal(runtime.getDailyMetricsSummary().summary7d.transferred,0);
   assert.equal(store.isHumanTakeover(id),false);
 });
+
+test('七鱼登录识别辅助函数与控制台 /api/agent/login、/api/agent/screenshot 接口正常且不泄露密码', async (t) => {
+  const {
+    isQiyuLoginUrl,
+    isQiyuChatUrl,
+    isLoginButtonLabel,
+    detectLoginCaptchaText,
+    extractLoginErrorText,
+  } = await import('../src/rpa/qiyuWorkbenchRpa.js');
+
+  assert.equal(isQiyuLoginUrl('https://ysb08.qiyukf.com/login?reqUrl=https://ysb08.qiyukf.com/chat/'), true);
+  assert.equal(isQiyuChatUrl('https://ysb08.qiyukf.com/login?reqUrl=https://ysb08.qiyukf.com/chat/'), false);
+  assert.equal(isQiyuChatUrl('https://ysb08.qiyukf.com/chat/?id=12345'), true);
+
+  assert.equal(isLoginButtonLabel('登 录'), true);
+  assert.equal(isLoginButtonLabel('立即登录'), true);
+  assert.equal(isLoginButtonLabel('Sign in'), true);
+  assert.equal(isLoginButtonLabel('Login'), true);
+  assert.equal(isLoginButtonLabel('忘记密码'), false);
+
+  assert.equal(detectLoginCaptchaText('请向右滑动完成安全验证'), true);
+  assert.equal(detectLoginCaptchaText('请输入短信验证码'), true);
+  assert.equal(detectLoginCaptchaText('网易七鱼企业登录'), false);
+
+  assert.equal(extractLoginErrorText('欢迎登录\n账号或密码错误，请重新输入\n忘记密码'), '账号或密码错误，请重新输入');
+  assert.equal(extractLoginErrorText('欢迎登录\n请输入密码'), '请输入密码');
+  assert.equal(extractLoginErrorText('欢迎登录\n企业客服工作台'), null);
+
+  const cfg = loadConfig();
+  cfg.console.authPassword = '';
+  cfg.console.allowRemote = false;
+  cfg.console.enableCaseDesk = false;
+  cfg.kb.vectorEnabled = false;
+  cfg.console.metricsFile = '';
+
+  const runtime = new RpaRuntimeController(cfg, new InMemorySessionStore());
+  let receivedInput: { username?: string; password?: string; rememberInMemory?: boolean; autoOnline?: boolean } | null = null;
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1', {
+    loginQiyu: async (input) => {
+      receivedInput = input;
+      return { ok: true, status: 'navigated', detail: '登录成功，坐席已上线（在线）', agentStatusText: '在线' };
+    },
+    captureScreenshot: async () => ({
+      ok: true,
+      dataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+      url: 'https://ysb08.qiyukf.com/login',
+      isLoginPage: true,
+      hasCaptcha: false,
+      pageError: '',
+    }),
+  });
+  t.after(async () => {
+    await app.close();
+  });
+
+  const loginRes = await app.inject({
+    method: 'POST',
+    url: '/api/agent/login',
+    payload: {
+      username: 'agent@clinic.com',
+      password: 'SecretPass#99',
+      rememberInMemory: true,
+      autoOnline: true,
+    },
+  });
+  assert.equal(loginRes.statusCode, 200);
+  assert.equal(loginRes.json().ok, true);
+  assert.ok(!loginRes.body.includes('SecretPass#99'));
+  assert.deepEqual(receivedInput, {
+    username: 'agent@clinic.com',
+    password: 'SecretPass#99',
+    rememberInMemory: true,
+    autoOnline: true,
+  });
+
+  const shotRes = await app.inject({ method: 'GET', url: '/api/agent/screenshot' });
+  assert.equal(shotRes.statusCode, 200);
+  assert.equal(shotRes.json().ok, true);
+  assert.equal(shotRes.json().isLoginPage, true);
+});
