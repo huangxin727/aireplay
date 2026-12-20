@@ -1152,3 +1152,51 @@ test('noVNC 安全隧道支持控制台鉴权、HTTP 静态代理、路径穿越
   });
   assert.equal(afterStop.statusCode, 503);
 });
+
+test('热切换浏览器（启动/关闭 noVNC 画布）期间 pollLoop 不退出并自动恢复巡检心跳', async () => {
+  const { QiyuWorkbenchRpa } = await import('../src/rpa/qiyuWorkbenchRpa.js');
+  const cfg = loadConfig();
+  cfg.console.metricsFile = '';
+  cfg.rpa.pollIntervalMs = 500;
+  cfg.rpa.autoLogin = false;
+
+  const runtime = new RpaRuntimeController(cfg, new InMemorySessionStore());
+  runtime.setMode('dry_run');
+  const rpa = new QiyuWorkbenchRpa({ config: cfg, store: new InMemorySessionStore(), runtime } as any);
+
+  const fakePage = {
+    isClosed: () => false,
+    url: () => 'https://ysb08.qiyukf.com/chat/',
+  };
+  const fakeContext = {
+    pages: () => [fakePage],
+  };
+
+  let scans = 0;
+  Object.assign(rpa, {
+    running: true,
+    context: undefined,
+    relaunching: true,
+    checkLlmHealth: async () => true,
+    pollAgentStatusReadOnly: async () => {},
+    scanOnce: async () => {
+      scans += 1;
+      if (scans >= 2) {
+        (rpa as any).running = false;
+      }
+    },
+  });
+
+  const loopPromise = (rpa as any).pollLoop();
+  // 模拟热切换期间 context 暂时为 undefined，600ms 后恢复新 context
+  await new Promise((r) => setTimeout(r, 650));
+  Object.assign(rpa, { context: fakeContext, relaunching: false });
+
+  await Promise.race([
+    loopPromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('pollLoop exited or hung')), 4000)),
+  ]);
+
+  assert.ok(scans >= 2, `expected >= 2 scans after relaunch, got ${scans}`);
+  assert.ok(runtime.getSnapshot().pollCount >= 2);
+});

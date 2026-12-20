@@ -280,6 +280,7 @@ export class QiyuWorkbenchRpa {
       this.sidebarInitialized = false;
       this.sidebarRowSnapshots.clear();
       await this.launchBrowserContext(headless, display);
+      this.deps.runtime.recordPollHeartbeat();
     } finally {
       this.relaunching = false;
     }
@@ -348,12 +349,22 @@ export class QiyuWorkbenchRpa {
   private async pollLoop(): Promise<void> {
     const interval = Math.max(500, this.deps.config.rpa.pollIntervalMs);
 
-    while (this.running && this.context) {
+    while (this.running) {
+      if (this.relaunching || !this.context) {
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
+
       const pages = this.context.pages().filter((p) => !p.isClosed());
       if (pages.length === 0) {
+        if (this.relaunching) {
+          await new Promise((r) => setTimeout(r, 500));
+          continue;
+        }
         this.deps.runtime.addLog('warn', '检测到浏览器标签页已关闭或异常退出，3 秒后自动重建七鱼工作台页面...');
         await new Promise((r) => setTimeout(r, 3000));
-        if (!this.running || !this.context) break;
+        if (!this.running) break;
+        if (this.relaunching || !this.context) continue;
         try {
           const recovered = await this.context.newPage();
           await recovered.goto(this.deps.config.rpa.workbenchUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
