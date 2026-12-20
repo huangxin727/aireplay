@@ -36,6 +36,50 @@ export interface HandoffCluster {
   samples: Array<{ question: string; reason: string; summary?: string }>;
 }
 
+export interface HandoffCoverageInfo {
+  status: 'clarify' | 'rule' | 'correction';
+  label: string;
+  detail: string;
+  workflowId?: string;
+}
+
+export function inspectHandoffCoverage(
+  question: string,
+  index?: ReturnType<RpaRuntimeController['getKbRetriever']>,
+  minScore = 0.25,
+): HandoffCoverageInfo | undefined {
+  const plan = planWorkflow(question);
+  if (!plan.handoff && plan.question) {
+    return {
+      status: 'clarify',
+      label: '当前流程已支持追问',
+      detail: `当前线上与模拟回复会先按流程追问：「${plan.question}」`,
+    };
+  }
+  if (!plan.handoff && plan.rules.length > 0) {
+    const matchedRule = index
+      ? plan.rules.find((r) => Boolean(workflowHit(index, r, minScore)))
+      : plan.rules[0];
+    if (matchedRule) {
+      return {
+        status: 'rule',
+        label: `当前规则已覆盖 · ${matchedRule.id}`,
+        detail: `当前线上与模拟回复会优先按业务规则「${matchedRule.id}」匹配正式知识库回复`,
+        workflowId: matchedRule.id,
+      };
+    }
+  }
+  const corr = index?.correctionFor(question);
+  if (corr?.answer) {
+    return {
+      status: 'correction',
+      label: '已有已审核标准回复',
+      detail: '正式知识库已存在人工审核通过的标准回复，无需重复入库',
+    };
+  }
+  return undefined;
+}
+
 export function classifyHandoffReason(reason: string): string {
   const r = reason || '';
   if (/疑似系统Bug|视觉分析失败|大模型生成回复异常/.test(r)) return '疑似系统Bug或模型异常';
@@ -333,7 +377,8 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     });
     const handoffLearnings=runtime.listHandoffLearnings().map(item=>{
       const workflowId=classifyBusiness(item.customerQuestion)?.id;
-      return {...item,workflowId};
+      const currentCoverage=inspectHandoffCoverage(item.customerQuestion,index,config.kb.minScore);
+      return {...item,workflowId,currentCoverage};
     });
     const resolutionStats=runtime.getResolutionStats(7);
     const fieldGuides=await listFieldGuides(config.kb.dir);
@@ -506,7 +551,11 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       return reply.code(400).send({error:'状态参数无效，仅支持 pending / approved / dismissed'});
     }
     const status=rawStatus as 'pending'|'approved'|'dismissed'|undefined;
-    const items=runtime.listHandoffLearnings(status);
+    const index=runtime.getKbRetriever();
+    const items=runtime.listHandoffLearnings(status).map(item=>({
+      ...item,
+      currentCoverage:inspectHandoffCoverage(item.customerQuestion,index,config.kb.minScore),
+    }));
     const pendingCount=runtime.listHandoffLearnings('pending').length;
     return {items,pendingCount};
   });
@@ -540,6 +589,22 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     }catch(e){
       return reply.code(400).send({error:e instanceof Error?e.message:'忽略失败'});
     }
+  });
+  app.post('/quality/handoff-learning/dismiss-covered',async(_req,reply)=>{
+    if(updating)return reply.code(409).send({error:'正在更新，请稍后重试'});
+    const index=runtime.getKbRetriever();
+    const pending=runtime.listHandoffLearnings('pending');
+    const dismissedIds:string[]=[];
+    for(const item of pending){
+      if(!inspectHandoffCoverage(item.customerQuestion,index,config.kb.minScore))continue;
+      try{
+        runtime.dismissHandoffLearning(item.id,item.updatedAt);
+        dismissedIds.push(item.id);
+      }catch{
+        // 单条版本冲突时跳过，不影响其余清理
+      }
+    }
+    return {ok:true,dismissedCount:dismissedIds.length,dismissedIds};
   });
   app.post<{Body:{id?:string}}>('/quality/handoff-learning/polish',async(req,reply)=>{
     const id=typeof req.body?.id==='string'?req.body.id.trim():'';

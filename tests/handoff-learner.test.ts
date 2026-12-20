@@ -688,3 +688,117 @@ test('自动过滤七鱼系统提示气泡（发起会话/手动结束/长时间
   assert.equal(cand.staffMessages.some(m=>/发起了会话|手动结束会话/.test(m)),false);
   assert.ok(cand.staffMessages.some(m=>/双击安装/.test(m)));
 });
+
+test('重启加载历史待审队列时自动清理纯系统通知条目并剥离混入的系统提示，支持识别并一键归档当前已覆盖项',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'handoff-cleanup-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const stateDir=path.join(dir,'state');
+  const kbDir=path.join(dir,'kb');
+  await fs.mkdir(stateDir,{recursive:true});
+  await fs.mkdir(kbDir,{recursive:true});
+  await fs.writeFile(path.join(kbDir,'base.txt'),'基础说明：系统基础操作。','utf8');
+
+  // 模拟升级前云端已持久化的旧队列文件（含纯系统通知条目 + 混入系统通知的已覆盖下载条目 + 真实待核对条目）
+  const queueFile=path.join(stateDir,'handoff-learning-queue.json');
+  await fs.writeFile(queueFile,JSON.stringify({
+    version:1,
+    savedAt:Date.now(),
+    items:[
+      {
+        id:'old-sys-only',
+        sessionId:'s-sys',
+        sessionTitle:'示例诊所',
+        customerQuestion:'追溯码也删除后重新入库嘛',
+        handoffReason:'控制台手动切为人工接管',
+        staffMessages:[
+          '您长时间未回复，请尽快回复！',
+          '客服 姜亦俊 手动结束会话',
+          '姜亦俊发起了会话',
+          '当前会话无访客消息，将默认识别为无效会话',
+        ],
+        suggestedQuestion:'追溯码也删除后重新入库嘛',
+        suggestedAnswer:'您长时间未回复，请尽快回复！',
+        suggestedModule:'医保追溯码',
+        status:'pending',
+        createdAt:1000,
+        updatedAt:2000,
+        source:'handoff_staff_resolution',
+      },
+      {
+        id:'old-download',
+        sessionId:'s-dl',
+        sessionTitle:'全部清除',
+        customerQuestion:'下载系统可以从软件商店直接搜索吗，或者发个下载网址',
+        handoffReason:'模块:医保与追溯码，大模型判定需人工/技术进一步核查',
+        staffMessages:[
+          '子豪发起了会话',
+          '电脑端还是手机app呢老师',
+          '安装光谱云诊系统超简单！下载后双击安装，一路下一步就好，有疑问随时找我~',
+          '客服 子豪 手动结束会话',
+        ],
+        suggestedQuestion:'光谱云诊系统是否支持从软件商店直接搜索下载',
+        suggestedAnswer:'旧草稿',
+        suggestedModule:'系统使用',
+        status:'pending',
+        createdAt:1000,
+        updatedAt:3000,
+        source:'handoff_staff_resolution',
+      },
+      {
+        id:'old-uncovered',
+        sessionId:'s-real',
+        sessionTitle:'康安诊所',
+        customerQuestion:'诊所员工排班周期怎么按双周循环排',
+        handoffReason:'知识库未覆盖',
+        staffMessages:['请进入排班管理页面手动按每周复制生成双周排班计划。'],
+        suggestedQuestion:'诊所员工排班周期怎么按双周循环排',
+        suggestedAnswer:'请进入排班管理页面手动按每周复制生成双周排班计划。',
+        suggestedModule:'权限与设置',
+        status:'pending',
+        createdAt:1000,
+        updatedAt:4000,
+        source:'handoff_staff_resolution',
+      },
+    ],
+  },null,2),'utf8');
+
+  const cfg=loadConfig();
+  cfg.kb.dir=kbDir;
+  cfg.kb.enabled=true;
+  cfg.kb.vectorEnabled=false;
+  cfg.ai.mode='echo';
+  cfg.console.stateFile=path.join(stateDir,'rpa-state.json');
+  cfg.console.metricsFile='';
+  cfg.console.enableCaseDesk=false;
+
+  const runtime=new RpaRuntimeController(cfg,new InMemorySessionStore());
+  await runtime.reloadKnowledgeBase();
+
+  // 1. 启动后纯系统通知条目自动删除，下载条目已剥离发起会话/手动结束系统提示
+  const loaded=runtime.listHandoffLearnings('pending');
+  assert.equal(loaded.length,2);
+  assert.equal(loaded.some(x=>x.id==='old-sys-only'),false);
+  const dlItem=loaded.find(x=>x.id==='old-download')!;
+  assert.equal(dlItem.staffMessages.some(m=>/发起了会话|手动结束会话/.test(m)),false);
+  assert.ok(dlItem.staffMessages.some(m=>/双击安装/.test(m)));
+
+  // 2. /quality/data 准确标注下载条目已被当前流程追问覆盖，而未覆盖条目无 currentCoverage
+  const app=Fastify();
+  t.after(()=>app.close());
+  app.register(qualityRoutes,{runtime});
+  const res=await app.inject({url:'/quality/data',headers:{host:'127.0.0.1'}});
+  assert.equal(res.statusCode,200);
+  const items=res.json().handoffLearnings as Array<{id:string;currentCoverage?:{status:string;label:string}}>;
+  const dlData=items.find(x=>x.id==='old-download')!;
+  const realData=items.find(x=>x.id==='old-uncovered')!;
+  assert.equal(dlData.currentCoverage?.status,'clarify');
+  assert.match(dlData.currentCoverage?.label??'',/当前流程已支持追问/);
+  assert.equal(realData.currentCoverage,undefined);
+
+  // 3. 一键归档已覆盖项只归档 old-download，保留真正未覆盖的 old-uncovered
+  const cleanRes=await app.inject({method:'POST',url:'/quality/handoff-learning/dismiss-covered',headers:{host:'127.0.0.1','x-quality':'local'}});
+  assert.equal(cleanRes.statusCode,200);
+  assert.equal(cleanRes.json().dismissedCount,1);
+  assert.deepEqual(cleanRes.json().dismissedIds,['old-download']);
+  assert.deepEqual(runtime.listHandoffLearnings('pending').map(x=>x.id),['old-uncovered']);
+});

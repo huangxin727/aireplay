@@ -119,6 +119,7 @@ article button{padding:4px 10px;font-size:12.5px}
 .replay-box .kv span{flex:0 0 68px;color:var(--muted);font-weight:600;font-size:12px}
 .replay-box .kv div{flex:1;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
 .replay-box .kv.fail div{color:var(--danger);font-weight:600}
+.replay-box .kv.ok div{color:#15803d;font-weight:600}
 
 #result{background:#F8FBFF;border:1px solid var(--primary-border);border-left:4px solid var(--primary);border-radius:9px;padding:14px 16px;margin-top:14px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13.5px;color:var(--ink)}
 #msg{color:var(--warn);padding-top:10px;font-size:13px}
@@ -290,7 +291,7 @@ body:has(#imageViewer[open]){overflow:hidden}
 <script>
 const $=id=>document.getElementById(id), add=(parent,tag,text,cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;parent.append(e);return e};
 const ACTION_NAME={answer:'回答',clarify:'追问',handoff:'转人工',silent:'静默'};
-let data,tab='回放复核',last=null,showResolvedReplay=false,showAllHandoffLearnings=false,confirmedOnly=false,activeHandoffLearningId=null,activeHandoffVersion;
+let data,tab='回放复核',last=null,showResolvedReplay=false,showAllHandoffLearnings=false,showCoveredHandoffLearnings=false,confirmedOnly=false,activeHandoffLearningId=null,activeHandoffVersion;
 async function api(path,body){
  const r=await fetch('/quality/'+path,body?{method:'POST',headers:{'content-type':'application/json','x-quality':'local'},body:JSON.stringify(body)}:{});
  const result=await r.json();if(!r.ok)throw Error(result.error||result.message||'操作失败');return result;
@@ -409,7 +410,12 @@ function rows(t){
  if(t==='转人工聚类')return data.handoffClusters||[];
  if(t==='人工经验待审'){
   const all=data.handoffLearnings||[];
-  return all.filter(x=>(showAllHandoffLearnings||x.status==='pending')&&(!confirmedOnly||x.feedback==='explicit_confirmed'));
+  return all.filter(x=>{
+   if(!showAllHandoffLearnings&&x.status!=='pending')return false;
+   if(!showAllHandoffLearnings&&!showCoveredHandoffLearnings&&x.currentCoverage)return false;
+   if(confirmedOnly&&x.feedback!=='explicit_confirmed')return false;
+   return true;
+  });
  }
  if(t==='回放复核'&&showResolvedReplay&&data.replay?.failed)return data.replay.failed;
  return data.queue.filter(r=>r.group===t);
@@ -718,14 +724,31 @@ function render(){
  }
  if(tab==='人工经验待审'){
   const all=data.handoffLearnings||[];
-  const pendingCnt=all.filter(x=>x.status==='pending').length;
+  const pendingAll=all.filter(x=>x.status==='pending');
+  const coveredPendingCnt=pendingAll.filter(x=>Boolean(x.currentCoverage)).length;
+  const activePendingCnt=pendingAll.length-coveredPendingCnt;
   const bar=add($('list'),'div','','row');
   bar.style.marginBottom='10px';
-  add(bar,'span','自动捕获 AI 转人工后的真人客服解决经验（已脱敏），仅作待审草稿，必须人工复核确认后才会写入正式知识库。当前待审 '+pendingCnt+' 条 / 累计 '+all.length+' 条。','muted');
-  const confirmed=all.filter(x=>(showAllHandoffLearnings||x.status==='pending')&&x.feedback==='explicit_confirmed').length;
+  const summaryText='自动捕获 AI 转人工后的真人客服解决经验（已脱敏），仅作待审草稿，必须人工复核确认后才会写入正式知识库。当前需核对 '+activePendingCnt+' 条'+(coveredPendingCnt?'（另有 '+coveredPendingCnt+' 条当前流程/知识库已覆盖，已默认折叠）':'')+' / 累计 '+all.length+' 条。';
+  add(bar,'span',summaryText,'muted');
+  const visiblePool=all.filter(x=>(showAllHandoffLearnings||x.status==='pending')&&(showAllHandoffLearnings||showCoveredHandoffLearnings||!x.currentCoverage));
+  const confirmed=visiblePool.filter(x=>x.feedback==='explicit_confirmed').length;
   add(bar,'button',confirmedOnly?'显示全部反馈':'只看客户确认解决 ('+confirmed+')').onclick=()=>{confirmedOnly=!confirmedOnly;render()};
-  if(all.length>pendingCnt){
-   const toggle=add(bar,'button',showAllHandoffLearnings?'仅看待审核 ('+pendingCnt+')':'查看全部状态 ('+all.length+')');
+  if(coveredPendingCnt>0&&!showAllHandoffLearnings){
+   add(bar,'button',showCoveredHandoffLearnings?'隐藏已覆盖流程项 ('+coveredPendingCnt+')':'查看已覆盖流程项 ('+coveredPendingCnt+')').onclick=()=>{showCoveredHandoffLearnings=!showCoveredHandoffLearnings;render()};
+   const btnClean=add(bar,'button','一键归档已覆盖 ('+coveredPendingCnt+')');
+   btnClean.onclick=async()=>{
+    btnClean.disabled=true;
+    try{
+     const res=await api('handoff-learning/dismiss-covered',{});
+     $('msg').textContent='已归档 '+res.dismissedCount+' 条当前流程已覆盖的历史记录。';
+     await refresh();
+    }catch(e){$('msg').textContent=e.message;alert(e.message)}
+    finally{btnClean.disabled=false}
+   };
+  }
+  if(all.length>pendingAll.length){
+   const toggle=add(bar,'button',showAllHandoffLearnings?'仅看待审核 ('+activePendingCnt+')':'查看全部状态 ('+all.length+')');
    toggle.onclick=()=>{showAllHandoffLearnings=!showAllHandoffLearnings;render()};
   }
  }
@@ -867,9 +890,10 @@ function render(){
   }
   if(tab==='业务规则'){add(card,'span',(v.origin||'内置')+' · '+(v.ready?'已找到依据':'依据缺失'),v.ready?'chip':'error');add(card,'strong',v.id);add(card,'p',v.boundary);add(card,'small',v.title);continue}
   if(tab==='人工经验待审'){
-   const statusLabel=v.status==='approved'?'已审核入库':v.status==='dismissed'?'已忽略':'待人工审核';
+   const statusLabel=v.status==='approved'?'已审核入库':v.status==='dismissed'?'已忽略':v.currentCoverage?'历史记录 · 当前已覆盖':'待人工审核';
    const tags=add(card,'div','','row');
-   add(tags,'span',statusLabel,v.status==='pending'?'chip warn':v.status==='approved'?'chip':'chip neutral');
+   add(tags,'span',statusLabel,v.status==='pending'&&!v.currentCoverage?'chip warn':v.status==='approved'||v.currentCoverage?'chip':'chip neutral');
+   if(v.currentCoverage)add(tags,'span','✓ '+v.currentCoverage.label,'chip');
    if(v.suggestedModule)add(tags,'span',v.suggestedModule,'chip');
    const unresolved=v.feedback==='explicit_unresolved';
    const feedback={explicit_confirmed:'客户确认解决',ack_thanks:'仅致谢，未确认',explicit_unresolved:'客户反馈未解决'};
@@ -884,6 +908,9 @@ function render(){
     add(row,'span',label);add(row,'div',val);
    };
    addKv('客户原问',v.customerQuestion);
+   if(v.currentCoverage){
+    addKv('当前线上处理',v.currentCoverage.detail+'（以下为历史转人工记录，无需重复入库）','ok');
+   }
    addKv('转人工原因',v.handoffReason,'fail');
    addKv('人工实际回复',(v.staffMessages||[]).join('\n'));
    if(v.suggestedAnswer&&v.suggestedAnswer!==(v.staffMessages||[]).join('\n')){

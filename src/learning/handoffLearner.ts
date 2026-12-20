@@ -525,6 +525,7 @@ export class HandoffLearningStore {
 
   private loadFromDisk(): void {
     if (!this.filePath) return;
+    let dirty = false;
     try {
       if (!fsSync.existsSync(this.filePath)) return;
       const raw = fsSync.readFileSync(this.filePath, 'utf8');
@@ -532,9 +533,37 @@ export class HandoffLearningStore {
       if (!Array.isArray(parsed.items)) return;
       for (const item of parsed.items.slice(0, MAX_STORE_ITEMS)) {
         if (!isValidStoredCandidate(item)) continue;
-        this.items.set(item.id, { ...item, staffMessages: [...item.staffMessages] });
-        const fp = computeHandoffFingerprint(item.customerQuestion, item.staffMessages);
-        this.fingerprintToId.set(fp, item.id);
+        let staffMessages = [...item.staffMessages];
+        let suggestedAnswer = item.suggestedAnswer;
+        if (item.status === 'pending') {
+          const cleanedStaff: string[] = [];
+          for (const msg of staffMessages) {
+            const checked = isSubstantiveStaffReply(msg);
+            if (checked.ok) cleanedStaff.push(checked.text);
+          }
+          if (cleanedStaff.length === 0) {
+            dirty = true;
+            continue;
+          }
+          const changed =
+            cleanedStaff.length !== staffMessages.length ||
+            cleanedStaff.some((m, idx) => m !== staffMessages[idx]);
+          if (changed) {
+            dirty = true;
+            const oldJoined = buildSuggestedAnswer(staffMessages);
+            staffMessages = cleanedStaff;
+            if (!suggestedAnswer || suggestedAnswer === oldJoined) {
+              suggestedAnswer = buildSuggestedAnswer(cleanedStaff);
+            }
+          }
+        }
+        const stored: HandoffLearningCandidate = { ...item, staffMessages, suggestedAnswer };
+        this.items.set(stored.id, stored);
+        const fp = computeHandoffFingerprint(stored.customerQuestion, stored.staffMessages);
+        this.fingerprintToId.set(fp, stored.id);
+      }
+      if (dirty) {
+        this.persistToDisk();
       }
     } catch {
       // 持久化文件损坏时不阻断主服务启动
