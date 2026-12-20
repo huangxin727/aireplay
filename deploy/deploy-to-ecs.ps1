@@ -6,7 +6,8 @@
   [ValidateSet("code", "docs", "full")]
   [string]$Mode = "code",
   [switch]$SkipKnowledge,
-  [switch]$PullLearning
+  [switch]$PullLearning,
+  [ValidateLength(0, 200)][string]$UpdateTopic = ''
 )
 
 $ErrorActionPreference = "Stop"
@@ -229,10 +230,11 @@ curl -fsS "http://127.0.0.1:__CONSOLE_PORT__/health"
 echo ""
 docker stats --no-stream guangpu-ai-rpa || true
 echo "部署完成！控制台地址: http://__SERVER_IP__:__CONSOLE_PORT__/console"
-timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - service < deploy/notify-deployment.mjs || echo "客服部署通知未确认"
+timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - service "" "__B64_TOPIC__" < deploy/notify-deployment.mjs || echo "客服部署通知未确认"
 '@
 
 $RemoteScript = $RemoteScript.
+  Replace("__B64_TOPIC__", [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($UpdateTopic))).
   Replace("__REMOTE_DIR__", $RemoteDir).
   Replace("__SERVER_IP__", $ServerIp).
   Replace("__CONSOLE_PORT__", [string]$ConsolePort).

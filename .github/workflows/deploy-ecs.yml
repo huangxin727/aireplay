@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      update_topic:
+        description: '客服更新主题（留空自动读取提交标题）'
+        type: string
+        required: false
 
 concurrency:
   group: deploy-ecs-production
@@ -13,6 +18,8 @@ jobs:
   verify:
     name: Typecheck, Test & Build
     runs-on: ubuntu-latest
+    outputs:
+      topic: ${{ steps.topic.outputs.encoded }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,6 +32,14 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Prepare service notification topic
+        id: topic
+        env:
+          UPDATE_TOPIC: ${{ inputs.update_topic }}
+        run: |
+          topic=$(node deploy/notify-deployment.mjs --encode-topic service)
+          echo "encoded=$topic" >> "$GITHUB_OUTPUT"
 
       - name: Verify console & quality HTML scripts
         run: |
@@ -91,6 +106,7 @@ jobs:
       - name: Upload & restart container on ECS (with automatic rolling backup)
         if: steps.check_secrets.outputs.ready == 'true'
         env:
+          TOPIC_B64: ${{ needs.verify.outputs.topic }}
           ECS_HOST: ${{ secrets.ECS_HOST }}
           ECS_USER: ${{ secrets.ECS_USER || 'root' }}
           ECS_PORT: ${{ secrets.ECS_PORT || '22' }}
@@ -161,5 +177,5 @@ jobs:
           fi
           curl -fsS "http://127.0.0.1:${CONSOLE_PORT}/health"
           echo ""
-          timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - service "${GITHUB_SHA}" < deploy/notify-deployment.mjs || echo "::warning::客服部署通知未确认"
+          timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - service "${GITHUB_SHA}" "${TOPIC_B64}" < deploy/notify-deployment.mjs || echo "::warning::客服部署通知未确认"
           EOF

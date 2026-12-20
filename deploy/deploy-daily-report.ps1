@@ -29,7 +29,8 @@ param(
     [string]$QiyuAppSecret = '',
     [string]$CronExpr = '10 21 * * *',
     [switch]$SkipDeps,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [ValidateLength(0, 200)][string]$UpdateTopic = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -236,11 +237,12 @@ if ! grep -qE '^WECOM_WEBHOOK=https://' "$ENV_FILE"; then
   echo "               请重新执行部署脚本传入 -WecomWebhook，或编辑 $ENV_FILE 补填。"
 fi
 
-timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - report-package < "$REMOTE_DIR/notify-deployment.mjs" || echo "日报业务包部署通知未确认"
+timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - report-package "" "__B64_TOPIC__" < "$REMOTE_DIR/notify-deployment.mjs" || echo "日报业务包部署通知未确认"
 
 '@
 
     $remoteScript = $remoteScript.
+        Replace('__B64_TOPIC__', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($UpdateTopic))).
         Replace('__REMOTE_DIR__', $RemoteDir).
         Replace('__REMOTE_ARCHIVE__', $remoteArchive).
         Replace('__SKIP_DEPS__', $skipDepsFlag).

@@ -2,6 +2,11 @@ name: Update existing daily report runner
 
 on:
   workflow_dispatch:
+    inputs:
+      update_topic:
+        description: '日报更新主题（留空自动读取提交标题）'
+        type: string
+        required: false
   push:
     branches: [main]
     paths:
@@ -29,6 +34,7 @@ jobs:
         run: python3 -B -m unittest discover -s tests -p 'test_report*.py' -v
       - name: Back up and switch the launcher without running a report
         env:
+          UPDATE_TOPIC: ${{ inputs.update_topic }}
           ECS_HOST: ${{ secrets.ECS_HOST }}
           ECS_USER: ${{ secrets.ECS_USER || 'root' }}
           ECS_PORT: ${{ secrets.ECS_PORT || '22' }}
@@ -37,6 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          topic=$(node deploy/notify-deployment.mjs --encode-topic report-entry)
           : "${ECS_HOST:?Missing ECS_HOST}"
           # Pin the public host key already trusted by the deployment machine.
           printf '%s\n' 'report-ecs ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC25c3x+YG7C3vW/1x3iKEHi+8WW23vCOFjNSxM3FGG4' > "$RUNNER_TEMP/report_hosts"
@@ -52,10 +59,10 @@ jobs:
           fi
           unset ECS_SSH_KEY ECS_PASSWORD
           tar -C deploy -czf - report_runner.py update_daily_runner.py notify-deployment.mjs |
-            "${cmd[@]}" "$ECS_USER@$ECS_HOST" "sha=$GITHUB_SHA;"'set -eu
+            "${cmd[@]}" "$ECS_USER@$ECS_HOST" "sha=$GITHUB_SHA;topic=$topic;"'set -eu
               umask 077
               stage=$(mktemp -d)
               trap "rm -f -- $stage/report_runner.py $stage/update_daily_runner.py $stage/notify-deployment.mjs; rmdir -- $stage" EXIT
               tar -xzf - -C "$stage" report_runner.py update_daily_runner.py notify-deployment.mjs
               python3 -I -B "$stage/update_daily_runner.py"
-              timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - report-entry "$sha" < "$stage/notify-deployment.mjs" || echo "::warning::日报入口部署通知未确认"'
+              timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - report-entry "$sha" "$topic" < "$stage/notify-deployment.mjs" || echo "::warning::日报入口部署通知未确认"'

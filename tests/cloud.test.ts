@@ -5,7 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import Fastify from 'fastify';
 import { loadConfig } from '../src/config/env.js';
-import { notifyDeployment } from '../deploy/notify-deployment.mjs';
+import { cleanTopic, deploymentTopic, notifyDeployment } from '../deploy/notify-deployment.mjs';
 import {
   createEmbeddingProvider,
   OllamaEmbeddingProvider,
@@ -28,6 +28,19 @@ test('Basic Auth 校验支持正确凭据并拒绝错误或缺失凭据', () => 
   assert.equal(verifyBasicAuth('Bearer token', 'admin', 'StrongPass123!'), false);
 });
 
+test('部署主题优先采用手填说明或对应模块的更新说明，默认只取提交标题', () => {
+  const commit = 'fix(rpa): 优化客服和日报 [deploy-daily-report]\n\n内部说明\nService-Update: 改进多轮追问\nReport-Update: 修复日报日期';
+  assert.equal(deploymentTopic('service', commit), '改进多轮追问');
+  assert.equal(deploymentTopic('report-entry', commit), '修复日报日期');
+  assert.equal(deploymentTopic('service', commit, '  调整追问顺序  '), '调整追问顺序');
+  assert.equal(deploymentTopic('service', commit.split('Service-Update')[0]), '优化客服和日报');
+  assert.equal(cleanTopic('deploy: 更新图文回复\n内部信息'), '更新图文回复');
+  assert.equal(cleanTopic('消息 https://example.org/?key=test'), '');
+  assert.equal(cleanTopic('token=private'), '');
+  assert.equal(cleanTopic(' [deploy-daily-report] '), '');
+  assert.equal(cleanTopic('云'.repeat(79) + '💡更新'), '云'.repeat(79) + '…');
+});
+
 test('部署通知区分客服、日报入口和业务包，单次发送且不泄露地址', async () => {
   const url = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-only';
   const bodies: string[] = [];
@@ -43,10 +56,14 @@ test('部署通知区分客服、日报入口和业务包，单次发送且不�
   };
   for (const target of ['service', 'report-entry', 'report-package']) {
     const sha = target === 'report-package' ? undefined : 'a'.repeat(40);
-    assert.match(await notifyDeployment(target, sha, url, send), /已获企业微信确认/);
+    const topic = target === 'service' ? 'fix: 修复演练模式发送失败' : '';
+    assert.match(await notifyDeployment(target, sha, url, send, topic), /已获企业微信确认/);
   }
   assert.equal(bodies.length, 3);
   assert.match(bodies[0], /客服系统部署成功.*\/health.*提交 aaaaaaaa/s);
+  assert.equal(bodies[0].split('\n')[1], '本次更新｜修复演练模式发送失败');
+  assert.match(bodies[0], /提交 aaaaaaaa$/);
+  assert.match(bodies[1], /本次更新｜更新并核验日报定时运行入口/);
   assert.match(bodies[1], /日报入口部署成功.*补跑日期未变.*未运行日报/s);
   assert.match(bodies[2], /日报业务包部署成功.*未运行日报.*手动部署/s);
   for (const content of bodies) {
