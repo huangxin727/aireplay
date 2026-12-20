@@ -1,99 +1,93 @@
-# crm-aireqlay — 网易七鱼 AI 智能客服（本地知识库 + 网页工作台 RPA / OpenAPI 双模式）
+# 光谱云诊 AI 智能客服（`crm-aireqlay`）
 
-在未开通网易七鱼「智能机器人」模块的情况下，支持两种接入模式，并共用同一套 **本地文档/表格知识库 + 大模型 RAG + 敏感词/低置信度转人工** 引擎：
+面向网易七鱼在线客服工作台的 **AI 智能客服与运营控制台一体化系统**。在无需开通七鱼「智能机器人」模块的前提下，通过受控浏览器 RPA（或 OpenAPI Webhook）接入七鱼工作台，融合 **本地知识库检索、18 类诊所业务流程理解、槽位驱动智能追问、跨轮视觉看图诊断、异构双模型质检、SQLite 转接留档、内置鉴权 noVNC 远程验证与企微/钉钉/飞书告警闭环**。
 
-- **模式一（推荐，零公网要求）：Playwright 网页工作台 RPA（`npm run rpa`）**
-  自动登录七鱼坐席工作台 → 监听客户消息 → 查本地知识库/调大模型 → 填入发送框并发送；答不了或真人介入时自动停止回复。
-- **模式二（服务端接口）：七鱼 OpenAPI + 实时消息推送 Webhook（`npm run dev`）**
-  适用于有公网 HTTPS 域名的高并发服务端部署。
+> **详细文档导航**
+> - **[产品设计文档与使用说明](docs/产品设计与使用说明.md)**（架构、核心机制、控制台使用指引与排查 FAQ）
+> - **[云端部署与 GitHub Actions CI/CD 指南](DEPLOY_CLOUD.md)**（2C2G ECS Docker 部署、自动部署与数据保护）
+> - **[控制台 UI 设计说明](光语云客_AI客服控制台_UI设计说明.md)**
 
 ---
 
-## 一、放入你的文档 / 表格知识库
+## 一、核心能力一览
 
-直接把企业的业务文档和 FAQ 表格丢进 `knowledge/` 目录（已内置两份示例文件）：
-- **支持格式**：`.xlsx`、`.csv`、`.docx`、`.md`、`.txt`
-- **FAQ 表格列名**（自动识别）：`问题`、`答案`、`关键词`（可选，多个关键词用 `/` 或 `,` 分隔）
+- **双模式接入**：
+  - **Playwright 工作台 RPA（推荐，`npm run rpa`）**：自动监听七鱼多会话进线、防抖合并连发图文、草稿演练/全自动回复、自动转接人工客服组、真人介入自动停手。
+  - **OpenAPI + Webhook 服务端模式（`npm run dev`）**：适用于高并发服务端对接场景。
+- **光谱云诊业务理解与智能追问**：
+  - 内置 7 大域 18 类业务流程规格（前置条件、操作步骤、异常分支），结合多问题拆解、改口纠偏与槽位记忆，绝不重复询问已确认信息或反复索图。
+  - 支持跨轮报错截图识别（`qwen3.7-plus` / `qwen4-max`），并按场景自动附带已审核的操作截图与视频指引。
+  - 对客全程采用自然真人同事口吻，严格知识库护栏（医疗诊断/用药剂量等高危红线必转交同事）。
+- **运营控制台与质量闭环（`/console` & `/quality`）**：
+  - **内置鉴权 noVNC 安全隧道**：遇到网易易盾「点击完成验证」或扫码时，直接在控制台弹窗一键启动远程画布亲自完成验证，无需 SSH、不暴露 6080 公网端口，验证完一键关闭回收内存。
+  - **SQLite 会话与转接持久化（`./data/console-records.db`）**：发版与容器重启后自动恢复全部「已转接」与「待人工」记录，支持 **「一键沉淀转接知识」**（自动脱敏并带入视觉报错）及 `✓ 已沉淀入库` 标记。
+  - **三层真实解决率与持续学习**：隔离统计显式确认解决率、20 分钟静默疑似解决、未解决升级与 24h 重开回滚；自动捕获同坐席人工接管经验待审核入库。
+  - **6 项健康探针 + 结构化告警与故障恢复闭环**：实时监控浏览器、七鱼登录、坐席在线、大模型、巡检心跳与知识库，异常自动推送企微/钉钉/飞书并附带排查指引，发版重启不误报，恢复后自动推送闭环通知。
+- **阿里云百炼 Token Plan 异构多模型预设**：控制台支持一键切换 `异构极速均衡（DeepSeek-V4.1-Flash + Qwen3.8-Flash + Qwen3.7-Plus）` / `全极速省额度` / `旗舰高精度` 并高亮显示当前生效预设。
 
-随时可用命令行测试知识库命中效果：
+---
+
+## 二、快速开始（本地开发与演练）
+
+### 1. 准备知识库
+将企业业务文档与 FAQ 表格放入 `knowledge/` 目录（支持 `.xlsx`、`.csv`、`.docx`、`.md`、`.txt`；表格自动识别 `问题`、`答案`、`关键词` 列）：
+
 ```powershell
-npm run kb:test -- "运费怎么算"
-npm run kb:test -- "冷链商品可以退换吗"
+npm run kb:test -- "店里新到货怎么增加库存"
 ```
 
----
+### 2. 配置环境变量
+复制 `.env.example` 为 `.env`（云端部署参考 `.env.cloud.example`），重点配置：
+- `RPA_WORKBENCH_URL`：企业七鱼工作台地址（如 `https://你的企业域名.qiyukf.com/chat/`）
+- `AI_MODE=llm`、`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`、`LLM_VERIFY_MODEL`、`VISION_MODEL`
+- 首次接入建议保持 `RPA_DRY_RUN=true`（仅填草稿演练），验证稳定后再在控制台切为「全自动发送」。
 
-## 二、启动 Playwright 工作台自动化（方案 A）
+### 3. 启动服务
+```powershell
+npm install
+npm run rpa        # 启动 Playwright 七鱼工作台 RPA + Web 控制台 (http://localhost:3000/console)
+```
 
-1. 在 `.env` 中配置：
-   - `RPA_WORKBENCH_URL`：你们登录七鱼客服工作台的网址
-   - `AI_MODE=llm` 并填写 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`（如 DeepSeek；联调阶段可先保持 `AI_MODE=echo`）
-   - 首次测试建议保持 `RPA_DRY_RUN=true`（AI 只把回复填入发送框，不自动点发送，确认无误后再改为 `false` 开启全自动）
-2. 启动 RPA：
-   ```powershell
-   npm run rpa
-   ```
-3. 首次启动会弹出 Edge 浏览器，手动完成登录并进入「客服工作台」即可（登录态自动保存在 `.rpa-profile/`，下次免登）。
-4. 如工作台 DOM 类名与默认配置有差异，只需调整 `src/rpa/selectors.ts`。
+若仅需在本地测试回复效果与模拟对话（无需登录七鱼），可直接启动质量与学习台：
+```powershell
+npm run lab        # 打开本机测试台 http://127.0.0.1:3011/quality
+```
 
 ---
 
 ## 三、常用命令
+
 ```powershell
-npm run rpa        # 启动 Playwright 七鱼工作台自动化（方案 A）
-npm run kb:test -- "问题"  # 测试本地知识库检索效果
-npm run dev        # 启动 OpenAPI + Webhook 服务端模式
-npm run typecheck  # TypeScript 类型检查
-npm test           # 运行全部单元测试
-npm run build      # 编译到 dist/
+npm run rpa              # 启动七鱼工作台 RPA 与 Web 控制台 (:3000)
+npm run lab              # 独立启动质量与学习模拟台 (:3011，不连七鱼)
+npm run dev              # 启动 OpenAPI + Webhook 服务端模式
+npm run kb:test -- "问题" # 命令行测试知识库混合检索与重排命中
+npm run typecheck        # TypeScript 静态类型检查
+npm test                 # 运行全部 193 项单元与集成测试
+npm run build            # 编译至 dist/
 ```
 
-## 光谱云诊业务理解与离线评估
+### 评测与历史会话学习命令
+- `npm run eval:long` / `npm run eval:long:offline`：运行 15 组多轮长对话（多问题、跨轮截图、改口换题）在线/离线评测。
+- `npm run clinic:audit` / `npm run workflow:audit` / `npm run rank:audit`：校验业务分流、流程规则来源与检索精排效果。
+- `npm run replay` / `npm run replay:compare` / `npm run replay:report`：基于已核对历史样本生成回放对比报告。
+- `npm run cases:desk` / `npm run cases:study` / `npm run cases:compare`：启动历史会话案例审核台（云端已适配 `config.ai` 模型，不再硬编码本机 Ollama）。
 
-查看[改造计划与验收步骤](docs/光谱云诊客服改造计划.md)。运行 `npm run clinic:audit` 统计本地历史咨询的规则分流，不启动七鱼或模型。
+---
 
-执行 `npm run cases:extract`，打开 [历史案例复核页](drafts/光谱云诊案例复核.html)。提取和导出均不自动发布，审核及导入说明见改造计划第二阶段实施记录。
+## 四、目录结构概览
 
-执行 `npm run workflow:audit` 校验业务规则的文档来源、固定问题回放和历史文字分流统计。规则位于 [workflows.ts](src/domain/workflows.ts)。
-
-运行 `npm run vision:check` 在本机用模拟页面验证视觉模型与业务分流，依赖 Windows Edge、Ollama 和已安装的 qwen2.5vl:7b。详见改造计划第四阶段。
-
-运行 `npm run rank:audit` 对比通用检索精排前后的固定样例，运行 `npm run review:check` 验证本地模型的答复复核。详见改造计划第五阶段。
-
-执行 `npm run replay` 使用本机 Ollama 和已核对的历史文字样本生成[七鱼历史回放报告](drafts/七鱼历史回放报告.md)。已有结果可用 `npm run replay:report` 重新生成报告。
-
-## 质量与学习
-
-运行 `npm run lab` 打开 [本机测试台](http://127.0.0.1:3011/quality)，无需登录七鱼。已有七鱼控制台则从顶部“质量与学习”进入。模拟不会发送消息。启用纠正会写入共享知识库，其他进程需热重载。
-
-## 七鱼历史会话离线回放
-
-运行 `npm run history:replay`。从 sessions_data/message_*.json 读取历史导出，使用本机 127.0.0.1 的 Ollama 服务和项目配置的模型，不调用七鱼接口，不下载图片。结果写入 drafts/七鱼历史会话回放.md，重复运行会更新同名报告。回放不会写审核记录或启用问答。
-
-- history-labelled.mjs 使用既有的 30 个冻结判断点，核对动作、必要内容和禁用表述。样本摘要改变时停止。
-- history-routing.mjs 排除上述会话，按时间重建客户轮次，过滤自动回复和敏感标记。图片只保留数量。对同一轮的前序上下文仅使用紧邻的一次历史问答。其他未命中目标场景的普通会话不做模型评测。
-- history-report.mjs 输出分类统计。预设判断点失败、检测到模型调用错误或存在待查标记时，命令以非零状态退出，请查看报告。风险筛查不能代替人工判定，不可据此计算线上正确率。
-
-## 人工客服案例学习与复测
-
-运行 `npm run rpa` 时，控制台会自动启动或复用本机案例审核台。在[质量与学习](http://127.0.0.1:3000/quality)点击「案例审核台」即可进入。如果审核台中途退出，再次点击会尝试重新启动。可用 `CASE_DESK_PORT` 更改默认端口 3015。
-
-也可以用 `npm run cases:desk` 单独启动[案例审核台](http://127.0.0.1:3015/quality/cases)。启动时处理 sessions_data 内现有的七鱼导出，运行期间每分钟检查文件名、大小和修改时间，检测到变化时重新提取。审核台不拉取远程消息、不下载客户图片，也不连接七鱼坐席。无进程时不会更新。
-
-1. 先筛选“优先核对”。只对客户确认解决、纯文字且规范草稿完整的记录预检。含图案例要人工核对脱敏原图，未确认样本仅可抽查。资料标题由已知章节或检索结果提供，不能单靠标题证明结论。
-2. 编辑规范问题、适用条件、通用步骤和证据后选择“保存草稿”。保存进度或“不采用”会写入 drafts/case-progress。修改未保存时刷新会丢失本次修改。来源变化需要重新核对。数据更新提示出现后先保存，再刷新页面。
-3. 人工核实后选择“核准并发布”。正式写入前和写入后分别检查规范问题、旧案例及 5 个边界问题。检索变化异常时阻止发布或停用本批次。案例仅供辅助排查。复测记录位于知识库 .reviewed-cases/.batches 下的 *.replay.json。运行中的目标进程需重载知识库才能读取变更。
-4. 在“已发布”筛选中可停用本台发布的单条批次。命令行批次可沿用 `npm run cases:batch -- disable 批次编号`。已有进程需要重新加载知识库。
-5. 用 `npm run history:replay` 检查不含学习案例的基础分流，使用 `npm run replay:compare` 对照加入学习内容前后的模型表现。发布时的自动复测只测案例检索，不评估模型生成质量。
-
-离线复核页仍可通过 `npm run cases:extract` 更新。离线版需要导出和导入进度，使用 `npm run cases:publish -- 文件路径` 发布审核结果。学习台和离线导出均可能含内部对话，请勿外传。隔离界面测试运行 `npm run build` 后执行 `node scripts/cases-smoke.mjs`。
-
-### AI 整理、资料核对和学习效果
-
-学习台运行时，客户已确认的纯文字案例会由本机 Ollama 的 qwen2.5:7b 整理。也可单独运行 `npm run cases:study`。模型服务固定使用 127.0.0.1:11434。导出内容先经过原有敏感信息过滤。涉及图片时仅按需分析文字，仍须核对脱敏原图。模型输出缓存到 drafts/case-study，来源对话、参考资料或提示词发生变化时重新计算。整理失败可在页面重试。
-
-- AI 草稿和人工编辑分开。选择“仅填入空白字段”可保留已经编辑的内容。资料原文必须在检索到的正文里逐字存在，标题相似和模型判断都不能代替人工审核。
-- “疑似冲突”用于提示人工复核。发布时还会核对新到货、明确打印机损坏及已接诊记录删除等业务规则。没有提醒不代表业务步骤正确。
-- “模拟待审草稿”使用提取时已有的完整预填草稿，临时加入内存案例索引，不包含后来编辑的内容或 AI 建议。命令为 `npm run cases:compare -- --preview`。
-- “对比已发布案例”使用当前生效的案例文件。命令为 `npm run cases:compare`。两个版本均排除人工纠正问答，关闭向量检索。模型评测采用项目配置的文本模型，连接本机 Ollama。
-- 两种对比均分别回放冻结历史题和案例规范问题。“再次追问”指上一条客服消息被判为追问且当前仍追问。回答动作和评分分开统计，模型调用异常单列，原问没有人工评分标签。检查“回放需关注”及“各案例检索和分流”，排查原问仍转人工、转人工增加、评分下降等情况。命中仅说明案例进入辅助上下文。单次模拟可能有波动，不能证明实际运营收益。报告分别保存在 drafts/impact-preview.json 和 drafts/impact-live.json。
+```text
+src/
+  ai/           # 回复编排(orchestrator)、多问题拆解、智能追问规划器、视觉看图、双模型生成与质检
+  config/       # 环境变量与动态运行配置加载(runtime-config.json)
+  domain/       # 18 类光谱云诊业务流程规格(workflowSpecs)、业务规则与 SOP 剧本
+  evaluation/   # 历史回放、长对话评测集与云端对照实验
+  kb/           # 文档/表格加载、BM25+同义词混合检索、规则重排与已审核纠正库
+  learning/     # 人工经验学习队列(handoffLearner)、实操截图手册(fieldGuides)与案例审核台
+  rpa/          # Playwright 七鱼自动化、Web 控制台、质量台、noVNC 管理器、三层解决率与告警器
+  store/        # SQLite 会话转接持久化(sqliteSessionArchive)与诊断槽位存储
+tests/          # 193 项单元测试与集成测试（兼容无 knowledge/ 的 CI 环境）
+docs/           # 产品设计文档、使用说明与分阶段改造计划
+deploy/         # 阿里云 ECS 增量部署脚本
+```
