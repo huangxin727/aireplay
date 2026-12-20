@@ -538,6 +538,30 @@ export class ReplyOrchestrator {
         return handoff(`截图视觉分析失败: ${err instanceof Error ? err.message : String(err)}`);
       }
 
+      // 码上放心 API 绑定报错特判（如“企业类型为批发企业不允许调用[码上放心-医疗机构]”）：
+      // 先发官方语雀绑定教程，避免被误判为系统 Bug 直接冷转接
+      const visionMashangText = [input.userText, vision.errorText, vision.summary].filter(Boolean).join(' ');
+      if (
+        /(?:码上放心|马上放心)/.test(visionMashangText) &&
+        /(?:批发企业|不允许调用.{0,6}医疗机构|医疗机构.{0,4}接口|企业类型.{0,4}批发)/.test(visionMashangText)
+      ) {
+        if (!input.deferState) store.resetClarificationCount?.(sessionId);
+        return {
+          action: 'reply',
+          source: 'kb_faq_direct',
+          hits: [],
+          workflowIds: ['码上放心绑定核对'],
+          vision,
+          replyText:
+            '老师您好，这个报错是因为码上放心那边绑定 API 的配置不对导致的哦~\n\n' +
+            '您可以先按这份码上放心绑定教程核对一下操作步骤：\n' +
+            '1. 先确认诊所已在码上放心完成入驻且审核通过；\n' +
+            '2. 在码上放心后台按教程绑定光谱云诊系统的 API（具体流程请参考：https://gpyzh.yuque.com/org-wiki-gpyzh-kfygh3/cwdo8e/nf31lpssbwgr90ke ）；\n' +
+            '3. 绑定完成后，再回到光谱云诊系统完成绑定，之后就可以在【库存 → 采购入库 → 码上放心入库】正常导入发货单啦。\n\n' +
+            '如果按教程操作还有不清楚或者不会弄的地方，随时告诉我，我帮您安排远程看看哦~',
+        };
+      }
+
       if (vision.issueType === 'system_bug') {
         const detail = `【疑似系统Bug】模块:${vision.module}${vision.errorText ? ` | 报错:${vision.errorText}` : ''} | ${vision.summary}`;
         return handoff(detail, [], vision);
@@ -634,6 +658,59 @@ export class ReplyOrchestrator {
     const diagPatch = {...(hasImages ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(diagText, vision), ...facts};
     activeDiagnosis = mergeDiagnosis(prevDiagnosis, diagPatch);
     if (!input.deferState && Object.keys(diagPatch).length) store.mergeDiagnosisState?.(sessionId, diagPatch);
+
+    // 码上放心绑定 API 报错（纯文字提问）及后续“不会操作 → 引导远程码 → 收到远程码转接同事”多轮闭环
+    const mashangText = [input.userText, vision?.errorText, vision?.summary].filter(Boolean).join(' ');
+    if (
+      /(?:码上放心|马上放心)/.test(mashangText) &&
+      /(?:批发企业|不允许调用.{0,6}医疗机构|医疗机构.{0,4}接口|企业类型.{0,4}批发)/.test(mashangText)
+    ) {
+      if (!input.deferState) store.resetClarificationCount?.(sessionId);
+      return {
+        action: 'reply',
+        source: 'kb_faq_direct',
+        hits: [],
+        workflowIds: ['码上放心绑定核对'],
+        vision,
+        replyText:
+          '老师您好，这个报错是因为码上放心那边绑定 API 的配置不对导致的哦~\n\n' +
+          '您可以先按这份码上放心绑定教程核对一下操作步骤：\n' +
+          '1. 先确认诊所已在码上放心完成入驻且审核通过；\n' +
+          '2. 在码上放心后台按教程绑定光谱云诊系统的 API（具体流程请参考：https://gpyzh.yuque.com/org-wiki-gpyzh-kfygh3/cwdo8e/nf31lpssbwgr90ke ）；\n' +
+          '3. 绑定完成后，再回到光谱云诊系统完成绑定，之后就可以在【库存 → 采购入库 → 码上放心入库】正常导入发货单啦。\n\n' +
+          '如果按教程操作还有不清楚或者不会弄的地方，随时告诉我，我帮您安排远程看看哦~',
+      };
+    }
+
+    const recentStaffReply = !topicReset && lastStaff?.role === 'assistant' ? lastStaff.content : '';
+    const hasRemoteCodePayload =
+      /\b\d{6,12}\b/.test(input.userText) ||
+      /(?:todesk|向日葵|远程码|设备代码|连接码|密码)/i.test(input.userText) && (/\d{4,}/.test(input.userText) || hasImages);
+    if (recentStaffReply && /远程码/.test(recentStaffReply)) {
+      if (hasRemoteCodePayload || hasImages || /发了|给你|连吧|可以连|远程|好了/i.test(input.userText)) {
+        return handoff('客户已提供远程信息，需同事远程协助处理码上放心 API 绑定', [], vision);
+      }
+    }
+    if (
+      recentStaffReply &&
+      /码上放心|马上放心/.test(recentStaffReply) &&
+      /绑定教程|yuque\.com|远程看看|绑定光谱云诊/.test(recentStaffReply) &&
+      /不会|看不懂|搞不定|弄不好|操作不来|没看懂|帮我弄|帮我绑|帮忙绑|远程|麻烦帮|不会操作|太复杂|不知道怎么弄|不会弄|帮我处理|帮我看/.test(
+        input.userText,
+      )
+    ) {
+      if (hasRemoteCodePayload || hasImages) {
+        return handoff('客户反馈不会操作码上放心 API 绑定并已提供远程信息，需同事远程协助处理', [], vision);
+      }
+      return {
+        action: 'reply',
+        source: 'clarify',
+        hits: [],
+        workflowIds: ['码上放心绑定核对'],
+        replyText:
+          '没关系的老师~ 您把电脑的远程码发我一下（比如 ToDesk 或向日葵的设备代码和密码），这边马上安排同事帮您远程处理哦~',
+      };
+    }
     const short=input.userText.trim().replace(/[！!。？?]+$/,'');
     const recentStock=!vision&&!topicReset&&!followUp&&previous?.role==='user'&&
       Date.now()-previous.timestamp<15*60_000&&freshStock(previous.content.replace(/\s/g,''));

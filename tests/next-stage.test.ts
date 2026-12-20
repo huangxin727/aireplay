@@ -672,3 +672,63 @@ test('模型辅助选中的部分退费资料仍执行本地核验，不能套�
  assert.ok(d.action==='handoff'||(d.action==='reply'&&d.source==='clarify'));
  if(d.action==='reply')assert.doesNotMatch(d.replyText,/补齐费用/);
 });
+
+test('码上放心批发企业接口报错：首轮发官方绑定教程 → 次轮反馈不会要远程码 → 发远程码后直接转接', async () => {
+  const config = loadConfig();
+  config.ai.mode = 'echo';
+  config.kb.enabled = false;
+  config.vision.enabled = true;
+  const store = new InMemorySessionStore();
+
+  const bot = new ReplyOrchestrator({
+    config,
+    store,
+    replyGenerator: { async generateReply() { return '[NEED_HANDOFF]'; } },
+    visionAnalyzer: {
+      async analyze() {
+        return {
+          module: '医保与追溯码',
+          page: '采购入库',
+          terminal: '电脑',
+          state: '码上放心导入报错弹窗',
+          visibleActions: ['取消'],
+          errorText: '企业类型为批发企业不允许调用[码上放心-医疗机构]。【AppKey: 34993406】',
+          issueType: 'user_operation',
+          summary: '采购入库进行码上放心导入时提示批发企业不允许调用医疗机构接口',
+        };
+      },
+    },
+  });
+
+  // 第 1 轮：客户发报错截图 + 文字
+  const d1 = await bot.decide({
+    sessionId: 'mashang-api-1',
+    uid: 'u1',
+    userText: '从码上放心导入，没法导 这是什么原因',
+    images: ['data:image/png;base64,AAAA'],
+  });
+  assert.equal(d1.action, 'reply');
+  assert.ok(d1.replyText.includes('https://gpyzh.yuque.com/org-wiki-gpyzh-kfygh3/cwdo8e/nf31lpssbwgr90ke'));
+  assert.ok(d1.replyText.includes('码上放心'));
+  bot.recordExchange('mashang-api-1', '从码上放心导入，没法导 这是什么原因', d1.replyText, d1.workflowIds, true, d1.vision);
+
+  // 第 2 轮：客户反馈不会操作
+  const d2 = await bot.decide({
+    sessionId: 'mashang-api-1',
+    uid: 'u1',
+    userText: '这个太复杂了我不会弄，能不能帮我弄一下',
+  });
+  assert.equal(d2.action, 'reply');
+  assert.equal(d2.source, 'clarify');
+  assert.ok(d2.replyText.includes('远程码'));
+  bot.recordExchange('mashang-api-1', '这个太复杂了我不会弄，能不能帮我弄一下', d2.replyText, d2.workflowIds);
+
+  // 第 3 轮：客户发来远程码 → 直接转接同事（不带“密码”走远程协助原因，带“密码”也会被敏感词护栏安全转接）
+  const d3 = await bot.decide({
+    sessionId: 'mashang-api-1',
+    uid: 'u1',
+    userText: 'ToDesk 987654321 密码 abcd12',
+  });
+  assert.equal(d3.action, 'handoff');
+  assert.ok(d3.reason?.includes('远程'));
+});
