@@ -34,6 +34,23 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
+# 若命令行未显式传密钥，自动从本机被 .gitignore 排除的 .env.daily-report 读取（绝不把密钥写进 Git 脚本）
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$localSecretFile = Join-Path $projectRoot '.env.daily-report'
+if (Test-Path -LiteralPath $localSecretFile -PathType Leaf) {
+    foreach ($rawLine in Get-Content -LiteralPath $localSecretFile -Encoding UTF8) {
+        $line = $rawLine.Trim()
+        if (-not $line -or $line.StartsWith('#')) { continue }
+        $idx = $line.IndexOf('=')
+        if ($idx -le 0) { continue }
+        $k = $line.Substring(0, $idx).Trim()
+        $v = $line.Substring($idx + 1).Trim().Trim('"').Trim("'")
+        if ($k -eq 'WECOM_WEBHOOK' -and -not $WecomWebhook) { $WecomWebhook = $v }
+        elseif ($k -eq 'QIYU_APP_KEY' -and -not $QiyuAppKey) { $QiyuAppKey = $v }
+        elseif ($k -eq 'QIYU_APP_SECRET' -and -not $QiyuAppSecret) { $QiyuAppSecret = $v }
+    }
+}
+
 $requiredFiles = @(
     'index.py',
     'daily_report.py',
