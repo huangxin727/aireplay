@@ -3,10 +3,9 @@ import { isVagueUserQuery } from '../kb/synonyms.js';
 
 export const requestDetail = '老师您好，麻烦发一下您想完成的操作和提示文字，或者直接补发一张清晰的完整页面/报错截图，我马上帮您看~';
 
-export function interpretScreenshot(text: string, vision: VisionAnalysis, count: number): { question?: string; routingText:string; conflict?:boolean } {
+export function interpretScreenshot(text: string, vision: VisionAnalysis, count: number): { question?: string; routingText:string; conflict?:boolean; unclear?:boolean } {
   const {page,terminal,issueType,errorText,focus} = vision;
-  const unclear = () => ({question:requestDetail, routingText:text});
-  if (issueType==='unknown' || issueType==='need_more_info') return unclear();
+  const unclear = () => ({question:requestDetail, routingText:text, unclear:true});
   const knownPage = page && page!=='未知' ? page : '';
   const mobile = /手机|安卓|iphone|移动端/i.test(text);
   const desktop = /电脑|PC端|Windows/i.test(text);
@@ -18,6 +17,7 @@ export function interpretScreenshot(text: string, vision: VisionAnalysis, count:
   if (vision.conflict || differentTask || differentTerminal) {
     return {conflict:true,question:'老师您好，看截图和描述好像不太对应同一个操作，麻烦确认一下您现在要处理的是哪个页面、哪个终端上的问题呀？',routingText:text};
   }
+  if (issueType==='unknown' || issueType==='need_more_info') return unclear();
   if (count>1 && !vision.difference && !text.trim()) return unclear();
   const vague = !text.trim() || isVagueUserQuery(text) || /^(这个|这里|这|咋回事|怎么回事|怎么办)[呢呀啊?？!！]*$/.test(text.trim());
   if (vague && !errorText) {

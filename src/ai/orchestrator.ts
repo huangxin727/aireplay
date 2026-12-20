@@ -10,7 +10,7 @@ import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQue
 import { InMemorySessionStore, mergeDiagnosis, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
 import { interpretScreenshot, screenshotData } from './screenshot.js';
 import { exactQuestion, rankCandidates } from '../kb/rerank.js';
-import {afterTargetedQuestion,linkedPrompts,confirmsOldPrescription,isTargetedQuestion,targetedQuestion} from './targetedQuestions.js';
+import {afterTargetedQuestion,linkedPrompts,confirmsOldPrescription,isTargetedQuestion,prescriptionSaveQuestion,targetedQuestion} from './targetedQuestions.js';
 import {confirmedVisitRemoval,missingDetail,wasDetailQuestion} from './operationFollowUp.js';
 import {checkOperationContext} from './clinicIntent.js';
 import {reviewKey} from '../kb/corrections.js';
@@ -454,6 +454,7 @@ export class ReplyOrchestrator {
 
     const hasImages = Boolean(images?.length);
     let vision: VisionAnalysis | undefined;
+    let visual: ReturnType<typeof interpretScreenshot> | undefined;
     const prevVisual = !topicReset ? storedDiagnosis?.visualTrail?.at(-1) : undefined;
     const hasReusableVisual = Boolean(prevVisual && (prevVisual.page || prevVisual.errorText));
     const clarifyImage = (replyText: string, askedSlot?: string): OrchestratorDecision => {
@@ -501,14 +502,13 @@ export class ReplyOrchestrator {
     if (!hasImages&&!input.expectedImages&&(referToImage||(!hasReusableVisual&&/^(?:这个|这里|就是这个|这个呢|怎么办)[呢呀啊？?。！!]*$/.test(input.userText.trim())))) {
       return clarifyImage('老师您好，方便告诉我您现在在哪个页面、想完成什么操作吗？也可以直接发一张完整的页面或报错截图给我看看~');
     }
+    let unavailable: string | undefined;
     if (Math.max(input.expectedImages ?? 0, images?.length ?? 0) > 2) {
-      return clarifyImage('老师您好，图片稍微有点多，麻烦挑选最关键的一到两张完整截图发我，再简单说下您想解决的问题，我马上帮您看~');
-    }
-    if (input.expectedImages && input.expectedImages !== (images?.length ?? 0)) {
-      return clarifyImage('老师不好意思，刚才图片这边没能完整加载出来，方便用文字说一下当前页面和报错提示，或者重新发一张完整的报错截图吗？');
-    }
-    if (hasImages && (!config.vision.enabled || !visionAnalyzer)) {
-      return clarifyImage('老师您好，收到您的图片啦，不过我这边暂时没法直接看图，麻烦用文字告诉我一下您在哪个页面、遇到了什么提示，我马上帮您查~');
+      unavailable = '老师您好，图片稍微有点多，麻烦挑选最关键的一到两张完整截图发我，再简单说下您想解决的问题，我马上帮您看~';
+    } else if (input.expectedImages && input.expectedImages !== (images?.length ?? 0)) {
+      unavailable = '老师不好意思，刚才图片这边没能完整加载出来，方便用文字说一下当前页面和报错提示，或者重新发一张完整的报错截图吗？';
+    } else if (hasImages && (!config.vision.enabled || !visionAnalyzer)) {
+      unavailable = '老师您好，收到您的图片啦，不过我这边暂时没法直接看图，麻烦用文字告诉我一下您在哪个页面、遇到了什么提示，我马上帮您查~';
     }
 
     const checkingEdit=hasImages&&
@@ -518,7 +518,7 @@ export class ReplyOrchestrator {
     const visionText=checkingEdit?'客户正在查找采购入库单的修改入口，请核对截图实际页面和单据状态。'+input.userText:
       prevDiagnosis?.goal && !input.userText.trim() ? '此前问题关键词（不代表截图内容）：'+prevDiagnosis.goal+'。'+userText : userText;
     // 2. 多模态视觉诊断（客户发了系统截图时，注入上一轮受控视觉记录做跨轮进展比对）
-    if (images && images.length > 0 && config.vision.enabled && visionAnalyzer) {
+    if (!unavailable && images && images.length > 0 && config.vision.enabled && visionAnalyzer) {
       const previousVisual = prevVisual
         ? {
             page: prevVisual.page,
@@ -555,9 +555,15 @@ export class ReplyOrchestrator {
         );
       }
 
+      visual = interpretScreenshot(userText, vision, images.length);
+      if (visual.conflict && visual.question) {
+        vision = {...vision,conflict:true};
+        return clarifyImage(visual.question);
+      }
+
       // 采购入库列表页截图（仅有查看/打印、尚未进入详情页且无系统报错）：引导点进详情页核对，方便次轮跨图对比
       const isOrderListPage =
-        vision.page === '采购入库' &&
+        vision.issueType === 'user_operation' && vision.page === '采购入库' &&
         /列表/.test(vision.state ?? '') &&
         !/详情/.test(vision.state ?? '') &&
         !vision.errorText &&
@@ -595,10 +601,26 @@ export class ReplyOrchestrator {
         return handoff('正在查找采购入库单修改入口，已收到截图，请核实单据状态和操作权限',[],vision);
       return clarifyImage('老师您好，收到截图啦~ 麻烦告诉我一下采购入库单上显示的单据状态，以及右侧的修改按钮是灰色的还是完全没显示呢？');
     }
-    const visual = vision ? interpretScreenshot(userText, vision, images?.length ?? 0) : undefined;
+    const saveIssue = prescriptionSaveQuestion(userText);
+    if (saveIssue.reason) return handoff(saveIssue.reason, [], vision);
+    if (saveIssue.ask) {
+      if (asked || vision?.errorText)
+        return handoff('处方保存后病历未显示，需人工核实保存结果及病历记录', [], vision);
+      return clarifyImage(saveIssue.ask, 'saveFeedback');
+    }
+    if (unavailable) return clarifyImage(unavailable);
     if (visual?.question) {
-      if (visual.conflict && vision) vision = {...vision,conflict:true};
-      return clarifyImage(visual.question);
+      if (!visual.unclear || !userText.trim() || isVagueUserQuery(userText))
+        return clarifyImage(visual.question);
+      // 看不清图片时，只采用能独立定位业务的客户文字，不能把模糊图的摘要带入检索或生成。
+      const route = planWorkflow(userText);
+      if (!route.rules.length && !route.question && !route.handoff) {
+        const specific = targetedQuestion(userText);
+        if (specific.reason) return handoff(specific.reason, [], vision);
+        if (specific.ask) return clarifyImage(specific.ask);
+        if (!analyzeClinicTurn(userText,followUp).question) return clarifyImage(visual.question);
+      }
+      vision = undefined;
     }
     // 页面和提示已确认时，只询问会改变处理方式的条件，不从截图推断后台数据。
     if (vision?.issueType==='user_operation' && !asked && !vision.conflict && images?.length===1 &&

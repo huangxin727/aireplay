@@ -1,5 +1,7 @@
 // 缺少会改变处理方式的条件时，只问这一项。追问回复只在紧接着本程序的对应问题时解释。
 const questions = {
+  treatmentPair:'老师您好，单开针灸能保存，针灸和推拿一起开时，保存后病历里却看不到。两项一起保存时，页面提示保存成功、提示失败，还是没有任何提示？',
+  prescriptionSave:'老师您好，您提到处方保存后在病历里看不到。点保存时，页面提示保存成功、提示失败，还是没有任何提示？',
   reBillStatus:'老师您好，重新收费前，先确认一下原收费单的状态。现在显示已退费，还是只在药房退了药、还没退费？',
   reBillButton:'老师您好，请问收费单现在显示什么状态？右下角的“重新收费”是没有显示、灰色点不了，还是点击后有提示？',
   stock:'老师您好，您在收费页面是输入药名搜不到，还是扫码识别不出来？如果能选到药品，请告诉我有没有提示“库存不足”。',
@@ -23,6 +25,24 @@ export const isTargetedQuestion=(text:string)=>Object.values(questions).some(pro
 const paperType=/处方|小票|标签|病历|医疗(?:收费)?票据|收据|收费单/;
 const printer=/打印机|小票机|标签机|打印小票|打印处方/;
 const fallbackDevice='具体机型的连接方式或耗材规格需核对厂家资料，不能按其他机型推断';
+
+// 只根据客户文字识别保存与显示异常，不能从病历截图推断项目或保存结果。
+export function missingSavedPrescription(text:string){
+  const q=text.replace(/\s/g,'');
+  return /处方/.test(q) && /保存|没存上|没存到|存不上/.test(q) &&
+    /(?:没(?:有)?|未|无法|不能)(?:保)?存(?:上|到|进|在|入)?.{0,5}病历|病历.{0,8}(?:没有|没存|没显示|未显示|不显示|看不[见到]|找不到|查不到|没了|不见了|没同步)|(?:没显示|不显示|没有同步|没同步|不见了).{0,5}病历/.test(q) &&
+    !/打印|模板|补录|另一个|另外|同时还|顺便|换个问题|保存(?:的)?(?:按钮|入口)|怎么开处方|处方怎么开/.test(q);
+}
+
+export function prescriptionSaveQuestion(text:string):Next {
+  if(!missingSavedPrescription(text))return {};
+  const q=text.replace(/\s/g,'');
+  if(/提示[：:“「]|(?:提示|弹出|显示).{0,6}(?:成功|失败|错误)|报错|(?:没(?:有)?|无|未|不)(?:任何|什么)?(?:提示|弹窗|反应)|保存失败/.test(q))
+    return {reason:'处方保存后病历未显示，客户已说明保存反馈，需要人工核对记录'};
+  const pair=/针灸(?:跟|和|、|加|与|及|\+|还有)推拿|推拿(?:跟|和|、|加|与|及|\+|还有)针灸/.test(q);
+  const single=/(?:单独|单|只)(?:写|开|录|填|选)?(?:一个|个)?针灸[，,。]?(?:刚才|就|是|也|都)*(?:能|可以|正常)(?:保存|存上|存下来)(?!不|失败)/.test(q);
+  return {ask:pair&&single ? questions.treatmentPair : questions.prescriptionSave};
+}
 
 export function targetedQuestion(text:string,previous=''):Next{
   const q=text.replace(/\s/g,'');

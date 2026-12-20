@@ -47,9 +47,8 @@ export const DEFAULT_QIYU_SELECTORS: QiyuWorkbenchSelectors = {
     '.m-chat-bd',
   ],
   visitorMessages: [
-    '.msg.msg-left .msg-bubble',
-    '.msg-left .msg-bubble',
-    '.msg.msg-left',
+    // 同一轮可能同时有普通气泡、无气泡包装的长文本和图片，按页面顺序一次读取。
+    '.msg-left .msg-bubble, .msg.msg-left:not(:has(.msg-bubble))',
   ],
   staffMessages: [
     '.msg.msg-right .msg-bubble',

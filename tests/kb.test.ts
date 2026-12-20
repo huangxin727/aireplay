@@ -519,6 +519,86 @@ test('业务依据必须来自指定文档且有正文，不能用相似 FAQ 补
 import { parseVision, type VisionAnalysis } from '../src/ai/vision.js';
 import { interpretScreenshot } from '../src/ai/screenshot.js';
 
+const saveDescription='客户开处方儿的时候儿，开外治处方：针灸跟推拿，然后一保存，然后处方这儿就没有保存到病历里面。如果单写一个针灸，刚才就能保存上';
+const uncertainPage:VisionAnalysis={module:'问诊',page:'问诊',terminal:'电脑',issueType:'need_more_info',
+  errorText:'',summary:'只看到病历页面，没有可见报错',reason:''};
+
+function saveBot(vision:VisionAnalysis=uncertainPage){
+  const store=new InMemorySessionStore();
+  const bot=new ReplyOrchestrator({config:createTestConfig(),store,
+    kbRetriever:new KnowledgeBaseRetriever([{id:'item',source:'test',isFaq:false,content:'问诊'}]),
+    visionAnalyzer:{async analyze(){return vision}},
+    replyGenerator:{async generateReply(){throw Error('不应推断保存原因')}}});
+  return {bot,store};
+}
+
+test('七鱼连发描述、催问和图片时保留单开与合开差异，追问一次并保留交接信息',async()=>{
+  const turn=visitorTurn([
+    {text:'旧问题',imageUrls:[],afterStaff:false},
+    {text:saveDescription,imageUrls:[],afterStaff:true},
+    {text:'麻烦给看一下怎么回事',imageUrls:[],afterStaff:true},
+    {text:'',imageUrls:['image'],afterStaff:true},
+  ]);
+  const {bot,store}=saveBot();
+  const input={uid:'a',sessionId:'a',userText:turn.text,images:turn.imageUrls,deferState:true};
+  const result=await bot.decide(input);
+  assert.equal(result.action,'reply');
+  if(result.action!=='reply')return;
+  assert.equal(result.source,'clarify');
+  assert.equal(result.askedSlot,'saveFeedback');
+  assert.match(result.replyText,/单开针灸能保存.*针灸和推拿.*病历.*提示/);
+  assert.doesNotMatch(result.replyText,/截图|想完成|重新|不支持/);
+  assert.equal(store.getClarificationCount('a'),0);
+  bot.recordExchange('a',turn.text,result.replyText,undefined,true,result.vision,{clarification:true,askedSlot:result.askedSlot});
+  const next=await bot.decide({uid:'a',sessionId:'a',userText:'没有任何提示'});
+  assert.equal(next.action,'handoff');
+  if(next.action==='handoff'){
+    assert.match(next.handoffSummary!,/针灸跟推拿/);
+    assert.match(next.handoffSummary!,/客户原话】没有任何提示/);
+    assert.doesNotMatch(next.handoffSummary!,/旧问题/);
+  }
+});
+
+test('文字说清处方保存异常就只问缺失反馈，已有反馈和高风险请求不重复追问',async()=>{
+  const input={uid:'a',sessionId:'a',userText:'外治处方针灸和推拿一起保存后病历里看不到'};
+  for(const images of [[],['a'],['a','b','c']]){
+    const result=await saveBot({...uncertainPage,issueType:'user_operation'}).bot.decide({...input,images});
+    assert.equal(result.action,'reply');
+    if(result.action==='reply'){
+      assert.match(result.replyText,/病历.*提示/);
+      assert.doesNotMatch(result.replyText,/单开|截图|针灸|推拿/);
+    }
+  }
+  const missing=await saveBot().bot.decide({...input,expectedImages:1});
+  assert.ok(missing.action==='reply' && missing.askedSlot==='saveFeedback');
+  const withError=await saveBot({...uncertainPage,issueType:'user_operation',errorText:'保存失败'}).bot
+    .decide({...input,images:['a']});
+  assert.equal(withError.action,'handoff');
+  for (const suffix of ['，提示保存成功','，没有提示','，转人工','，药吃几片']){
+    const result=await saveBot().bot.decide({...input,userText:input.userText+suffix,images:['a']});
+    assert.equal(result.action,'handoff');
+  }
+  const conflict=await saveBot({...uncertainPage,conflict:true}).bot.decide({...input,images:['a']});
+  assert.equal(conflict.action,'reply');
+  if(conflict.action==='reply')assert.match(conflict.replyText,/不太对应/);
+  const bug=await saveBot({...uncertainPage,issueType:'system_bug'}).bot.decide({...input,images:['a']});
+  assert.equal(bug.action,'handoff');
+});
+
+test('模糊图片不覆盖其他文字业务线索，只有催问才澄清操作目标',async()=>{
+  const decide=(userText:string)=>saveBot({...uncertainPage,issueType:'unknown',page:'未知',summary:'无关内容'}).bot
+    .decide({uid:'b',sessionId:'b',userText,images:['a']});
+  for(const [text,pattern] of [
+    ['库存有货但收费搜不到，麻烦帮忙看看',/输入药名.*扫码/],
+    ['扫码枪怎么连接',/有线.*无线/],
+    ['麻烦给看一下怎么回事',/想完成的操作/],
+  ] as const){
+    const result=await decide(text);
+    assert.equal(result.action,'reply');
+    if(result.action==='reply')assert.match(result.replyText,pattern);
+  }
+});
+
 test('视觉输出限制字段和长度，损坏结果不进入检索',()=>{
   const v = parseVision(JSON.stringify({page:'不存在的菜单',terminal:'未知设备',issueType:'user_operation',
     state:'已收费',focus:'按钮',difference:'图二出现弹窗',errorText:'提示 13800000000',summary:{x:1}}));

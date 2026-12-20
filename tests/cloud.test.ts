@@ -551,6 +551,33 @@ test('草稿确认前核对版本和最新气泡，过期或客户刚补图时�
   assert.equal(calls,0);
 });
 
+test('七鱼页面混排普通气泡和无包装消息时连续收齐文字与图片，系统时间不截断本轮',async(t)=>{
+  const {chromium}=await import('playwright');
+  const {QiyuWorkbenchRpa}=await import('../src/rpa/qiyuWorkbenchRpa.js');
+  const browser=await chromium.launch({headless:true,...(process.platform==='win32'?{channel:'msedge'}:{})})
+    .catch(error=>{
+      if(/Executable doesn't exist|not found at/.test(String(error)))return;
+      throw error;
+    });
+  if(!browser)return t.skip('未安装本地浏览器');
+  try{
+    const page=await browser.newPage({offline:true});
+    await page.setContent(`
+      <div class="msg msg-left"><div class="msg-bubble">旧问题</div></div>
+      <div class="msg msg-right" data-msg-id="staff"><div class="msg-bubble">上一轮已答复</div></div>
+      <div class="msg msg-left">外治处方保存后病历里看不到<span class="msg-time">09:16</span></div>
+      <div class="msg msg-right"><div class="msg-bubble">用户进入</div><span class="time">09:16</span></div>
+      <div class="msg msg-left"><div class="msg-bubble">麻烦给看一下怎么回事</div></div>
+      <div class="msg msg-left"><div class="msg-bubble"><img width="90" height="80" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="></div></div>`);
+    const rpa=new QiyuWorkbenchRpa({} as any);
+    const messages=await rpa['readVisitorMessages'](page.mainFrame());
+    const turn=visitorTurn(messages);
+    assert.equal(turn.text,'外治处方保存后病历里看不到\n麻烦给看一下怎么回事');
+    assert.equal(turn.imageUrls.length,1);
+    assert.equal(messages.at(-1)?.staffAnchor,'staff');
+  }finally{await browser.close()}
+});
+
 test('在线演练确认时重新获取聊天框，文字只提交一次，图片仍核对会话和接管状态',async()=>{
   const {QiyuWorkbenchRpa}=await import('../src/rpa/qiyuWorkbenchRpa.js');
   for(const kind of ['sent','switched','takeover','unconfirmed','login']){

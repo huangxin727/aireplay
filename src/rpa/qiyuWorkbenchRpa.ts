@@ -2807,11 +2807,12 @@ export class QiyuWorkbenchRpa {
       const items = await loc.evaluateAll((els) => {
         const sysNoticeRe =
           /^(用户进入|系统关闭|会话开始|会话已结束|转接成功|客户已进入|接入成功|客服已接入|会话超时关闭|已转接给.+)$/;
-        const rightMsgs = Array.from(document.querySelectorAll('.msg-right')).filter((el) => {
-          const txt = ((el as HTMLElement).innerText || '').trim().replace(/\s+/g, '');
-          return txt.length > 0 && !sysNoticeRe.test(txt);
+        const lastStaff = Array.from(document.querySelectorAll('.msg-right')).reverse().find((el) => {
+          const bubble = (el.querySelector('.msg-bubble') ?? el).cloneNode(true) as HTMLElement;
+          bubble.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
+          const txt = (bubble.textContent || '').replace(/\s+/g, '');
+          return txt ? !sysNoticeRe.test(txt) : Boolean(bubble.querySelector('img'));
         });
-        const lastStaff = rightMsgs.at(-1);
         const selector = '[data-msg-id],[data-message-id],[data-msgid]';
         const staff = lastStaff?.closest<HTMLElement>(selector)?.dataset;
         const staffAnchor = staff?.msgId || staff?.messageId || staff?.msgid || lastStaff?.textContent?.trim().slice(-200);

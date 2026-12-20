@@ -2,12 +2,14 @@ import { parseChoice, type BusinessChoice } from '../domain/business.js';
 import {bindingCheck,expiryField} from '../domain/workflows.js';
 import { buildClarifyingQuestion, isVagueUserQuery } from '../kb/synonyms.js';
 import type { DiagnosisActionGoal } from '../store/memoryStore.js';
+import {missingSavedPrescription} from './targetedQuestions.js';
 
 const drugSearch = /(?:药.*(?:搜不到|找不到|查不到|搜索不到)|(?:搜不到|找不到|查不到|搜索不到).*药)/;
 const stockReturn = /退费|钱.*退|退了钱|退过钱|退了款/;
 
 export function isSoftwarePrescription(text: string): boolean {
   return /处方/.test(text) && (
+    missingSavedPrescription(text) ||
     /(?:补录|补登|补写)(?:以前|之前|昨天|过去|历史|前几天)的?处方|(?:以前|之前|昨天|过去|历史)的?处方(?:记录)?(?:可以|能|怎么|如何)?补录/.test(text) ||
     /打印|模板|字体|纸张|页边距|预览|打不出|分次发药|分批发药|修改处方|改处方/.test(text) ||
     /删(?:除|掉)?处方|处方.{0,4}(?:删|收费|退费|退药|发药|挂单|议价|审核|调配|签名|撤销|执行|保存|编辑|复制|导入|导出|显示|状态|类型|历史|记录|作废|找不到|改不了|不能改)|(?:删|退费|退药|发药|挂单|审核|调配|撤销|执行|保存|编辑|复制|导入|导出|未收费|已收费|已执行|改不了|不能改).{0,4}处方/.test(text) ||

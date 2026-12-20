@@ -513,6 +513,18 @@ test('复合问题第二项为有效期修改，首轮回复必须保留正式�
   assert.match(d.replyText,/修改有效期/);
   assert.match(d.replyText,/weixin\.qq\.com\/sph\/TestEdit1/);
   assert.deepEqual(d.replyImages,['edit-1.png','edit-2.png']);
+
+  // 客户附的模糊图片不改变文字已说清的操作，也不能替代正式指引。
+  cfg.vision.enabled=true;
+  const withImage=new ReplyOrchestrator({config:cfg,store:new InMemorySessionStore(),kbRetriever,
+    visionAnalyzer:{async analyze(){return {issueType:'need_more_info',module:'未知',page:'未知',
+      errorText:'',summary:'不确定是否是新增入库',reason:''}}},
+    replyGenerator:{async generateReply(){return '[NEED_HANDOFF]'}}});
+  const edit=await withImage.decide({sessionId:'blur',uid:'u',userText:'采购入库有效期填错了怎么修改？',images:['blur']});
+  assert.ok(edit.action==='reply');
+  assert.match(edit.replyText,/修改有效期/);
+  assert.match(edit.replyText,/weixin\.qq\.com\/sph\/TestEdit1/);
+  assert.deepEqual(edit.replyImages,['edit-1.png','edit-2.png']);
 });
 
 import {parseSearchPlan} from '../src/ai/clinicIntent.js';
