@@ -10,7 +10,7 @@ import {conversationRevision, correctedOrder, customerFacts, goalTerms, startsNe
 import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQuestion.js';
 import { InMemorySessionStore, mergeDiagnosis, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
 import { buildContextualScreenshotFallback, interpretScreenshot, screenshotData } from './screenshot.js';
-import { ambiguousOperation, focusedQuestion, isWaitingPing, nextDetailQuestion, printSplitFollowUp, waitingReply } from './intentClarification.js';
+import { ambiguousOperation, focusedQuestion, isWaitingPing, nextDetailQuestion, printSplitFollowUp, printSplitIntent, waitingReply } from './intentClarification.js';
 import { exactQuestion, rankCandidates } from '../kb/rerank.js';
 import {afterTargetedQuestion,linkedPrompts,confirmsOldPrescription,prescriptionSaveQuestion,targetedQuestion} from './targetedQuestions.js';
 import {confirmedVisitRemoval,missingDetail,wasDetailQuestion} from './operationFollowUp.js';
@@ -404,6 +404,7 @@ export class ReplyOrchestrator {
       recordClarifySlot('actionGoal');
       return {action:'reply', source:'clarify', replyText:nextQuestion, askedSlot:'actionGoal', hits:[]};
     }
+    if (splitReply?.unresolved) return handoff(splitReply.unresolved);
 
     // 1.8 复合多问题分治编排：当单条/连发消息同时提出 2~3 个跨模块独立问题时，逐一独立检索/核验再合并回复
     if (!input.subCall && !images?.length && !input.expectedImages) {
@@ -515,6 +516,8 @@ export class ReplyOrchestrator {
                 .filter(Boolean)
             : [];
         const knownParts = [
+          intent?.action ? `操作=${intent.action}` : '',
+          intent?.object ? `操作对象=${intent.object}，只需确认预期效果` : '',
           activeDiagnosis?.terminal ? `终端=${activeDiagnosis.terminal}` : '',
           activeDiagnosis?.page ? `页面=${activeDiagnosis.page}` : '',
           activeDiagnosis?.goal ? `目标=${activeDiagnosis.goal}` : '',
@@ -753,11 +756,17 @@ export class ReplyOrchestrator {
     if (unavailable) return clarifyImage(unavailable);
     // 已知动作但对象或结果不明确时，先澄清再检索。不能仅凭模型猜测归为定制需求。
     const operation = !asked && !vision?.errorText && ambiguousOperation(input.userText,vision?.page);
-    if (operation && (vision || !history.length || topicReset)) {
+    if (operation && (vision || !history.length || topicReset || operation.printSplit)) {
       return clarifyAlongIntent({
         fallbackQuestion:operation.question, fallbackReason:'操作目标仍需核实',
         v:vision, allowScreenshotHint:false, askedSlot:'actionGoal',
       });
+    }
+    const printIntent = !vision?.errorText ? printSplitIntent(input.userText,vision?.page) : undefined;
+    if (printIntent?.effect && visual?.question) {
+      // 仅使用已确认的页面和客户明确表达的效果，丢弃模糊图的推测。
+      visual = {routingText:['处方打印',printIntent.object,printIntent.effect,input.userText].filter(Boolean).join(' ')};
+      vision = undefined;
     }
     if (visual?.question) {
       if (!visual.unclear || !userText.trim() || isVagueUserQuery(userText)) {

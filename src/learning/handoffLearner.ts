@@ -6,6 +6,7 @@ import type { AppConfig } from '../config/env.js';
 import { evaluateMessageGuard } from '../ai/guard.js';
 import { classifyResolutionFeedback, confirmsThenSwitches, questionAfterConfirmation, type ResolutionFeedbackKind } from '../ai/resolutionFeedback.js';
 import { switchesTask } from '../ai/conversation.js';
+import { learnedPrintChoice } from '../ai/intentClarification.js';
 import { detectDomains } from '../ai/multiQuestion.js';
 import { classifyBusiness } from '../domain/business.js';
 import { unsafe } from './cases.js';
@@ -370,6 +371,14 @@ export function extractHandoffCandidates(session:HandoffSessionLike,now=Date.now
           continue;
         }
         finish();
+      }
+      // 仅对紧邻的已发送选项还原短答，保留原始问题并继续走脱敏、安全检查和人工审核。
+      const prior=messages[i-1];
+      const selection=prior?.role==='ai' && questions.length && !answers.length &&
+        m.time>=prior.time && m.time-prior.time<15*60_000 && learnedPrintChoice(prior.text,text);
+      if(selection){
+        questions=[questions[0],selection];
+        continue;
       }
       if(!isSubstantiveVisitorQuestion(text))continue;
       const current=stripLeadingHandoffTrigger(text);

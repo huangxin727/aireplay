@@ -40,6 +40,19 @@ function makeHandedOffSession(overrides: Partial<HandoffSessionLike> = {}): Hand
   };
 }
 
+test('人工经验仅按紧邻的处方打印选项还原短答，保留人工审核',()=>{
+  const session=makeHandedOffSession();
+  session.messages.splice(0,2,
+    {role:'visitor',text:'这上面的药怎么分开',time:1000},
+    {role:'ai',text:'是同一张处方上分行显示，还是分成多张打印？',time:1600},
+    {role:'visitor',text:'第二个',time:2000});
+  const candidate=extractHandoffCandidate(session);
+  assert.equal(candidate?.status,'pending');
+  assert.match(candidate!.suggestedQuestion,/这上面的药怎么分开.*药品分多张打印/);
+  session.messages[1].text='请问您考虑哪个方案？';
+  assert.doesNotMatch(extractHandoffCandidate(session)!.suggestedQuestion,/药品分多张打印/);
+});
+
 test('extractHandoffCandidate 仅提取已转人工会话的有效真人解决方案并过滤寒暄与系统通知', () => {
   // 1. 未转人工的 AI 会话不提取
   const aiSession = makeHandedOffSession({

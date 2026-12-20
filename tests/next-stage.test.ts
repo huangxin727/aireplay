@@ -961,3 +961,55 @@ test('未命中时只补问新的必要条件，不重复索图，第三次仍�
   assert.equal(result.action,'handoff');
   assert.match(result.handoffSummary!,/我点了切换账号.*电脑客户端.*没有任何提示/);
 });
+
+test('处方预览把操作对象与目标分开判断，模型误判定制也要先澄清',async()=>{
+  const config=loadConfig();
+  config.ai.mode='echo';
+  Object.assign(config.kb,{enabled:true,strictMode:true,vectorEnabled:false});
+  config.vision.enabled=true;
+  const store=new InMemorySessionStore();
+  const vision:VisionAnalysis={module:'问诊',page:'处方打印',terminal:'电脑',issueType:'need_more_info',
+    errorText:'',summary:'推测需要定制打印',reason:''};
+  const kbRetriever=new KnowledgeBaseRetriever([{id:'other',source:'test',isFaq:false,content:'无关内容'}]);
+  const queries:string[]=[];
+  kbRetriever.searchAsync=async q=>{queries.push(q);return []};
+  const known:string[]=[];
+  const bot=new ReplyOrchestrator({config,store,kbRetriever,visionAnalyzer:{async analyze(){return vision}},
+    replyGenerator:{async generateReply(){throw Error('无依据不得回答')},
+      async generateClarification(input){
+        known.push(input.knownFacts??'');
+        return {action:'handoff',reason:'可能要定制'};
+      }}});
+  const ask=(s:string,userText:string,image=false)=>bot.decide({sessionId:s,uid:'u',userText,images:image?['image']:undefined,deferState:true});
+  for(const text of ['这上面的药怎么分开','现在都在一张纸上，药品怎么拆开呀','老师，能把这几种药分一分吗']){
+    const first=await ask(text,text,true);
+    assert.ok(first.action==='reply' && first.source==='clarify');
+    assert.match(first.replyText,/多张.*同一张/);
+    assert.match(known.at(-1)!,/操作对象=药品/);
+  }
+  const first=await ask('a','这个怎么分开',true);
+  assert.ok(first.action==='reply');
+  bot.recordExchange('a','这个怎么分开',first.replyText,undefined,true,vision,{clarification:true});
+  const object=await ask('a','药品');
+  assert.ok(object.action==='reply' && object.source==='clarify');
+  assert.notEqual(object.replyText,first.replyText);
+  assert.match(object.replyText,/药品.*一张纸.*几张/);
+  assert.equal(queries.length,0);
+  bot.recordExchange('a','药品',object.replyText,undefined,false,undefined,{clarification:true});
+  const incomplete=await ask('a','就是药品');
+  assert.equal(incomplete.action,'handoff');
+  assert.match(incomplete.reason,/药品.*需核实/);
+  assert.equal(queries.length,0);
+  const choice=await ask('a','第二种');
+  assert.equal(choice.action,'handoff');
+  assert.match(choice.handoffSummary!,/药品分多张打印/);
+  assert.ok(queries.some(q=>q.includes('药品分多张打印')));
+  queries.length=0;
+  await ask('explicit','我想把药品分成两张打印',true);
+  assert.ok(queries.some(q=>q.includes('分成两张打印')));
+  assert.ok(queries.every(q=>!q.includes('定制')));
+  for(const text of ['这上面的药怎么分开吃','这上面的药怎么分开，转人工','我要定制处方打印，药品怎么分开']){
+    const d=await ask(text,text,true);
+    assert.equal(d.action,'handoff');
+  }
+});

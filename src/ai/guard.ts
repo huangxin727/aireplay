@@ -38,6 +38,7 @@ export function evaluateMessageGuard(
 
   const compact = normalized.replace(/\s/g, '');
   if (/怎么吃|如何吃|吃多少|用多少|服用|一起吃|能吃|可以吃|开药建议|怎么配药|配什么药|开啥药|推荐.*药|什么药好|能不能吃|吃几|开多少|开哪些药|开什么药|怎么服|怎么用药|配伍|能否服|几毫克|几片|能吃吗|怎么治/.test(compact)
+    || /药.{0,15}(?:分开|一起|分几次|分次)(?:来|怎么|如何)?(?:吃|服|用药)/.test(compact)
     || (compact.includes('处方') && !isSoftwarePrescription(compact))) {
     return { shouldHandoff: true, reason: '涉及用药或未明确为软件操作的处方问题' };
   }
