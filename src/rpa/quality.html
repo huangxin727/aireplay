@@ -191,7 +191,14 @@ article button{padding:4px 10px;font-size:12.5px}
 #imageViewport img{margin:auto;max-width:none;height:auto;cursor:zoom-out}
 #imageViewport.fit img{max-width:100%;max-height:100%;object-fit:contain;cursor:zoom-in}
 #imageViewport.fit{grid-template: minmax(0,1fr) / minmax(0,1fr)}
-body:has(#imageViewer[open]){overflow:hidden}
+body:has(#imageViewer[open]),body:has(#manualViewer[open]){overflow:hidden}
+#manualViewer{border:0;border-radius:14px;background:#fff;color:var(--ink);padding:0;width:min(920px,92vw);max-width:92vw;max-height:88dvh;overflow:hidden;box-shadow:0 20px 50px rgba(15,23,42,.28)}
+#manualViewer::backdrop{background:rgba(15,23,42,.6)}
+#manualViewer[open]{display:flex;flex-direction:column}
+#manualViewer .modal-head{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--border);background:var(--surface);flex-wrap:wrap}
+#manualViewer .modal-head strong{font-size:15px;flex:1;min-width:180px}
+#manualViewer .modal-body{overflow:auto;padding:16px 18px;display:flex;flex-direction:column;gap:12px;overscroll-behavior:contain}
+#manualViewer .manual-step img{display:block;max-width:100%;max-height:420px;object-fit:contain;border-radius:8px;border:1px solid var(--border);margin-top:8px;cursor:zoom-in;background:#fff}
 @media(max-width:1150px){
  .reading article{grid-template-columns:minmax(0,1fr);gap:16px}
  .reading .guide-photos{grid-row:2}
@@ -281,6 +288,14 @@ body:has(#imageViewer[open]){overflow:hidden}
 <section id="reviewPanel"><div id="guideHead"><h2>实操图解</h2><button id="backToReview">返回复核队列</button></div><h2>复核队列与规则库</h2><nav id="tabs"></nav><input id="filter" placeholder="搜索问题、规则或处理原因"><div id="list"></div></section></div></main>
   </div>
 </div>
+<dialog id="manualViewer" aria-labelledby="manualTitle">
+ <div class="modal-head">
+  <span id="manualModule" class="chip"></span>
+  <strong id="manualTitle"></strong>
+  <button id="closeManual" class="primary" autofocus>关闭</button>
+ </div>
+ <div id="manualBody" class="modal-body"></div>
+</dialog>
 <dialog id="imageViewer" aria-labelledby="imageName">
  <div class="row"><strong id="imageName"></strong>
   <button id="zoomOut" aria-label="缩小">−</button><button id="actualSize">原图 100%</button><button id="zoomIn" aria-label="放大">＋</button>
@@ -661,6 +676,34 @@ $('fitImage').onclick=()=>resizeImage(null);
 $('closeImage').onclick=()=>viewer.close();
 viewer.onclick=e=>{if(e.target===viewer)viewer.close()};
 viewer.onclose=()=>big.removeAttribute('src');
+const manualViewer=$('manualViewer'),manualBody=$('manualBody');
+$('closeManual').onclick=()=>manualViewer.close();
+manualViewer.onclick=e=>{if(e.target===manualViewer)manualViewer.close()};
+function openManualModal(chapter,matchedStep){
+ const count=(chapter.steps||[]).reduce((n,step)=>n+step.images.length,0);
+ $('manualModule').textContent=chapter.module+' · '+count+' 张图';
+ $('manualTitle').textContent=chapter.title;
+ manualBody.replaceChildren();
+ add(manualBody,'p','按原文顺序展示操作步骤。点击图片可放大查看，截图可能含示例信息，仅限本机核对，请勿直接转发。','muted');
+ (chapter.steps||[]).forEach((step,i)=>{
+  const selected=matchedStep===i;
+  const block=add(manualBody,'div','','manual-step'+(selected?' active':''));
+  add(block,'small','图文组 '+(i+1)+(selected?' · 当前问题相关':''));
+  add(block,'p',step.text);
+  for(const [j,url] of step.images.entries()){
+   const linkRow=add(block,'div','','row');
+   const link=add(linkRow,'a','新窗口打开原图 '+(j+1)+' ↗');
+   link.href=url;link.target='_blank';link.rel='noopener noreferrer';
+   const img=add(block,'img','');
+   img.alt=chapter.title+' 第'+(i+1)+'组图'+(j+1);
+   img.loading='lazy';
+   img.src=url;
+   img.onclick=()=>showImage(img);
+  }
+ });
+ manualViewer.showModal();
+ requestAnimationFrame(()=>manualBody.querySelector('.active')?.scrollIntoView({block:'center'}));
+}
 function selectGuideMode(open){
  tab=open?'实操图解':'回放复核';
  $('filter').value='';
@@ -1122,9 +1165,7 @@ $('test').onclick=async()=>{
    img.onclick=()=>showImage(img);
   });
  }
- if(chapter)add($('manualLink'),'button','查看图文手册 · '+chapter.title).onclick=()=>{
-  tab='图文手册';focusStep=r.manual;$('filter').value='';render();
- };
+ if(chapter)add($('manualLink'),'button','查看图文手册 · '+chapter.title).onclick=()=>openManualModal(chapter,r.manual?.step);
  last={q,...r};$('result').textContent=[r.action+'　'+r.ms+' ms',r.action==='转人工'?'内部转接原因　'+r.text:r.text,r.vision?'视觉识别　'+[r.vision.page||r.vision.module,r.vision.terminal,r.vision.state,r.vision.visibleActions?.length?'按钮:'+r.vision.visibleActions.join('/'):'',r.vision.errorText?'报错:'+r.vision.errorText:''].filter(Boolean).join(' | '):'',r.handoffReply?'发给客户的话术　'+r.handoffReply:'',r.handoffSummary?'交接摘要　'+r.handoffSummary:'',...(r.business||[]).map(b=>b.via+'　'+b.domain+' / '+b.id+'　'+b.distinguish),r.rules?.length?'匹配规则　'+r.rules.join('、'):'',...(r.sources||[]).map(s=>'依据　'+s)].filter(Boolean).join('\n\n')
  }catch(e){$('result').textContent=e.message}finally{$('test').disabled=false}
 };
