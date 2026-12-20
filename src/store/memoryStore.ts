@@ -8,6 +8,8 @@ export interface ChatMessage {
   /** 仅作为一次追问的本地引用，不拼接进模型上下文。 */
   screenshotUrls?: string[];
   hadImage?: boolean;
+  /** 只标记已经发出的追问，用于区分首次追问和进一步核对。 */
+  clarification?: boolean;
 }
 
 export const taskTtlMs = 15 * 60_000;

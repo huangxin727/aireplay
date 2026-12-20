@@ -733,7 +733,7 @@ test('码上放心批发企业接口报错：首轮发官方绑定教程 → 次
   assert.ok(d3.reason?.includes('远程'));
 });
 
-test('截图+口语短问（如处方打印预览+“这个怎么分开”）按客户原意动态追问，无法处理直接转接且不套固定模板', async () => {
+test('截图和口语短问按客户原意追问，不能仅凭模型猜测直接转接', async () => {
   const { parseClarificationOutput } = await import('../src/ai/llm.js');
 
   // 1. 校验动态追问输出护栏
@@ -800,7 +800,7 @@ test('截图+口语短问（如处方打印预览+“这个怎么分开”）按
   assert.ok(r1.replyText.includes('分开'));
   assert.doesNotMatch(r1.replyText, /补发一张清晰的完整页面/);
 
-  // 3. 若动态追问判定处理不了 → 直接转接同事
+  // 3. 动态模型擅自推断定制需求时，先核实客户真正想要的效果
   const bot2 = new ReplyOrchestrator({
     config,
     store: new InMemorySessionStore(),
@@ -818,8 +818,12 @@ test('截图+口语短问（如处方打印预览+“这个怎么分开”）按
     userText: '这个怎么分开',
     images: ['data:image/png;base64,AAAA'],
   });
-  assert.equal(r2.action, 'handoff');
-  assert.ok(r2.reason?.includes('定制处方笺'));
+  assert.equal(r2.action, 'reply');
+  assert.equal(r2.source, 'clarify');
+  assert.match(r2.replyText,/多张.*还是.*同一张/);
+  assert.doesNotMatch(r2.replyText,/定制|截图/);
+  const explicit=await bot2.decide({sessionId:'custom',uid:'u2',userText:'我要定制这个处方打印模板',images:['img']});
+  assert.equal(explicit.action,'handoff');
 
   // 4. 离线兜底（无 generateClarification）也不再要求已发清晰截图的客户重发截图
   const bot3 = new ReplyOrchestrator({
@@ -836,8 +840,7 @@ test('截图+口语短问（如处方打印预览+“这个怎么分开”）按
   });
   assert.equal(r3.action, 'reply');
   assert.equal(r3.source, 'clarify');
-  assert.ok(r3.replyText.includes('处方打印'));
-  assert.ok(r3.replyText.includes('这个怎么分开'));
+  assert.match(r3.replyText,/多张处方.*还是.*同一张/);
 
   // 5. 视觉判定为 user_operation 且无报错弹窗 + 指代短问「这个怎么分开」：同样必须先按客户本意追问，不能直接冷转接
   const userOpVision = { ...prescriptionVision, issueType: 'user_operation' as const };
@@ -865,4 +868,96 @@ test('截图+口语短问（如处方打印预览+“这个怎么分开”）按
   assert.equal(r4.action, 'reply');
   assert.equal(r4.source, 'clarify');
   assert.ok(r4.replyText.includes('分开'));
+});
+
+test('七鱼人工编辑追问后，催问不算回答，补充后按选择检索并携带上下文交接',async()=>{
+  const config=loadConfig();
+  config.ai.mode='echo';
+  Object.assign(config.kb,{enabled:true,strictMode:true,vectorEnabled:false,minScore:0.99});
+  config.vision.enabled=true;
+  const store=new InMemorySessionStore();
+  const vision:VisionAnalysis={module:'问诊',page:'处方打印',terminal:'电脑',issueType:'need_more_info',
+    errorText:'',summary:'客户可能想定制',reason:''};
+  const kbRetriever=new KnowledgeBaseRetriever([{id:'other',isFaq:false,source:'test',content:'采购入库'}]);
+  const queries:string[]=[];
+  kbRetriever.searchAsync=async(query)=>{queries.push(query);return []};
+  let planned=0;
+  const bot=new ReplyOrchestrator({config,store,kbRetriever,visionAnalyzer:{async analyze(){return vision}},
+    replyGenerator:{
+      async generateReply(){throw Error('不能编造操作')},
+      async planSearch(){planned++;return {queries:[],missing:'action',question:'您要做什么操作？'}},
+      async generateClarification(){return {action:'clarify',question:'需要分开什么呢？'}},
+    }});
+  const decide=(sessionId:string,userText:string,images?:string[])=>bot.decide({sessionId,uid:'u',userText,images,deferState:true});
+  const first=await decide('a','这个怎么分开',['image']);
+  assert.ok(first.action==='reply' && first.source==='clarify');
+  assert.match(first.replyText,/多张.*同一张/);
+  assert.equal(store.getClarificationCount('a'),0);
+  bot.recordExchange('a','这个怎么分开','需要分开什么呢',undefined,true,vision,{clarification:true});
+  const ping=await decide('a','有人在吗');
+  assert.ok(ping.action==='reply' && ping.source==='clarify');
+  assert.match(ping.replyText,/在的.*多张.*同一张/);
+  assert.equal(planned,0);
+  bot.recordExchange('a','有人在吗',ping.replyText,undefined,false,undefined,{clarification:true});
+  const final=await decide('a','第二个');
+  assert.ok(queries.some(q=>q.includes('处方打印 同一张处方分开显示')));
+  assert.equal(final.action,'handoff');
+  assert.match(final.handoffSummary!,/这个怎么分开.*需要分开什么呢.*多张.*同一张.*打印诉求】处方打印 同一张处方分开显示.*第二个/);
+  assert.equal(store.isHumanTakeover('a'),false);
+
+  bot.recordExchange('b','这个怎么分开',first.replyText,undefined,true,vision,{clarification:true,askedSlot:first.askedSlot});
+  const waiting=await decide('b','在吗？');
+  assert.ok(waiting.action==='reply' && waiting.source==='clarify');
+  bot.recordExchange('b','在吗？',waiting.replyText,undefined,false,undefined,{clarification:true});
+  assert.equal(store.getHistory('b').at(-1)?.content,first.replyText);
+  const detail=await decide('b','分开打印');
+  assert.ok(detail.action==='reply' && detail.source==='clarify');
+  assert.match(detail.replyText,/每种药.*一组/);
+  bot.recordExchange('b','分开打印',detail.replyText,undefined,false,undefined,{clarification:true});
+  assert.equal((await decide('b','每种药单独一张')).action,'handoff');
+  assert.equal((await decide('b','转人工')).action,'handoff');
+  assert.equal((await decide('b','这药吃几片')).action,'handoff');
+  const changed=await decide('b','换个问题，扫码枪怎么连接');
+  assert.ok(changed.action==='reply' && /有线.*无线/.test(changed.replyText));
+
+  bot.recordExchange('c','','想调整预览中的什么内容呢？',undefined,true,vision,{clarification:true});
+  const late=await decide('c','这个怎么分开');
+  assert.ok(late.action==='reply' && late.source==='clarify');
+  assert.match(late.replyText,/多张.*同一张/);
+  bot.recordExchange('c','这个怎么分开',late.replyText,undefined,false,undefined,{clarification:true});
+  assert.equal((await decide('c','第一个')).action,'handoff');
+  assert.ok(queries.some(q=>q.includes('处方打印 药品分多张打印')));
+
+  bot.recordExchange('d','这个怎么分开','是同一张纸上分行显示，还是要分成两张打印？',undefined,true,vision,{clarification:true});
+  queries.length=0;
+  await decide('d','第一个');
+  assert.ok(queries.some(q=>q.includes('同一张处方分开显示')));
+  const hide=await decide('e','这里能去掉吗',['image']);
+  assert.ok(hide.action==='reply' && hide.source==='clarify');
+  assert.match(hide.replyText,/打印.*不显示.*原记录/);
+  const manual=await decide('f','请转人工，这个怎么分开',['image']);
+  assert.equal(manual.action,'handoff');
+});
+
+test('未命中时只补问新的必要条件，不重复索图，第三次仍不明确就交接',async()=>{
+  const config=loadConfig();
+  config.ai.mode='echo';
+  Object.assign(config.kb,{enabled:true,strictMode:true,vectorEnabled:false});
+  const store=new InMemorySessionStore();
+  const kbRetriever=new KnowledgeBaseRetriever([{id:'other',source:'test',content:'其他',isFaq:false}]);
+  const bot=new ReplyOrchestrator({config,store,kbRetriever,replyGenerator:{
+    async generateReply(){return '[NEED_HANDOFF]'},
+    async planSearch(){return parseSearchPlan('{"action":"ask","missing":"error"}')},
+  }});
+  const vision:VisionAnalysis={module:'管理菜单',page:'登录',issueType:'user_operation',summary:'',reason:'',errorText:''};
+  bot.recordExchange('s','我点了切换账号','请问您是用手机还是电脑？',undefined,true,vision,{clarification:true,askedSlot:'terminal'});
+  const next=await bot.decide({sessionId:'s',uid:'u',userText:'电脑客户端',deferState:true});
+  assert.ok(next.action==='reply' && next.source==='clarify');
+  assert.equal(next.askedSlot,'errorText');
+  assert.match(next.replyText,/登录.*提示/);
+  assert.doesNotMatch(next.replyText,/截图|手机|电脑/);
+  bot.recordExchange('s','电脑客户端',next.replyText,undefined,false,undefined,{clarification:true,askedSlot:next.askedSlot});
+  const result=await bot.decide({sessionId:'s',uid:'u',userText:'没有任何提示'});
+  assert.equal(result.action,'handoff');
+  assert.match(result.handoffSummary!,/我点了切换账号.*电脑客户端.*没有任何提示/);
 });

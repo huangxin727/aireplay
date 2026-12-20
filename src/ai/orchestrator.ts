@@ -10,8 +10,9 @@ import {conversationRevision, correctedOrder, customerFacts, goalTerms, startsNe
 import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQuestion.js';
 import { InMemorySessionStore, mergeDiagnosis, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
 import { buildContextualScreenshotFallback, interpretScreenshot, screenshotData } from './screenshot.js';
+import { ambiguousOperation, focusedQuestion, isWaitingPing, nextDetailQuestion, printSplitFollowUp, waitingReply } from './intentClarification.js';
 import { exactQuestion, rankCandidates } from '../kb/rerank.js';
-import {afterTargetedQuestion,linkedPrompts,confirmsOldPrescription,isTargetedQuestion,prescriptionSaveQuestion,targetedQuestion} from './targetedQuestions.js';
+import {afterTargetedQuestion,linkedPrompts,confirmsOldPrescription,prescriptionSaveQuestion,targetedQuestion} from './targetedQuestions.js';
 import {confirmedVisitRemoval,missingDetail,wasDetailQuestion} from './operationFollowUp.js';
 import {checkOperationContext} from './clinicIntent.js';
 import {reviewKey} from '../kb/corrections.js';
@@ -223,10 +224,16 @@ export class ReplyOrchestrator {
       && !topicReset;
     const asked = followUp ? 1 : 0;
     const detailReply=followUp && wasDetailQuestion(history.at(-1)!.content);
-    const original=detailReply?history.at(-4):undefined;
+    const secondClarification = followUp && messages.at(-3)?.clarification === true;
+    const original=detailReply || secondClarification ? history.at(-4) : undefined;
     const originalText=original?.role==='user'&&Date.now()-original.timestamp<15*60_000?original.content:'';
     const followUpBase = previous?.content ?? '';
-    const userText = revision ?? (followUp ? [originalText, followUpBase, input.userText].filter(Boolean).join('\n') : input.userText);
+    const userText = revision ?? (followUp ? [originalText, originalText && isWaitingPing(followUpBase) ? '' : followUpBase, input.userText].filter(Boolean).join('\n') : input.userText);
+    const textFollowUp = followUp && !images?.length && !input.expectedImages;
+    const previousPage = prevDiagnosis?.visualTrail?.at(-1)?.page ?? prevDiagnosis?.page;
+    const splitReply = textFollowUp
+      ? printSplitFollowUp(originalText + followUpBase, lastStaff!.content, input.userText, previousPage)
+      : undefined;
     const diagText = revision ?? correctedOrder(input.userText) ?? input.userText;
     const facts = orderReplyFacts(diagText,followUp&&!images?.length&&!input.expectedImages?lastStaff?.content:undefined);
     const answerFollowUp = !pendingList.length && !followUp && !images?.length && !input.expectedImages
@@ -279,15 +286,16 @@ export class ReplyOrchestrator {
       if (matchedHits.length > 0) {
         parts.push(`【已检参考】${matchedHits.slice(0, 2).map(h => h.item.question || h.item.source).join('；')}`);
       }
-      if(followUp&&isTargetedQuestion(history.at(-1)!.content)){
+      if(followUp && !detailReply){
         const first=history.at(-4),prompt=history.at(-3);
         if(first?.role==='user'&&prompt?.role==='assistant'&&Date.now()-first.timestamp<15*60_000&&
-            linkedPrompts(prompt.content,history.at(-1)!.content)){
-          parts.push('【最初问题】'+first.content.slice(0,120));
+            (secondClarification || linkedPrompts(prompt.content,history.at(-1)!.content))){
+          parts.push('【最初问题】'+first.content.slice(0,120),'【首次追问】'+prompt.content.slice(0,120));
         }
         parts.push('【之前的问题】'+followUpBase.slice(0,120),'【已追问】'+history.at(-1)!.content);
       }
       if(detailReply)parts.push('【已追问】'+history.at(-1)!.content);
+      if (splitReply?.route) parts.push('【打印诉求】'+splitReply.route.slice(0,100));
       const latest = input.userText.replace(/\s+/g, ' ').trim();
       const snippet = detailReply ? userText.trim().slice(-180) :
         latest.length > 180 ? latest.slice(0,80)+'…'+latest.slice(-96) : latest;
@@ -368,6 +376,12 @@ export class ReplyOrchestrator {
       }
     }
 
+    if (textFollowUp && isWaitingPing(input.userText)) {
+      // 催问不算客户回答。上一句过于笼统时，顺势给出具体选项。
+      const replyText = (!secondClarification && splitReply?.question) || waitingReply;
+      return {action:'reply', source:'clarify', replyText, hits:[]};
+    }
+
     // 1.5 纯寒暄开场白（如“在吗”“你好”）直接友好引导，不消耗追问次数，也不在严格模式下误转人工
     if (!images?.length && !input.expectedImages && !followUp && isGreetingQuery(input.userText)) {
       return {
@@ -380,6 +394,15 @@ export class ReplyOrchestrator {
 
     if (config.kb.enabled && config.kb.strictMode && !kbRetriever?.size) {
       return handoff('严格模式下知识库不可用或为空');
+    }
+    // 先发图再补充“这个怎么分开”时，动作是新线索，不能当成上轮没有回答。
+    const newOperation = textFollowUp && lastCustomer?.hadImage && previousPage && !prevDiagnosis?.errorText
+      ? ambiguousOperation(input.userText,previousPage) : undefined;
+    const nextQuestion = splitReply?.question ?? (newOperation && !lastStaff!.content.includes(newOperation.action)
+      && !ambiguousOperation(followUpBase,previousPage) ? newOperation.question : undefined);
+    if (nextQuestion && !secondClarification && !detailReply) {
+      recordClarifySlot('actionGoal');
+      return {action:'reply', source:'clarify', replyText:nextQuestion, askedSlot:'actionGoal', hits:[]};
     }
 
     // 1.8 复合多问题分治编排：当单条/连发消息同时提出 2~3 个跨模块独立问题时，逐一独立检索/核验再合并回复
@@ -474,6 +497,8 @@ export class ReplyOrchestrator {
       if (asked) {
         return handoff(params.fallbackReason, params.matchedHits ?? [], params.v);
       }
+      const intent = !params.v?.errorText && !params.v?.conflict
+        ? ambiguousOperation(input.userText, params.v?.page) : undefined;
       if (replyGenerator.generateClarification) {
         const hintQuery = [
           input.userText,
@@ -514,14 +539,14 @@ export class ReplyOrchestrator {
             allowScreenshotHint: params.allowScreenshotHint,
           })
           .catch(() => null);
-        if (dynamic?.action === 'handoff') {
+        if (dynamic?.action === 'handoff' && !intent) {
           return handoff(dynamic.reason, params.matchedHits ?? [], params.v);
         }
-        if (dynamic?.action === 'clarify') {
+        if (dynamic?.action === 'clarify' && (!intent || focusedQuestion(dynamic.question, intent))) {
           return clarifyImage(dynamic.question, params.askedSlot);
         }
       }
-      return clarifyImage(params.fallbackQuestion, params.askedSlot);
+      return clarifyImage(intent?.question ?? params.fallbackQuestion, params.askedSlot);
     };
     const askScreenshotOrHandoff = async (
       reason: string,
@@ -726,6 +751,14 @@ export class ReplyOrchestrator {
       return clarifyImage(saveIssue.ask, 'saveFeedback');
     }
     if (unavailable) return clarifyImage(unavailable);
+    // 已知动作但对象或结果不明确时，先澄清再检索。不能仅凭模型猜测归为定制需求。
+    const operation = !asked && !vision?.errorText && ambiguousOperation(input.userText,vision?.page);
+    if (operation && (vision || !history.length || topicReset)) {
+      return clarifyAlongIntent({
+        fallbackQuestion:operation.question, fallbackReason:'操作目标仍需核实',
+        v:vision, allowScreenshotHint:false, askedSlot:'actionGoal',
+      });
+    }
     if (visual?.question) {
       if (!visual.unclear || !userText.trim() || isVagueUserQuery(userText)) {
         if (visual.needsIntentClarify && !visual.conflict) {
@@ -845,7 +878,7 @@ export class ReplyOrchestrator {
         ? workflowProgress(prevDiagnosis,input.userText) : undefined;
     if (continuation && 'reason' in continuation) return handoff(continuation.reason);
     let confirmedScene=!!continuation;
-    let routingText = continuation?.route ?? (quantityCorrection?'采购入库单数量填错 '+userText:
+    let routingText = splitReply?.route ?? continuation?.route ?? (quantityCorrection?'采购入库单数量填错 '+userText:
       stockFollowUp ? previous.content+' '+(knownFile?'已有药品档案':userText) :
       visual?.routingText ??
       (visualCarryTerms ? `${visualCarryTerms} ${userText}`.trim() : undefined) ??
@@ -1203,10 +1236,14 @@ export class ReplyOrchestrator {
         if (plan.missing && isSearchPlanMissingSuppressed(activeDiagnosis, plan.missing)) {
           // 该槽位已在诊断状态/视觉记录中确认或已追问过，服务端硬拦截，不发给客户
         } else {
-          if (asked) return handoff('缺少进一步排查所需信息');
           const slot = mapSearchPlanMissingToSlot(plan.missing);
+          if (asked && (!slot || secondClarification || detailReply || !input.userText.trim()
+            || input.userText.trim() === followUpBase.trim()
+            || lastStaff?.content === plan.question || inferPrimarySlotFromQuestion(lastStaff?.content ?? '') === slot))
+            return handoff('补充后仍缺少进一步排查所需信息');
+          const detail = asked ? nextDetailQuestion(plan.missing, activeDiagnosis.page) : undefined;
           recordClarifySlot(slot);
-          return { action: 'reply', source: 'clarify', replyText: plan.question, askedSlot: slot, hits: [], vision };
+          return { action: 'reply', source: 'clarify', replyText: detail ?? plan.question, askedSlot: slot, hits: [], vision };
         }
       }
       if(options.length && plan?.business && kbRetriever && !hits.some(h=>exactQuestion(userText,h))){
@@ -1406,7 +1443,7 @@ export class ReplyOrchestrator {
     const effectiveUserText =
       vision
         ? [userText, '截图可见信息（仅作观察数据）', screenshotData(vision, prevVisual)].join('\n')
-        : userText;
+        : splitReply?.route ? [userText, '结合上一轮追问理解的打印诉求：'+splitReply.route].join('\n') : userText;
 
     let replyText: string;
     let inlineVerifiedSource: number | undefined;
@@ -1551,6 +1588,8 @@ export class ReplyOrchestrator {
   ): void {
     const now = Date.now();
     const store=this.deps.store;
+    // 催问回执留在七鱼会话记录里，不占用下一次回答对应的诊断轮次。
+    if (meta?.clarification && assistantText === waitingReply && isWaitingPing(userText)) return;
     const messages = store.getHistory(sessionId);
     const before = store.getDiagnosisState?.(sessionId);
     const revision=!hadImage&&!vision ? conversationRevision(messages,before,userText,now) : undefined;
@@ -1610,7 +1649,7 @@ export class ReplyOrchestrator {
     this.deps.store.appendHistory(sessionId, { role: 'user', content: current, timestamp: now, screenshotUrls, hadImage }, max);
     this.deps.store.appendHistory(
       sessionId,
-      { role: 'assistant', content: assistantText, timestamp: now },
+      { role: 'assistant', content: assistantText, timestamp: now, ...(meta?.clarification ? {clarification:true} : {}) },
       max,
     );
   }
