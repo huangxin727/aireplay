@@ -49,41 +49,85 @@ export function nextDetailQuestion(missing: SearchPlanMissing | undefined, page?
   }
 }
 
+const DOMAIN_GUESS_TERMS = [
+  '处方', '药品', '药物', '中药', '西药', '打印', '小票', '入库', '出库',
+  '退费', '退药', '收费', '库存', '盘点', '报损', '医保', '追溯码', '码上放心',
+  '药师帮', '挂号', '排班', '病历', '药房', '发药', '单据', '账单', '模板', '发票',
+];
+
+/** 检测追问是否凭空猜出了客户原话/历史/截图中从未提及的具体业务对象 */
+export function hasUnmentionedDomainGuess(question: string, contextText: string): boolean {
+  for (const term of DOMAIN_GUESS_TERMS) {
+    if (question.includes(term) && !contextText.includes(term)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // 只从客户表达和受控页面名提取意图，不把视觉摘要中推测的需求当成客户事实。
 export function ambiguousOperation(text: string, page?: string) {
   const q = text.replace(/[\s，,。！!？?~～]/g, '');
   const print = printSplitIntent(text, page);
   if (print) {
     if (print.effect) return;
-    return {action:'分开', printSplit:true, object:print.object, question:splitQuestion};
+    return {action:'分开', printSplit:true, needsContext:false, object:print.object, question:splitQuestion};
   }
   if (q.length > 40) return;
-  const match = q.match(/^(?:请问|老师|您好|你好|麻烦|我想|想问下|帮忙|看下){0,4}(这个|这里|这些|这两个|这几个|上面这个|下面这个|这块|这一块|这儿|这边|处方打印|打印预览|这张处方|这张单子)?(?:怎么才能|怎么能|怎么|怎样|如何|能不能|可不可以|可以|能|想|要|把它){0,3}(分开|拆开|拆分|合并|去掉|隐藏|调整|改|设置|移除|改掉|调)(?:一下|呢|吗|啊|呀|下|的)*$/);
+  const match = q.match(/^(?:请问|老师|您好|你好|麻烦|我想|想问下|帮忙|看下){0,4}(这个|这里|这些|这两个|这几个|上面这个|下面这个|这块|这一块|这儿|这边|处方打印|打印预览|这张处方|这张单子)?(?:怎么才能|怎么能|怎么|怎样|如何|能不能|可不可以|可以|能|想|要|把它){0,3}(分开|拆开|拆分|合并|去掉|隐藏|移除|删除|删掉|删|取消|调整|修改|改掉|改|设置|调|操作|处理|弄)(?:一下|呢|吗|啊|呀|下|的)*$/);
   if (!match) return;
   const action = match[2];
   const known = page && page !== '未知' && pages.some(p => p === page) ? page : undefined;
   const prescription = known === '处方打印' || /处方打印/.test(q);
-  const prefix = known ? `老师您好，您想在【${known}】里` : '老师您好，您想';
+  const printPreview = known === '打印设置' || /打印预览/.test(q);
+  const needsContext = !known && !prescription && !printPreview;
   if (split.test(action)) {
-    if (prescription || known === '打印设置' || /打印预览/.test(q)) {
-      return {action, printSplit:true, question:prescription ? splitQuestion :
+    if (prescription || printPreview) {
+      return {action, printSplit:true, needsContext:false, question:prescription ? splitQuestion :
         '老师您好，您是想分成几张纸打印，还是在同一张纸上把内容分开显示？'};
     }
-    return {action, question:prefix + '把哪些内容分开？是要分成不同的记录，还是只想分开显示？'};
+    if (known) {
+      return {action, needsContext:false, question:`老师您好，看您发的是【${known}】页面，请问您想把里面的哪一项内容分开呢？`};
+    }
+    return {action, needsContext:true, question:'老师您好，请问您具体想分开什么内容呢？方便说一下对应的页面或场景，也可以顺手发张截图给我看看~'};
   }
-  if (/去掉|隐藏|移除/.test(action)) {
-    return {action, question:prescription || known === '打印设置'
-      ? '老师您好，您想让哪一项在打印时不显示？只改打印样式，还是还想修改原记录？'
-      : prefix + '去掉哪一项？是只想让它不显示，还是要删除原记录？'};
+  if (/去掉|隐藏|移除|删/.test(action)) {
+    if (prescription || printPreview) {
+      return {action, needsContext:false, question:'老师您好，您想让哪一项在打印时不显示？只改打印样式，还是还想修改原记录？'};
+    }
+    if (known) {
+      return {action, needsContext:false, question:`老师您好，看您发的是【${known}】页面，请问您想去掉或删除里面的哪一项呢？`};
+    }
+    return {action, needsContext:true, question:'老师您好，请问您具体想去掉或删除哪一项内容呢？方便说一下对应的页面或场景，也可以顺手发张截图给我看看~'};
   }
-  if (action === '合并') return {action, question:prefix + '合并哪两项内容？是想一起显示，还是要合成一张单据？'};
-  return {action, question:prefix + '调整哪一项内容，调整后希望是什么样子呢？'};
+  if (action === '合并') {
+    if (known) {
+      return {action, needsContext:false, question:`老师您好，看您发的是【${known}】页面，请问您想合并里面的哪两项内容呢？`};
+    }
+    return {action, needsContext:true, question:'老师您好，请问您具体想合并哪两项内容呢？方便说一下对应的页面或场景，也可以顺手发张截图给我看看~'};
+  }
+  if (action === '取消') {
+    if (known) {
+      return {action, needsContext:false, question:`老师您好，看您发的是【${known}】页面，请问您具体想取消里面的哪一项操作呢？`};
+    }
+    return {action, needsContext:true, question:'老师您好，请问您具体想取消哪一项操作呢？方便说一下对应的页面或场景，也可以顺手发张截图给我看看~'};
+  }
+  if (known) {
+    return {action, needsContext:false, question:`老师您好，看您发的是【${known}】页面，请问您想调整哪一项内容，调整后希望是什么效果呢？`};
+  }
+  return {action, needsContext:true, question:'老师您好，请问您具体想处理或调整哪一项内容、希望改完是什么效果呢？方便说一下对应的页面或场景，也可以顺手发张截图给我看看~'};
 }
 
-export function focusedQuestion(question: string, intent: NonNullable<ReturnType<typeof ambiguousOperation>>) {
-  if (/截图|补图|重发|发.{0,4}图片|发.{0,5}(?:姓名|电话|身份证)|点击|进入【|https?:/i.test(question)) return false;
+export function focusedQuestion(
+  question: string,
+  intent: NonNullable<ReturnType<typeof ambiguousOperation>>,
+  contextText = '',
+) {
+  if (/发.{0,5}(?:姓名|电话|身份证)|点击|进入【|https?:/i.test(question)) return false;
+  if (!intent.needsContext && /截图|补图|重发|发.{0,4}图片/i.test(question)) return false;
   if (intent.printSplit) return separatePages.test(question) && samePage.test(question) && /还是|或者/.test(question);
-  return question.length >= 15 && question.includes(intent.action) && /哪|什么|还是|或者/.test(question);
+  if (intent.needsContext && hasUnmentionedDomainGuess(question, contextText)) return false;
+  return question.length >= 12 && (question.includes(intent.action) || /分开|拆开|去掉|隐藏|删除|合并|取消|调整|修改|处理|操作|哪|什么/.test(question)) && /哪|什么|还是|或者/.test(question);
 }
 
 // 检索和人工经验审核使用同一份选项解释。按实际发送顺序判定，不能由序号直接猜测。

@@ -1125,3 +1125,89 @@ test('下载系统未说明终端时先问电脑还是手机，回复终端后�
   assert.equal(planWorkflow('电脑端安装好后怎么登录').question,undefined);
   assert.equal(planWorkflow('收款码在哪下载').question,undefined);
 });
+
+test('未提供截图且未指明业务对象时，禁止猜成处方或药品，统一客观追问；有截图时按实际页面追问',async()=>{
+  const config=loadConfig();
+  config.ai.mode='echo';
+  Object.assign(config.kb,{enabled:true,strictMode:true,vectorEnabled:false});
+  config.vision.enabled=true;
+  const kbRetriever=new KnowledgeBaseRetriever([
+    {
+      id:'rx-print',
+      source:'七鱼官方常用语知识库.xlsx[七鱼官方常用语]',
+      question:'[药房] 药房菜单分次发药',
+      answer:'同一处方支持分次发药',
+      content:'[药房] 药房菜单分次发药 处方 药品 分开',
+      isFaq:true,
+    },
+  ]);
+
+  // 1. 无截图问“这个怎么分开”：即使模型误猜“处方/药品/打印”，也要硬拦截并回退到客观追问，且不喂入无关知识库提示
+  let receivedKbHints: string[] | undefined;
+  let receivedScreenshotHint: boolean | undefined;
+  const botHallucinate=new ReplyOrchestrator({
+    config,
+    store:new InMemorySessionStore(),
+    kbRetriever,
+    replyGenerator:{
+      async generateReply(){return '[NEED_HANDOFF]';},
+      async generateClarification(inp){
+        receivedKbHints=inp.kbHints;
+        receivedScreenshotHint=inp.allowScreenshotHint;
+        return {
+          action:'clarify',
+          question:'老师您好，您说的“分开”是指把处方里的药品分成多张单据打印，还是想在页面上把药品信息分开显示呢？',
+        };
+      },
+    },
+  });
+  for(const text of ['这个怎么分开','这里能去掉吗','这个怎么合并','这个怎么改','这个怎么删','怎么弄']){
+    const d=await botHallucinate.decide({sessionId:'no-img-'+text,uid:'u',userText:text});
+    assert.ok(d.action==='reply' && d.source==='clarify',text);
+    assert.doesNotMatch(d.replyText,/处方|药品|打印|入库|收费|库存|医保|单据/,`${text} 不得凭空猜测具体业务`);
+    assert.deepEqual(receivedKbHints,[]);
+    assert.equal(receivedScreenshotHint,true);
+  }
+
+  // 2. 无截图时，模型给出客观不臆断的追问可正常采纳
+  const botNeutral=new ReplyOrchestrator({
+    config,
+    store:new InMemorySessionStore(),
+    kbRetriever,
+    replyGenerator:{
+      async generateReply(){return '[NEED_HANDOFF]';},
+      async generateClarification(){
+        return {
+          action:'clarify',
+          question:'老师您好，请问您具体想分开哪一项内容呀？方便的话也可以发张页面截图给我看看~',
+        };
+      },
+    },
+  });
+  const dNeutral=await botNeutral.decide({sessionId:'neutral',uid:'u',userText:'这个怎么分开'});
+  assert.ok(dNeutral.action==='reply' && dNeutral.source==='clarify');
+  assert.match(dNeutral.replyText,/具体想分开哪一项内容/);
+  assert.doesNotMatch(dNeutral.replyText,/处方|药品|打印/);
+
+  // 3. 有截图但页面是【采购入库】而非【处方打印】时，按实际页面追问，不套用处方打印
+  const stockVision:VisionAnalysis={
+    module:'库存管理',
+    page:'采购入库',
+    terminal:'电脑',
+    issueType:'user_operation',
+    errorText:'',
+    summary:'采购入库页面',
+    reason:'',
+  };
+  const botStockImg=new ReplyOrchestrator({
+    config,
+    store:new InMemorySessionStore(),
+    kbRetriever,
+    visionAnalyzer:{async analyze(){return stockVision;}},
+    replyGenerator:{async generateReply(){return '[NEED_HANDOFF]';}},
+  });
+  const dStock=await botStockImg.decide({sessionId:'stock-img',uid:'u',userText:'这个怎么分开',images:['img']});
+  assert.ok(dStock.action==='reply' && dStock.source==='clarify');
+  assert.match(dStock.replyText,/采购入库/);
+  assert.doesNotMatch(dStock.replyText,/处方|打印|截图/);
+});

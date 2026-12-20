@@ -10,7 +10,7 @@ import {conversationRevision, correctedOrder, customerFacts, goalTerms, startsNe
 import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQuestion.js';
 import { InMemorySessionStore, mergeDiagnosis, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
 import { buildContextualScreenshotFallback, interpretScreenshot, screenshotData } from './screenshot.js';
-import { ambiguousOperation, focusedQuestion, isWaitingPing, nextDetailQuestion, printSplitFollowUp, printSplitIntent, waitingReply } from './intentClarification.js';
+import { ambiguousOperation, focusedQuestion, hasUnmentionedDomainGuess, isWaitingPing, nextDetailQuestion, printSplitFollowUp, printSplitIntent, waitingReply } from './intentClarification.js';
 import { exactQuestion, rankCandidates } from '../kb/rerank.js';
 import {afterTargetedQuestion,linkedPrompts,confirmsOldPrescription,prescriptionSaveQuestion,targetedQuestion} from './targetedQuestions.js';
 import {confirmedVisitRemoval,missingDetail,wasDetailQuestion} from './operationFollowUp.js';
@@ -500,6 +500,21 @@ export class ReplyOrchestrator {
       }
       const intent = !params.v?.errorText && !params.v?.conflict
         ? ambiguousOperation(input.userText, params.v?.page) : undefined;
+      const contextText = [
+        input.userText,
+        ...history.slice(-4).map((m) => m.content),
+        params.v?.page && params.v.page !== '未知' ? params.v.page : '',
+        params.v?.module && params.v.module !== '未知' ? params.v.module : '',
+        params.v?.summary ?? '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const hasConcreteSignal =
+        Boolean(params.v?.page && params.v.page !== '未知') ||
+        Boolean(params.v?.module && params.v.module !== '未知') ||
+        /(?:处方|药品|药物|打印|小票|入库|出库|退费|退药|收费|库存|盘点|报损|医保|追溯码|码上放心|药师帮|挂号|排班|病历|药房|发药|单据|模板|发票|下载|安装|登录|密码|扫码|次卡|会员|报表|统计|导出|成员|权限|预约|拍单|拆零|复诊|挂单|运维|客户端|手机|电脑)/i.test(
+          input.userText,
+        );
       if (replyGenerator.generateClarification) {
         const hintQuery = [
           input.userText,
@@ -509,7 +524,7 @@ export class ReplyOrchestrator {
           .filter(Boolean)
           .join(' ');
         const kbHints =
-          config.kb.enabled && kbRetriever && kbRetriever.size > 0 && hintQuery
+          hasConcreteSignal && config.kb.enabled && kbRetriever && kbRetriever.size > 0 && hintQuery
             ? kbRetriever
                 .search(hintQuery, 3, 0.15)
                 .map((h) => h.item.question || h.item.source)
@@ -545,7 +560,13 @@ export class ReplyOrchestrator {
         if (dynamic?.action === 'handoff' && !intent) {
           return handoff(dynamic.reason, params.matchedHits ?? [], params.v);
         }
-        if (dynamic?.action === 'clarify' && (!intent || focusedQuestion(dynamic.question, intent))) {
+        const guessedUnmentionedDomain =
+          !params.v && !hasConcreteSignal && Boolean(dynamic?.action === 'clarify' && hasUnmentionedDomainGuess(dynamic.question, contextText));
+        if (
+          dynamic?.action === 'clarify' &&
+          !guessedUnmentionedDomain &&
+          (!intent || focusedQuestion(dynamic.question, intent, contextText))
+        ) {
           return clarifyImage(dynamic.question, params.askedSlot);
         }
       }
@@ -759,7 +780,7 @@ export class ReplyOrchestrator {
     if (operation && (vision || !history.length || topicReset || operation.printSplit)) {
       return clarifyAlongIntent({
         fallbackQuestion:operation.question, fallbackReason:'操作目标仍需核实',
-        v:vision, allowScreenshotHint:false, askedSlot:'actionGoal',
+        v:vision, allowScreenshotHint:!vision && Boolean(operation.needsContext), askedSlot:'actionGoal',
       });
     }
     const printIntent = !vision?.errorText ? printSplitIntent(input.userText,vision?.page) : undefined;
