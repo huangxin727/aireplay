@@ -1,9 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { qualityRoutes } from './quality.js';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { RpaRunMode, RpaRuntimeController } from './runtimeState.js';
+import type { VncStatus } from './vncManager.js';
 
 const SESSION_COOKIE_NAME = 'gp_console_session';
 const SESSION_MAX_AGE_SEC = 7 * 24 * 60 * 60;
@@ -274,6 +277,9 @@ export async function startConsoleServer(
       pageError?: string;
       error?: string;
     }>;
+    getVncStatus?: () => Promise<VncStatus>;
+    startVncSession?: () => Promise<{ ok: boolean; status: VncStatus; detail?: string; error?: string }>;
+    stopVncSession?: () => Promise<{ ok: boolean; status: VncStatus; detail?: string; error?: string }>;
     logoutQiyuAgent?: () => Promise<{ ok: boolean; statusText: string }>;
     onAutoLoginChanged?: (enabled: boolean) => void;
     startLlmService?: () => Promise<{ ok: boolean; message: string }>;
@@ -598,6 +604,196 @@ export async function startConsoleServer(
       return reply.code(503).send({ ok: false, error: 'RPA 未就绪' });
     }
     return debugHooks.captureScreenshot();
+  });
+
+  app.get('/api/agent/vnc/status', async (_req, reply) => {
+    if (!debugHooks?.getVncStatus) {
+      return reply.code(503).send({ ok: false, error: 'RPA 未就绪' });
+    }
+    const status = await debugHooks.getVncStatus();
+    return { ok: true, status };
+  });
+
+  app.post('/api/agent/vnc/start', async (_req, reply) => {
+    if (!debugHooks?.startVncSession) {
+      return reply.code(503).send({ ok: false, error: 'RPA 未就绪' });
+    }
+    return debugHooks.startVncSession();
+  });
+
+  app.post('/api/agent/vnc/stop', async (_req, reply) => {
+    if (!debugHooks?.stopVncSession) {
+      return reply.code(503).send({ ok: false, error: 'RPA 未就绪' });
+    }
+    return debugHooks.stopVncSession();
+  });
+
+  // 已鉴权 noVNC 安全通道：将 /vnc/* 静态资源代理到本机内部 websockify（不暴露 6080 到公网）
+  app.get('/vnc', async (_req, reply) => {
+    return reply.redirect('/vnc/vnc.html?path=vnc/websockify&autoconnect=true&resize=scale');
+  });
+
+  app.get<{ Params: { '*': string } }>('/vnc/*', async (req, reply) => {
+    if (!debugHooks?.getVncStatus) {
+      return reply.code(503).type('text/plain; charset=utf-8').send('noVNC 服务未就绪');
+    }
+    const status = await debugHooks.getVncStatus();
+    if (!status.active) {
+      return reply
+        .code(503)
+        .type('text/plain; charset=utf-8')
+        .send('noVNC 远程验证画布尚未启动，请先在控制台点击「启动远程验证画布」');
+    }
+
+    const rawWildcard = req.params['*'] || 'vnc.html';
+    if (rawWildcard.includes('..') || rawWildcard.includes('\0')) {
+      return reply.code(400).send({ error: 'invalid path' });
+    }
+    const queryIdx = (req.url || '').indexOf('?');
+    const querySuffix = queryIdx >= 0 ? req.url.slice(queryIdx) : '';
+    const upstreamPath = `/${rawWildcard.replace(/^\/+/, '')}${querySuffix}`;
+
+    const proxied = await new Promise<{
+      statusCode: number;
+      headers: http.IncomingHttpHeaders;
+      body: Buffer;
+    }>((resolve, reject) => {
+      const upstreamReq = http.request(
+        {
+          host: '127.0.0.1',
+          port: status.port,
+          path: upstreamPath,
+          method: 'GET',
+          agent: false,
+          headers: {
+            accept: req.headers.accept ?? '*/*',
+            'accept-encoding': 'identity',
+            connection: 'close',
+          },
+          timeout: 8000,
+        },
+        (upstreamRes) => {
+          const chunks: Buffer[] = [];
+          upstreamRes.on('data', (chunk: Buffer | string) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          });
+          upstreamRes.on('end', () => {
+            resolve({
+              statusCode: upstreamRes.statusCode ?? 502,
+              headers: upstreamRes.headers,
+              body: Buffer.concat(chunks),
+            });
+          });
+        },
+      );
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(new Error('upstream timeout'));
+      });
+      upstreamReq.on('error', reject);
+      upstreamReq.end();
+    }).catch(() => null);
+
+    if (!proxied) {
+      return reply.code(502).type('text/plain; charset=utf-8').send('无法连接内部 noVNC 服务');
+    }
+    const ct = proxied.headers['content-type'];
+    if (ct) reply.header('Content-Type', ct);
+    reply.header('Cache-Control', 'no-store');
+    return reply.code(proxied.statusCode).send(proxied.body);
+  });
+
+  // 已鉴权 noVNC WebSocket 隧道：复用控制台 3000 端口与登录态校验，安全转发 /vnc/websockify -> 127.0.0.1:6080/websockify
+  app.server.on('upgrade', (req, socket, head) => {
+    const rawUrl = req.url || '';
+    const qIdx = rawUrl.indexOf('?');
+    const pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+    if (pathname !== '/vnc/websockify' && pathname !== '/vnc/websockify/') {
+      return;
+    }
+
+    const rejectSocket = (code: number, text: string) => {
+      try {
+        socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\n\r\n`);
+      } catch {
+        // ignore
+      }
+      socket.destroy();
+    };
+
+    if (settings.console.authPassword) {
+      const okCookie = verifySessionCookie(
+        req.headers.cookie,
+        settings.console.authUsername,
+        settings.console.authPassword,
+      );
+      const okBasic = verifyBasicAuth(
+        req.headers.authorization,
+        settings.console.authUsername,
+        settings.console.authPassword,
+      );
+      if (!okCookie && !okBasic) {
+        rejectSocket(401, 'Unauthorized');
+        return;
+      }
+    } else if (!settings.console.allowRemote) {
+      const addr = req.socket.remoteAddress || '';
+      const isLocal = addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+      if (!isLocal) {
+        rejectSocket(403, 'Forbidden');
+        return;
+      }
+    }
+
+    if (!debugHooks?.getVncStatus) {
+      rejectSocket(503, 'Service Unavailable');
+      return;
+    }
+
+    void debugHooks
+      .getVncStatus()
+      .then((status) => {
+        if (!status.active) {
+          rejectSocket(503, 'Service Unavailable');
+          return;
+        }
+        const upstream = net.connect(status.port, '127.0.0.1');
+        upstream.on('connect', () => {
+          const query = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
+          const headerLines: string[] = [`GET /websockify${query} HTTP/1.1`, `Host: 127.0.0.1:${status.port}`];
+          for (const [k, v] of Object.entries(req.headers)) {
+            if (!v) continue;
+            const lk = k.toLowerCase();
+            // 不向内部 websockify 透传控制台认证 Cookie / Authorization
+            if (lk === 'host' || lk === 'cookie' || lk === 'authorization') continue;
+            if (Array.isArray(v)) {
+              for (const item of v) headerLines.push(`${k}: ${item}`);
+            } else {
+              headerLines.push(`${k}: ${v}`);
+            }
+          }
+          headerLines.push('', '');
+          upstream.write(headerLines.join('\r\n'));
+          if (head && head.length > 0) {
+            upstream.write(head);
+          }
+          socket.pipe(upstream);
+          upstream.pipe(socket);
+        });
+        const cleanup = () => {
+          if (!socket.destroyed) socket.destroy();
+          if (!upstream.destroyed) upstream.destroy();
+        };
+        upstream.on('error', () => {
+          rejectSocket(502, 'Bad Gateway');
+          cleanup();
+        });
+        socket.on('error', cleanup);
+        upstream.on('close', cleanup);
+        socket.on('close', cleanup);
+      })
+      .catch(() => {
+        rejectSocket(502, 'Bad Gateway');
+      });
   });
 
   app.post<{ Body: { enabled?: boolean } }>('/api/agent/auto-login', async (req) => {

@@ -942,3 +942,213 @@ test('七鱼登录识别辅助函数与控制台 /api/agent/login、/api/agent/s
   assert.equal(shotRes.json().ok, true);
   assert.equal(shotRes.json().isLoginPage, true);
 });
+
+test('noVNC 安全隧道支持控制台鉴权、HTTP 静态代理、路径穿越拦截与 WebSocket 双向透传', async (t) => {
+  const http = await import('node:http');
+  const net = await import('node:net');
+
+  let receivedUpstreamUpgradeHeaders = '';
+  const mockVnc = http.createServer((req, res) => {
+    if (req.url?.startsWith('/vnc.html')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><body>mock-novnc-canvas</body></html>');
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  const openSockets = new Set<import('node:net').Socket>();
+  mockVnc.on('connection', (sock) => {
+    openSockets.add(sock);
+    sock.on('close', () => openSockets.delete(sock));
+  });
+  mockVnc.on('upgrade', (req, socket) => {
+    receivedUpstreamUpgradeHeaders = JSON.stringify(req.headers);
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
+    );
+    socket.on('data', (chunk) => {
+      socket.write(Buffer.concat([Buffer.from('echo:'), chunk]));
+    });
+  });
+
+  await new Promise<void>((resolve) => mockVnc.listen(0, '127.0.0.1', resolve));
+  const mockAddr = mockVnc.address();
+  assert.ok(mockAddr && typeof mockAddr === 'object');
+  const mockPort = mockAddr.port;
+  t.after(async () => {
+    for (const sock of openSockets) sock.destroy();
+    mockVnc.closeAllConnections?.();
+    await new Promise<void>((resolve) => mockVnc.close(() => resolve()));
+  });
+
+  const cfg = loadConfig();
+  cfg.console.authUsername = 'admin';
+  cfg.console.authPassword = 'VncProxySecret!2026';
+  cfg.console.allowRemote = true;
+  cfg.console.enableCaseDesk = false;
+  cfg.kb.vectorEnabled = false;
+  cfg.console.metricsFile = '';
+
+  let vncActive = false;
+  const makeStatus = () => ({
+    supported: true,
+    active: vncActive,
+    external: false,
+    display: ':99',
+    port: mockPort,
+    startedAt: vncActive ? Date.now() : 0,
+    autoStopAt: vncActive ? Date.now() + 900000 : 0,
+    urlPath: '/vnc/vnc.html?path=vnc/websockify&autoconnect=true&resize=scale',
+    detail: vncActive ? '运行中' : '未启动',
+  });
+
+  const runtime = new RpaRuntimeController(cfg, new InMemorySessionStore());
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1', {
+    getVncStatus: async () => makeStatus(),
+    startVncSession: async () => {
+      vncActive = true;
+      return { ok: true, status: makeStatus(), detail: 'ok' };
+    },
+    stopVncSession: async () => {
+      vncActive = false;
+      return { ok: true, status: makeStatus(), detail: 'stopped' };
+    },
+  });
+  t.after(async () => {
+    await app.close();
+  });
+
+  const consoleAddr = app.server.address();
+  assert.ok(consoleAddr && typeof consoleAddr === 'object');
+  const consolePort = consoleAddr.port;
+
+  // 1. 未登录访问 /vnc/* 必须拦截 401
+  const unauthHtml = await app.inject({ method: 'GET', url: '/vnc/vnc.html' });
+  assert.equal(unauthHtml.statusCode, 401);
+
+  // 2. 登录控制台获取 Cookie
+  const loginRes = await app.inject({
+    method: 'POST',
+    url: '/api/auth/login',
+    payload: { username: 'admin', password: 'VncProxySecret!2026' },
+  });
+  assert.equal(loginRes.statusCode, 200);
+  const rawSetCookie = loginRes.headers['set-cookie'];
+  const cookieHeader = Array.isArray(rawSetCookie)
+    ? rawSetCookie[0].split(';')[0]
+    : String(rawSetCookie || '').split(';')[0];
+  assert.ok(cookieHeader.includes('gp_console_session='));
+
+  // 3. 未启动时访问 /vnc/vnc.html 返回 503
+  const inactiveRes = await app.inject({
+    method: 'GET',
+    url: '/vnc/vnc.html',
+    headers: { cookie: cookieHeader },
+  });
+  assert.equal(inactiveRes.statusCode, 503);
+
+  // 4. 启动 noVNC 后代理静态页成功，路径穿越被拦截
+  const startRes = await app.inject({
+    method: 'POST',
+    url: '/api/agent/vnc/start',
+    headers: { cookie: cookieHeader },
+  });
+  assert.equal(startRes.statusCode, 200);
+  assert.equal(startRes.json().ok, true);
+
+  const okHtml = await app.inject({
+    method: 'GET',
+    url: '/vnc/vnc.html?path=vnc/websockify',
+    headers: { cookie: cookieHeader },
+  });
+  assert.equal(okHtml.statusCode, 200);
+  assert.ok(okHtml.body.includes('mock-novnc-canvas'));
+
+  const traversalRes = await app.inject({
+    method: 'GET',
+    url: '/vnc/..%2F..%2Fetc%2Fpasswd',
+    headers: { cookie: cookieHeader },
+  });
+  assert.equal(traversalRes.statusCode, 400);
+
+  // 5. 未鉴权 WebSocket Upgrade 必须返回 401
+  const unauthWs = await new Promise<string>((resolve, reject) => {
+    const s = net.connect(consolePort, '127.0.0.1', () => {
+      s.write(
+        'GET /vnc/websockify HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+      );
+    });
+    let buf = '';
+    const timer = setTimeout(() => {
+      s.destroy();
+      reject(new Error('unauthWs timeout: ' + buf));
+    }, 4000);
+    const done = () => {
+      clearTimeout(timer);
+      resolve(buf);
+    };
+    s.on('data', (c) => {
+      buf += c.toString('utf8');
+      if (buf.includes('\r\n\r\n')) {
+        s.destroy();
+        done();
+      }
+    });
+    s.on('close', done);
+    s.on('error', (err) => {
+      clearTimeout(timer);
+      if (buf) resolve(buf);
+      else reject(err);
+    });
+  });
+  assert.ok(unauthWs.startsWith('HTTP/1.1 401'));
+
+  // 6. 已鉴权 WebSocket Upgrade 透传成功，且剥离控制台 Cookie
+  const wsResult = await new Promise<string>((resolve, reject) => {
+    const s = net.connect(consolePort, '127.0.0.1', () => {
+      s.write(
+        `GET /vnc/websockify HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: ${cookieHeader}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+      );
+    });
+    let buf = '';
+    let sentPing = false;
+    const timer = setTimeout(() => {
+      s.destroy();
+      reject(new Error('wsResult timeout: ' + buf));
+    }, 4000);
+    s.on('data', (c) => {
+      buf += c.toString('utf8');
+      if (!sentPing && buf.includes('101 Switching Protocols')) {
+        sentPing = true;
+        s.write('rfb-hello');
+      }
+      if (buf.includes('echo:rfb-hello')) {
+        clearTimeout(timer);
+        s.destroy();
+        resolve(buf);
+      }
+    });
+    s.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+  assert.ok(wsResult.includes('101 Switching Protocols'));
+  assert.ok(wsResult.includes('echo:rfb-hello'));
+  assert.ok(!receivedUpstreamUpgradeHeaders.includes('gp_console_session'));
+
+  // 7. 关闭后 /vnc/vnc.html 恢复 503
+  const stopRes = await app.inject({
+    method: 'POST',
+    url: '/api/agent/vnc/stop',
+    headers: { cookie: cookieHeader },
+  });
+  assert.equal(stopRes.statusCode, 200);
+  const afterStop = await app.inject({
+    method: 'GET',
+    url: '/vnc/vnc.html',
+    headers: { cookie: cookieHeader },
+  });
+  assert.equal(afterStop.statusCode, 503);
+});

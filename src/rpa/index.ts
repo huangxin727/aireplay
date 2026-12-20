@@ -77,6 +77,9 @@ async function main() {
     setAgentOnline: (online) => rpa.setAgentOnlineState(online),
     loginQiyu: (input) => rpa.loginQiyuWithCredentials(input),
     captureScreenshot: () => rpa.captureWorkbenchScreenshot(),
+    getVncStatus: () => rpa.getVncSessionStatus(),
+    startVncSession: () => rpa.startVncLoginSession(),
+    stopVncSession: () => rpa.stopVncLoginSession(),
     logoutQiyuAgent: () => rpa.logoutQiyuAgent(),
     onAutoLoginChanged: (enabled) => {
       if (enabled) rpa.resetAutoLoginCooldown();

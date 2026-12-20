@@ -1590,17 +1590,26 @@
     </div>
   </div>
 
-  <!-- 云端七鱼登录与画面诊断弹窗 -->
+  <!-- 云端七鱼登录与画面诊断 / noVNC 安全通道弹窗 -->
   <div id="qiyuLoginModal" class="modal-mask" onclick="if(event.target===this) closeQiyuLoginModal()">
-    <div class="modal-box" style="max-width:680px">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
-        <h3 style="margin:0">登录云端七鱼坐席 / 查看当前画面</h3>
-        <button id="btnRefreshQiyuShot" class="xs" type="button" onclick="refreshQiyuScreenshot()">刷新画面</button>
+    <div id="qiyuLoginModalBox" class="modal-box" style="max-width:720px;max-height:92vh;overflow-y:auto">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+        <h3 style="margin:0">登录云端七鱼坐席 / noVNC 远程验证</h3>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button id="btnStartVnc" class="soft-primary xs" type="button" onclick="startQiyuVnc()">启动 noVNC 远程验证</button>
+          <a id="linkOpenVncTab" href="/vnc/vnc.html?path=vnc/websockify&autoconnect=true&resize=scale" target="_blank" rel="noopener" style="display:none;text-decoration:none"><button class="xs" type="button">新窗口全屏打开 ↗</button></a>
+          <button id="btnStopVnc" class="danger xs" type="button" style="display:none" onclick="stopQiyuVnc()">完成验证 · 关闭画布省内存</button>
+          <button id="btnRefreshQiyuShot" class="xs" type="button" onclick="refreshQiyuScreenshot()">刷新画面</button>
+        </div>
+      </div>
+      <div id="qiyuVncBanner" style="display:none;font-size:12px;padding:8px 10px;border-radius:8px;margin-bottom:8px;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe"></div>
+      <div id="qiyuVncWrap" style="display:none;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#0f172a;height:480px;margin-bottom:12px">
+        <iframe id="qiyuVncFrame" title="云端七鱼 noVNC 远程验证画布" style="width:100%;height:100%;border:0"></iframe>
       </div>
       <div id="qiyuShotMeta" style="font-size:12px;color:var(--muted);margin-bottom:8px">正在读取云端浏览器画面...</div>
       <div id="qiyuShotWrap" style="border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#f8fafc;min-height:140px;max-height:300px;display:flex;align-items:center;justify-content:center;margin-bottom:12px">
         <img id="qiyuShotImg" alt="云端七鱼实时画面" style="display:none;max-width:100%;max-height:300px;object-fit:contain" />
-        <span id="qiyuShotPlaceholder" style="font-size:12.5px;color:var(--muted)">点击「刷新画面」可查看当前七鱼页面（支持查看登录报错、验证码或二维码）</span>
+        <span id="qiyuShotPlaceholder" style="font-size:12.5px;color:var(--muted)">点击「刷新画面」查看当前状态；如遇易盾人机验证/滑块/扫码，点击右上角「启动 noVNC 远程验证」即可直接交互操作</span>
       </div>
       <div id="qiyuLoginStatusMsg" style="display:none;font-size:12.5px;padding:8px 10px;border-radius:8px;margin-bottom:10px;background:var(--primary-soft);color:var(--ink)"></div>
       <div class="form-field">
@@ -2832,6 +2841,130 @@
         await refresh();
       }
     }
+    let qiyuVncActive = false;
+    function applyQiyuVncUi(status, loadIframe) {
+      qiyuVncActive = Boolean(status && status.active);
+      const box = document.getElementById('qiyuLoginModalBox');
+      const startBtn = document.getElementById('btnStartVnc');
+      const stopBtn = document.getElementById('btnStopVnc');
+      const openLink = document.getElementById('linkOpenVncTab');
+      const banner = document.getElementById('qiyuVncBanner');
+      const vncWrap = document.getElementById('qiyuVncWrap');
+      const vncFrame = document.getElementById('qiyuVncFrame');
+      const shotWrap = document.getElementById('qiyuShotWrap');
+      const shotMeta = document.getElementById('qiyuShotMeta');
+      const vncUrl = (status && status.urlPath) || '/vnc/vnc.html?path=vnc/websockify&autoconnect=true&resize=scale';
+
+      if (openLink) openLink.href = vncUrl;
+      if (qiyuVncActive) {
+        if (box) box.style.maxWidth = '960px';
+        if (startBtn) startBtn.style.display = 'none';
+        if (stopBtn) stopBtn.style.display = '';
+        if (openLink) openLink.style.display = '';
+        if (banner) {
+          const until = status && status.autoStopAt ? ' · 预计 ' + new Date(status.autoStopAt).toLocaleTimeString('zh-CN', { hour12: false }) + ' 自动回收' : '';
+          banner.textContent = 'noVNC 安全隧道已开启（复用控制台登录鉴权，不暴露 6080 公网端口' + until + '）。请直接在下方画面点击完成验证并登录，完成后点右上角「完成验证 · 关闭画布省内存」。';
+          banner.style.display = 'block';
+        }
+        if (vncWrap) vncWrap.style.display = 'block';
+        if (shotWrap) shotWrap.style.display = 'none';
+        if (shotMeta) shotMeta.style.display = 'none';
+        if (loadIframe && vncFrame) {
+          vncFrame.src = vncUrl + '&_t=' + Date.now();
+        }
+      } else {
+        if (box) box.style.maxWidth = '720px';
+        if (startBtn) {
+          startBtn.style.display = '';
+          startBtn.disabled = status && status.supported === false;
+          startBtn.title = (status && status.supported === false) ? (status.detail || '本地非 Linux 环境无需 noVNC') : '按需启动云端可视化桌面并经控制台安全通道直连';
+        }
+        if (stopBtn) stopBtn.style.display = 'none';
+        if (openLink) openLink.style.display = 'none';
+        if (banner) banner.style.display = 'none';
+        if (vncWrap) vncWrap.style.display = 'none';
+        if (vncFrame) vncFrame.src = 'about:blank';
+        if (shotWrap) shotWrap.style.display = 'flex';
+        if (shotMeta) shotMeta.style.display = '';
+      }
+    }
+    async function syncQiyuVncStatus(loadIframeIfActive) {
+      try {
+        const res = await fetch('/api/agent/vnc/status');
+        const data = await res.json();
+        if (res.ok && data.ok && data.status) {
+          applyQiyuVncUi(data.status, loadIframeIfActive);
+          return data.status;
+        }
+      } catch {}
+      return null;
+    }
+    async function startQiyuVnc() {
+      const startBtn = document.getElementById('btnStartVnc');
+      const msgEl = document.getElementById('qiyuLoginStatusMsg');
+      if (startBtn) {
+        startBtn.disabled = true;
+        startBtn.textContent = '正在启动画布(约5秒)...';
+      }
+      msgEl.style.display = 'block';
+      msgEl.style.background = 'var(--primary-soft)';
+      msgEl.style.color = 'var(--ink)';
+      msgEl.textContent = '正在云端拉起轻量 noVNC 安全通道并将七鱼浏览器切为可视化模式，请稍候 3~6 秒...';
+      try {
+        const res = await fetch('/api/agent/vnc/start', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          msgEl.style.background = '#fef2f2';
+          msgEl.style.color = '#b91c1c';
+          msgEl.textContent = data.error || '启动 noVNC 远程验证失败';
+          showToast(data.error || '启动 noVNC 失败', true);
+          return;
+        }
+        msgEl.style.background = '#ecfdf3';
+        msgEl.style.color = '#067647';
+        msgEl.textContent = data.detail || 'noVNC 安全通道已就绪';
+        applyQiyuVncUi(data.status, true);
+        showToast('noVNC 安全隧道已连接，请直接点击画面完成验证');
+      } catch (e) {
+        msgEl.style.background = '#fef2f2';
+        msgEl.style.color = '#b91c1c';
+        msgEl.textContent = '启动请求异常：' + (e && e.message ? e.message : String(e));
+      } finally {
+        if (startBtn) {
+          startBtn.disabled = false;
+          startBtn.textContent = '启动 noVNC 远程验证';
+        }
+      }
+    }
+    async function stopQiyuVnc() {
+      const stopBtn = document.getElementById('btnStopVnc');
+      const msgEl = document.getElementById('qiyuLoginStatusMsg');
+      if (stopBtn) {
+        stopBtn.disabled = true;
+        stopBtn.textContent = '正在关闭并切回低内存...';
+      }
+      try {
+        const res = await fetch('/api/agent/vnc/stop', { method: 'POST' });
+        const data = await res.json();
+        applyQiyuVncUi(data.status || { active: false, supported: true }, false);
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '关闭画布失败', true);
+        } else {
+          msgEl.style.display = 'block';
+          msgEl.style.background = '#ecfdf3';
+          msgEl.style.color = '#067647';
+          msgEl.textContent = data.detail || '已关闭远程验证画布并切回低内存无头模式';
+          showToast(data.detail || '已关闭远程验证画布');
+        }
+        await refresh();
+        await refreshQiyuScreenshot();
+      } finally {
+        if (stopBtn) {
+          stopBtn.disabled = false;
+          stopBtn.textContent = '完成验证 · 关闭画布省内存';
+        }
+      }
+    }
     function openQiyuLoginModal(hint) {
       const modal = document.getElementById('qiyuLoginModal');
       const msgEl = document.getElementById('qiyuLoginStatusMsg');
@@ -2844,12 +2977,16 @@
         msgEl.style.display = 'none';
       }
       modal.classList.add('open');
-      refreshQiyuScreenshot();
+      syncQiyuVncStatus(true).then((st) => {
+        if (!st || !st.active) refreshQiyuScreenshot();
+      });
     }
     function closeQiyuLoginModal() {
       document.getElementById('qiyuLoginModal').classList.remove('open');
       const pwdEl = document.getElementById('qiyuLoginPass');
       if (pwdEl) pwdEl.value = '';
+      const vncFrame = document.getElementById('qiyuVncFrame');
+      if (vncFrame) vncFrame.src = 'about:blank';
     }
     async function refreshQiyuScreenshot() {
       const metaEl = document.getElementById('qiyuShotMeta');

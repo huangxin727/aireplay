@@ -12,6 +12,7 @@ import type { PendingTopic, SessionStore } from '../store/memoryStore.js';
 import type { RpaRuntimeController } from './runtimeState.js';
 import { classifyResolutionFeedback } from './resolutionTracker.js';
 import { DEFAULT_QIYU_SELECTORS, type QiyuWorkbenchSelectors } from './selectors.js';
+import { VncManager, type VncStatus } from './vncManager.js';
 
 export interface WorkbenchRpaDeps {
   config: AppConfig;
@@ -97,14 +98,48 @@ export class QiyuWorkbenchRpa {
   private lastLlmHealthCheckAt = 0;
   private consecutiveLlmFailures = 0;
   private onlineConfirmed = false;
+  private readonly initialHeadless: boolean;
+  private readonly vncManager: VncManager;
+  private relaunching = false;
+  private vncManualSessionActive = false;
 
   constructor(private readonly deps: WorkbenchRpaDeps) {
     this.selectors = deps.selectors ?? DEFAULT_QIYU_SELECTORS;
+    this.initialHeadless = deps.config?.rpa?.headless ?? true;
+    this.vncManager = new VncManager({
+      onLog: (level, message) => this.deps.runtime?.addLog(level, message),
+      onAutoTimeout: async () => {
+        await this.stopVncLoginSession();
+      },
+    });
   }
 
   async start(): Promise<void> {
+    await this.launchBrowserContext(this.deps.config.rpa.headless);
+
+    const startModeLabel: Record<string, string> = {
+      auto: '全自动发送',
+      dry_run: '仅填草稿（演练）',
+      paused: '已暂停监听',
+    };
+    this.deps.runtime.addLog('info', `已打开工作台地址: ${this.deps.config.rpa.workbenchUrl}`);
+    this.deps.runtime.addLog(
+      'info',
+      `当前模式: ${startModeLabel[this.deps.runtime.getMode()] ?? this.deps.runtime.getMode()}`,
+    );
+
+    this.running = true;
+    await this.pollLoop();
+  }
+
+  private async launchBrowserContext(headless: boolean, display?: string): Promise<void> {
     const { rpa } = this.deps.config;
     const profileDir = path.resolve(process.cwd(), rpa.userDataDir);
+
+    // 清理可能残留的 Chromium 锁文件（热切换无头/有头模式时避免无法复用登录态目录）
+    for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+      await fs.unlink(path.join(profileDir, lockName)).catch(() => {});
+    }
 
     // 确保持久化配置中的 Chromium 首选语言始终为简体中文（避免旧 profile 残留 en-US 导致七鱼显示英文界面）
     try {
@@ -125,13 +160,18 @@ export class QiyuWorkbenchRpa {
       // 首次启动尚无 Preferences 文件时忽略
     }
 
+    if (display) {
+      process.env.DISPLAY = display;
+    }
+
+    this.deps.config.rpa.headless = headless;
     this.deps.runtime.addLog(
       'info',
-      `正在启动浏览器 (channel=${rpa.browserChannel || 'chromium'}, headless=${rpa.headless}, lowMem=${rpa.lowMemory}, profile=${profileDir})...`,
+      `正在启动浏览器 (channel=${rpa.browserChannel || 'chromium'}, headless=${headless}, lowMem=${rpa.lowMemory}, profile=${profileDir})...`,
     );
 
     const args = ['--no-proxy-server', '--lang=zh-CN'];
-    if (!rpa.headless) {
+    if (!headless) {
       args.push('--start-maximized');
       if (process.platform === 'linux') {
         args.push(`--window-size=${rpa.viewportWidth},${rpa.viewportHeight}`, '--window-position=0,0');
@@ -156,13 +196,13 @@ export class QiyuWorkbenchRpa {
     }
 
     const launchOptions: Parameters<typeof chromium.launchPersistentContext>[1] = {
-      headless: rpa.headless,
+      headless,
       locale: 'zh-CN',
       timezoneId: 'Asia/Shanghai',
       extraHTTPHeaders: {
         'Accept-Language': 'zh-CN,zh;q=0.9',
       },
-      viewport: rpa.headless ? { width: rpa.viewportWidth, height: rpa.viewportHeight } : null,
+      viewport: headless ? { width: rpa.viewportWidth, height: rpa.viewportHeight } : null,
       // 强制直连七鱼，不走本机系统代理（避免国内七鱼页面/图片走代理变慢或 ERR_EMPTY_RESPONSE）
       args,
     };
@@ -186,7 +226,6 @@ export class QiyuWorkbenchRpa {
     }
 
     // 强制覆盖页面内 navigator.language / navigator.languages 为 zh-CN
-    // （Linux 容器无中文 OS locale 时，SPA 前端读到的 navigator.language 仍可能是 en-US，导致七鱼显示英文版）
     await this.context.addInitScript(() => {
       try {
         Object.defineProperty(navigator, 'language', { get: () => 'zh-CN', configurable: true });
@@ -196,9 +235,13 @@ export class QiyuWorkbenchRpa {
       }
     });
 
-    this.deps.runtime.updateBrowserStatus(true, `运行中 (${rpa.headless ? '无头' : '有头'})`);
-    this.context.on('close', () => {
-      if (this.running) {
+    this.deps.runtime.updateBrowserStatus(
+      true,
+      headless ? '运行中 (无头)' : this.vncManualSessionActive ? '运行中 (远程验证画布)' : '运行中 (有头)',
+    );
+    const activeContext = this.context;
+    activeContext.on('close', () => {
+      if (this.running && !this.relaunching && this.context === activeContext) {
         this.deps.runtime.updateBrowserStatus(false, '浏览器实例已关闭或意外断开');
       }
     });
@@ -222,29 +265,35 @@ export class QiyuWorkbenchRpa {
     if (gotoErr) {
       throw gotoErr;
     }
+  }
 
-    const startModeLabel: Record<string, string> = {
-      auto: '全自动发送',
-      dry_run: '仅填草稿（演练）',
-      paused: '已暂停监听',
-    };
-    this.deps.runtime.addLog('info', `已打开工作台地址: ${rpa.workbenchUrl}`);
-    this.deps.runtime.addLog(
-      'info',
-      `当前模式: ${startModeLabel[this.deps.runtime.getMode()] ?? this.deps.runtime.getMode()}`,
-    );
-
-    this.running = true;
-    await this.pollLoop();
+  private async relaunchBrowser(headless: boolean, display?: string): Promise<void> {
+    this.relaunching = true;
+    try {
+      if (this.context) {
+        await this.context.close().catch(() => {});
+        this.context = undefined;
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      this.attachedChatUrl = undefined;
+      this.attachedChatAt = 0;
+      this.sidebarInitialized = false;
+      this.sidebarRowSnapshots.clear();
+      await this.launchBrowserContext(headless, display);
+    } finally {
+      this.relaunching = false;
+    }
   }
 
   async stop(): Promise<void> {
     this.running = false;
+    this.vncManualSessionActive = false;
     this.deps.runtime.updateBrowserStatus(false, '已手动停止');
     if (this.context) {
       await this.context.close();
       this.context = undefined;
     }
+    await this.vncManager.stop().catch(() => {});
   }
 
   private resolveWorkbenchPage(): Page | undefined {
@@ -352,7 +401,11 @@ export class QiyuWorkbenchRpa {
           pn = page.url().toLowerCase();
         }
         const isChat = pn.includes('/chat') && !pn.includes('/login');
-        if (!isChat && this.deps.config.rpa.autoLogin) {
+        if (isChat && this.vncManualSessionActive) {
+          this.vncManualSessionActive = false;
+          this.resetAutoLoginCooldown();
+        }
+        if (!isChat && this.deps.config.rpa.autoLogin && !this.vncManualSessionActive) {
           this.processingLock = true;
           try {
             await this.tryAutoLoginAndEnterChat(page);
@@ -2400,6 +2453,112 @@ export class QiyuWorkbenchRpa {
       status: loginRes.status,
       detail: loginRes.detail,
     };
+  }
+
+  /**
+   * 查询云端 noVNC 远程验证画布运行状态。
+   */
+  async getVncSessionStatus(): Promise<VncStatus> {
+    return this.vncManager.getStatus();
+  }
+
+  /**
+   * 控制台一键启动 noVNC 远程验证画布：
+   * 按需拉起容器内 Xvfb + x11vnc + noVNC，并将 Playwright 浏览器热切换为可见桌面模式，
+   * 让人工直接在已鉴权的控制台画布中亲自完成易盾安全验证或扫码登录。
+   */
+  async startVncLoginSession(): Promise<{
+    ok: boolean;
+    status: VncStatus;
+    detail?: string;
+    error?: string;
+  }> {
+    const started = await this.vncManager.start();
+    if (!started.ok) {
+      return { ok: false, status: started.status, error: started.error ?? '启动远程验证画布失败' };
+    }
+
+    for (let i = 0; i < 30 && this.processingLock; i += 1) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (this.processingLock) {
+      return { ok: false, status: started.status, error: '工作台正忙，请 3 秒后重试' };
+    }
+
+    this.processingLock = true;
+    try {
+      this.vncManualSessionActive = true;
+      const needSwitchHeaded =
+        this.deps.config.rpa.headless || process.env.DISPLAY !== this.vncManager.getDisplay() || !this.context;
+      if (needSwitchHeaded) {
+        this.deps.runtime.addLog('info', '正在将云端七鱼浏览器切换为可视化模式以供 noVNC 人工验证...');
+        await this.relaunchBrowser(false, this.vncManager.getDisplay());
+      } else {
+        this.deps.runtime.updateBrowserStatus(true, '运行中 (远程验证画布)');
+      }
+      const status = await this.vncManager.getStatus();
+      return {
+        ok: true,
+        status,
+        detail: 'noVNC 远程验证画布已就绪，请直接在下方画布中完成安全验证并登录',
+      };
+    } catch (err) {
+      this.vncManualSessionActive = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.deps.runtime.addLog('error', `切换可视化浏览器失败: ${msg}`);
+      // 尽力恢复原无头浏览器，避免服务不可用
+      if (!this.context) {
+        await this.relaunchBrowser(this.initialHeadless).catch(() => {});
+      }
+      return { ok: false, status: await this.vncManager.getStatus(), error: `切换可视化浏览器失败: ${msg}` };
+    } finally {
+      this.processingLock = false;
+    }
+  }
+
+  /**
+   * 人工验证完成后关闭 noVNC 画布：
+   * 保留 .rpa-profile 中刚刚登录成功的 Cookie，自动热切回无头低内存模式并回收 Xvfb/x11vnc/websockify 内存。
+   */
+  async stopVncLoginSession(): Promise<{
+    ok: boolean;
+    status: VncStatus;
+    detail?: string;
+    error?: string;
+  }> {
+    for (let i = 0; i < 30 && this.processingLock; i += 1) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (this.processingLock) {
+      return { ok: false, status: await this.vncManager.getStatus(), error: '工作台正忙，请 3 秒后重试' };
+    }
+
+    this.processingLock = true;
+    try {
+      this.vncManualSessionActive = false;
+      this.resetAutoLoginCooldown();
+      const beforeStatus = await this.vncManager.getStatus();
+      if (this.initialHeadless && !beforeStatus.external) {
+        this.deps.runtime.addLog('info', '正在将云端七鱼浏览器切回无头低内存模式（保留登录态 Cookie）...');
+        await this.relaunchBrowser(true);
+      } else {
+        this.deps.runtime.updateBrowserStatus(true, this.deps.config.rpa.headless ? '运行中 (无头)' : '运行中 (有头)');
+      }
+      const stopped = await this.vncManager.stop();
+      return {
+        ok: true,
+        status: stopped.status,
+        detail: stopped.status.external
+          ? '已退出控制台画布视图（当前容器由 ENABLE_VNC_LOGIN=true 启动，如需彻底关闭请改为 false 重启）'
+          : '已关闭远程验证画布并切回低内存无头模式，七鱼登录态已保留',
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.deps.runtime.addLog('error', `关闭远程验证画布异常: ${msg}`);
+      return { ok: false, status: await this.vncManager.getStatus(), error: msg };
+    } finally {
+      this.processingLock = false;
+    }
   }
 
   /**
