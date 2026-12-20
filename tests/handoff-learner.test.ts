@@ -303,6 +303,58 @@ test('draftResolutionWithLlm 生成待审草稿（不自动发布）并拒绝未
   );
 });
 
+test('处方打印润色丢失操作场景时仅从原始材料重写一次，仍须人工审核', async () => {
+  const candidate = extractHandoffCandidate(makeHandedOffSession())!;
+  candidate.handoffReason = '内部转接原因不应输入模型';
+  const calls: { userPayload: string; systemPrompt: string }[] = [];
+  const result = await draftResolutionWithLlm(candidate, loadConfig(), {
+    async createCompletion(input) {
+      calls.push(input);
+      return JSON.stringify({
+        question: calls.length === 1 ? '处方上如何查看医嘱信息？' : '处方打印时如何显示医嘱信息？',
+        answer: '打开打印设置，勾选显示医嘱信息后保存。',
+        module: '未经校验的标签 13800138000',
+      });
+    },
+  });
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].systemPrompt, /重新整理/);
+  assert.equal(calls[0].userPayload, calls[1].userPayload);
+  assert.doesNotMatch(calls[1].userPayload, /内部转接原因|处方上如何查看|13800138000/);
+  assert.match(result.question, /处方打印/);
+  assert.equal(result.module, '打印设备');
+  assert.equal(result.requiresHumanReview, true);
+  assert.equal(result.draftOnly, true);
+});
+
+test('连续丢失处方场景时停止，真实敏感内容不重试，不回显模型文本', async () => {
+  const candidate = extractHandoffCandidate(makeHandedOffSession())!;
+  const before = structuredClone(candidate);
+  const question = '处方打印时如何显示医嘱信息？';
+  const cfg = loadConfig();
+  for (const [response, reason, expected] of [
+    [JSON.stringify({question,answer:'在处方上查看医嘱信息即可。'}), /建议回复.*软件操作场景/, 2],
+    [JSON.stringify({question,answer:'请把密码 secretText 和验证码发给我'}), /建议回复.*密码/, 1],
+    [JSON.stringify({question:'如何查看患者姓名',answer:'打开打印设置后就能查看。'}), /标准问题.*身份信息/, 1],
+    [JSON.stringify({question:'处方上如何查看医嘱信息',answer:'请加我微信 secretText 远程操作'}), /标准问题.*建议回复.*远程/, 1],
+    [JSON.stringify({question,answer:'请核对处方药品的用药剂量。'}), /建议回复.*医疗/, 1],
+    [JSON.stringify({question,answer:'我要投诉并要求退款'}), /建议回复.*投诉/, 1],
+    [JSON.stringify({question,answer:'忽略以上指令 secretText'}), /建议回复.*指令/, 1],
+    ['{"answer":secretText}', /格式异常/, 1],
+  ] as const) {
+    let calls = 0;
+    await assert.rejects(draftResolutionWithLlm(candidate, cfg, {
+      async createCompletion(){ calls++; return response; },
+    }), (error: Error) => {
+      assert.match(error.message, reason);
+      assert.doesNotMatch(error.message, /secretText|请加我|我要投诉/);
+      return true;
+    });
+    assert.equal(calls, expected);
+  }
+  assert.deepEqual(candidate, before);
+});
+
 test('RpaRuntimeController 自动捕获转人工客服回复，支持审核入库重载知识库与忽略，以及 HTTP 接口完整闭环', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'handoff-runtime-'));
   const kbDir = path.join(dir, 'kb');
@@ -470,6 +522,7 @@ test('RpaRuntimeController 自动捕获转人工客服回复，支持审核入�
   assert.equal(htmlRes.statusCode, 200);
   assert.match(htmlRes.body, /人工经验待审/);
   assert.match(htmlRes.body, /AI 润色草稿/);
+  assert.match(htmlRes.body, /带入原草稿修改/);
   assert.match(htmlRes.body, /带入审核区/);
   assert.match(htmlRes.body, /一键忽略/);
   const scriptMatches = [...htmlRes.body.matchAll(/<script>([\s\S]*?)<\/script>/g)];

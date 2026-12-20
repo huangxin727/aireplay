@@ -894,17 +894,32 @@ function render(){
     if(v.workflowId)add(actions,'button','核对流程 · '+v.workflowId).onclick=()=>showOperation(v.workflowId);
     if(unresolved)add(card,'p','客户反馈此方案未解决问题，请核对正式资料并改写后再入库。','error');
     const btnPolish=add(actions,'button','AI 润色草稿');
+    const btnReview=add(actions,'button','带入审核区');
+    btnReview.onclick=()=>editFromHandoff(v);
+    const polishStatus=add(card,'div','','replay-box');
+    polishStatus.setAttribute('role','status');
+    polishStatus.style.display='none';
     btnPolish.disabled=unresolved;
     btnPolish.onclick=async()=>{
-     btnPolish.disabled=true;btnPolish.textContent='润色中…';$('msg').textContent='正在调用配置模型生成待审草稿…';
+     btnPolish.disabled=true;btnReview.disabled=true;btnDismiss.disabled=true;btnPolish.textContent='润色中…';
+     polishStatus.style.display='block';
+     polishStatus.textContent='正在整理人工回复并检查草稿…';
      try{
       await api('handoff-learning/polish',{id:v.id});
-      $('msg').textContent='AI 润色草稿已更新（仅作待审草稿，未自动发布），请点击「带入审核区」人工复核确认。';
-      await refresh();
-     }catch(e){$('msg').textContent=e.message;alert(e.message)}
-     finally{btnPolish.disabled=false;btnPolish.textContent='AI 润色草稿'}
+     }catch(e){
+      polishStatus.replaceChildren();
+      add(polishStatus,'strong',e.message,'error');
+      add(polishStatus,'div','可将原草稿带入审核区核对和修改。确认前不会入库。');
+      btnReview.disabled=false;btnDismiss.disabled=false;btnReview.textContent='带入原草稿修改';
+      btnPolish.disabled=false;btnPolish.textContent='AI 润色草稿';
+      return;
+     }
+     btnPolish.textContent='已润色';
+     polishStatus.textContent='草稿已更新，正在刷新列表…';
+     $('msg').textContent='AI 润色草稿已更新，请点击「带入审核区」人工复核确认。';
+     await refresh();
+     if(polishStatus.isConnected)polishStatus.textContent='草稿已更新，列表刷新失败，请刷新页面后再审核。';
     };
-    add(actions,'button','带入审核区').onclick=()=>editFromHandoff(v);
     const btnDismiss=add(actions,'button','一键忽略');
     btnDismiss.onclick=async()=>{
      btnDismiss.disabled=true;

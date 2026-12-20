@@ -4,6 +4,7 @@ import path from 'node:path';
 import OpenAI from 'openai';
 import type { AppConfig } from '../config/env.js';
 import { evaluateMessageGuard } from '../ai/guard.js';
+import { isSoftwarePrescription } from '../ai/clinicIntent.js';
 import { classifyResolutionFeedback, confirmsThenSwitches, questionAfterConfirmation, type ResolutionFeedbackKind } from '../ai/resolutionFeedback.js';
 import { switchesTask } from '../ai/conversation.js';
 import { learnedPrintChoice } from '../ai/intentClarification.js';
@@ -220,10 +221,30 @@ function meaningfulContentLength(text: string): number {
     .replace(/[\s，,。！!？?、；;：:·\-~～()（）【】[\]'"“”‘’]/g, '').length;
 }
 
-function isSafeForLearning(raw: string, sanitized: string, isQuestion: boolean): boolean {
-  if (!sanitized) return false;
-  if (PROMPT_INJECTION_RE.test(raw) || PROMPT_INJECTION_RE.test(sanitized)) return false;
-  if (unsafe(sanitized)) return false;
+const learningHints = {
+  empty: '缺少有效内容，请核对原始问答',
+  instruction: '含指令或代码标记，请只保留软件操作说明',
+  credential: '涉及账号、密码或验证码，请勿收集或填写登录凭据',
+  contact: '涉及联系方式、链接或远程协助，请仅保留通用操作步骤',
+  personal: '涉及个人或机构身份信息，请删除具体身份和编号',
+  medical: '涉及医疗或用药内容，请人工核实，勿写入诊疗建议',
+  prescription: '处方相关表述缺少明确的软件操作场景，请核实原问中的页面和操作',
+  escalation: '涉及转人工、投诉或争议处理，请人工核实是否适合入库',
+  restricted: '涉及隐私或受限内容，请核对编号、机构及设备信息',
+};
+type LearningIssue = keyof typeof learningHints;
+
+function learningIssue(raw: string, sanitized: string, isQuestion: boolean): LearningIssue | undefined {
+  if (!sanitized) return 'empty';
+  if (PROMPT_INJECTION_RE.test(raw) || PROMPT_INJECTION_RE.test(sanitized)) return 'instruction';
+  const compact = sanitized.normalize('NFKC').replace(/[\s\u200b-\u200f\-()]/g, '');
+  if (unsafe(sanitized)) {
+    if (/密码|口令|[账帐]号|验证码/.test(compact)) return 'credential';
+    if (/手机号|电话|微信|加我|远程|向日葵|设备码|联系我|QQ|二维码|https?:|www\.|@/i.test(compact)) return 'contact';
+    if (/身份证|患者名|名字叫|地址|出生|住址|病人叫|姓名/.test(compact)) return 'personal';
+    if (/患儿|诊断|病情|症状|用药|过敏|剂量|服用|毫克/.test(compact)) return 'medical';
+    return 'restricted';
+  }
 
   const checkText =
     !isQuestion && /接诊|病[例历]|问诊|处方/.test(sanitized)
@@ -233,8 +254,17 @@ function isSafeForLearning(raw: string, sanitized: string, isQuestion: boolean):
         )
       : sanitized;
 
-  if (evaluateMessageGuard(checkText).shouldHandoff) return false;
-  return true;
+  if (!evaluateMessageGuard(checkText).shouldHandoff) return undefined;
+  if (/转人工|人工客服|找人工|真人客服|投诉|举报|工商|退款|索赔/.test(compact)) return 'escalation';
+  // Identify lost software context for a fresh draft only. Never accept the rejected text.
+  if (compact.includes('处方') && !evaluateMessageGuard(checkText.replaceAll('处方', '单据')).shouldHandoff) {
+    return 'prescription';
+  }
+  return 'medical';
+}
+
+function isSafeForLearning(raw: string, sanitized: string, isQuestion: boolean): boolean {
+  return !learningIssue(raw, sanitized, isQuestion);
 }
 
 function stripLeadingHandoffTrigger(text: string): string {
@@ -712,7 +742,12 @@ function parseJsonObjectLoose(raw: string): Record<string, unknown> {
   if (start === -1 || end === -1 || end <= start) {
     throw new Error('AI 润色未返回合法 JSON 对象');
   }
-  const parsed = JSON.parse(candidate.slice(start, end + 1)) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate.slice(start, end + 1));
+  } catch {
+    throw new Error('AI 润色返回格式异常，请重试或人工整理');
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('AI 润色返回结构异常');
   }
@@ -727,6 +762,8 @@ const POLISH_SYSTEM_PROMPT = [
   '1. 只输出 JSON 对象，包含字段：question（标准通用问句，4-120字）、answer（标准操作答复，10-400字）、module（所属模块）。',
   '2. 严禁编造人工回复中未提及的步骤、按钮、后台操作、价格承诺或用药建议。',
   '3. 去除口语寒暄、情绪词以及任何人名、诊所名、手机号、微信号、账号、密码、订单号或链接。',
+  '4. 保留原问中的软件页面与操作目的。涉及处方打印、保存等功能时，问句和答复都要写清原始操作，不得改写成诊疗或用药问题。',
+  '5. 不添加转人工、联系客户、远程协助等话术，不复制脱敏占位符。',
 ].join('\n');
 
 /**
@@ -749,21 +786,14 @@ export async function draftResolutionWithLlm(
     }
   }
 
-  const userPayload = JSON.stringify({
-    customerQuestion: candidate.customerQuestion,
-    handoffReason: candidate.handoffReason,
-    staffMessages: candidate.staffMessages,
-    currentModule: candidate.suggestedModule,
-  });
-
-  let rawText: string;
-  if (deps?.createCompletion) {
-    rawText = await deps.createCompletion({
-      model: model || 'mock-model',
-      systemPrompt: POLISH_SYSTEM_PROMPT,
-      userPayload,
-    });
-  } else {
+  const customerQuestion = redactSensitiveText(candidate.customerQuestion);
+  const staffMessages = candidate.staffMessages.map(redactSensitiveText);
+  // Session metadata (including transfer reasons) is not evidence for an operation.
+  const userPayload = JSON.stringify({ customerQuestion, staffMessages });
+  const generate = async (systemPrompt: string) => {
+    if (deps?.createCompletion) {
+      return deps.createCompletion({ model: model || 'mock-model', systemPrompt, userPayload });
+    }
     const client = new OpenAI({
       apiKey,
       baseURL: baseUrl,
@@ -781,40 +811,55 @@ export async function draftResolutionWithLlm(
       max_tokens: 700,
       response_format: { type: 'json_object' },
       messages: [
-        { role: 'system', content: POLISH_SYSTEM_PROMPT },
+        { role: 'system', content: systemPrompt },
         { role: 'user', content: userPayload },
       ],
       ...extra,
     });
-    rawText = completion.choices[0]?.message?.content?.trim() ?? '';
-  }
-
-  if (!rawText) {
-    throw new Error('AI 润色返回内容为空');
-  }
-
-  const parsed = parseJsonObjectLoose(rawText);
-  const rawQ = typeof parsed.question === 'string' ? parsed.question.trim() : '';
-  const rawA = typeof parsed.answer === 'string' ? parsed.answer.trim() : '';
-  const rawMod = typeof parsed.module === 'string' ? parsed.module.trim() : '';
-
-  const question = buildSuggestedQuestion(redactSensitiveText(rawQ || candidate.suggestedQuestion));
-  const answer = redactSensitiveText(rawA || candidate.suggestedAnswer).slice(0, 500);
-  const mod = (rawMod || inferSuggestedModule(question, answer)).slice(0, 40);
-
-  if (meaningfulContentLength(question) < 4 || meaningfulContentLength(answer) < 6) {
-    throw new Error('AI 润色草稿内容过短，请人工手动整理');
-  }
-  if (!isSafeForLearning(rawQ, question, true) || !isSafeForLearning(rawA, answer, false)) {
-    throw new Error('AI 润色草稿触发隐私或安全拦截，请人工手动编辑');
-  }
-
-  return {
-    question,
-    answer,
-    module: mod,
-    draftOnly: true,
-    requiresHumanReview: true,
-    model: model || 'configured-llm',
+    return completion.choices[0]?.message?.content?.trim() ?? '';
   };
+
+  for (let attempt = 0; ; attempt++) {
+    const systemPrompt = attempt === 0 ? POLISH_SYSTEM_PROMPT :
+      POLISH_SYSTEM_PROMPT + '\n请从原始材料重新整理。上次遗漏了软件操作场景，问句与答复须分别保留原文中的具体操作，不得补充未提及的内容。';
+    let rawText: string;
+    try {
+      rawText = await generate(systemPrompt);
+    } catch {
+      throw new Error('AI 润色请求失败，请检查模型服务后重试');
+    }
+    if (!rawText) throw new Error('AI 润色返回内容为空');
+    const parsed = parseJsonObjectLoose(rawText);
+    const rawQ = (typeof parsed.question === 'string' && parsed.question.trim()) || candidate.suggestedQuestion;
+    const rawA = (typeof parsed.answer === 'string' && parsed.answer.trim()) || candidate.suggestedAnswer;
+    const fullQuestion = redactSensitiveText(rawQ);
+    const fullAnswer = redactSensitiveText(rawA);
+    const question = buildSuggestedQuestion(fullQuestion);
+    const answer = fullAnswer.slice(0, 500);
+    const qIssue = learningIssue(rawQ, fullQuestion, true) || learningIssue(rawQ, question, true);
+    const aIssue = learningIssue(rawA, fullAnswer, false) || learningIssue(rawA, answer, false);
+    if (qIssue || aIssue) {
+      const issues = [qIssue, aIssue].filter(Boolean);
+      if (attempt === 0 && issues.every(issue => issue === 'prescription') &&
+          isSoftwarePrescription(customerQuestion) && isSafeForLearning(customerQuestion, customerQuestion, true) &&
+          staffMessages.every(text => isSafeForLearning(text, text, false))) {
+        continue;
+      }
+      const details = [
+        qIssue && '标准问题' + learningHints[qIssue],
+        aIssue && '建议回复' + learningHints[aIssue],
+      ].filter(Boolean).join('。');
+      throw new Error('AI 润色草稿触发隐私或安全拦截。' + details + '。');
+    }
+    if (meaningfulContentLength(question) < 4 || meaningfulContentLength(answer) < 6) {
+      throw new Error('AI 润色草稿内容过短，请人工手动整理');
+    }
+    // Never persist a free-form model label containing identifiers or arbitrary instructions.
+    const mod = MODULE_PATTERNS.find(([label]) => label === parsed.module)?.[0]
+      ?? inferSuggestedModule(question, answer);
+    return {
+      question, answer, module: mod,
+      draftOnly: true, requiresHumanReview: true, model: model || 'configured-llm',
+    };
+  }
 }
