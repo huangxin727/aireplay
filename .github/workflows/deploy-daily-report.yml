@@ -1,0 +1,60 @@
+name: Update existing daily report runner
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/report_runner.py'
+      - 'deploy/update_daily_runner.py'
+      - '.github/workflows/deploy-daily-report.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-report-production
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[deploy-daily-report]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test isolated report state and launcher update
+        run: python3 -B -m unittest discover -s tests -p 'test_report*.py' -v
+      - name: Back up and switch the launcher without running a report
+        env:
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_USER: ${{ secrets.ECS_USER || 'root' }}
+          ECS_PORT: ${{ secrets.ECS_PORT || '22' }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          ECS_PASSWORD: ${{ secrets.ECS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${ECS_HOST:?Missing ECS_HOST}"
+          # Pin the public host key already trusted by the deployment machine.
+          printf '%s\n' 'report-ecs ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC25c3x+YG7C3vW/1x3iKEHi+8WW23vCOFjNSxM3FGG4' > "$RUNNER_TEMP/report_hosts"
+          cmd=(ssh -o HostKeyAlias=report-ecs -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/report_hosts" -p "$ECS_PORT" -o ConnectTimeout=15)
+          if [[ -n "$ECS_SSH_KEY" ]]; then
+            printf '%s\n' "$ECS_SSH_KEY" > "$RUNNER_TEMP/report_key"
+            cmd+=(-o BatchMode=yes -o IdentitiesOnly=yes -i "$RUNNER_TEMP/report_key")
+          else
+            : "${ECS_PASSWORD:?Missing ECS credentials}"
+            command -v sshpass >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq sshpass)
+            export SSHPASS="$ECS_PASSWORD"
+            cmd=(sshpass -e "${cmd[@]}")
+          fi
+          unset ECS_SSH_KEY ECS_PASSWORD
+          tar -C deploy -czf - report_runner.py update_daily_runner.py |
+            "${cmd[@]}" "$ECS_USER@$ECS_HOST" 'set -eu
+              umask 077
+              stage=$(mktemp -d)
+              trap "rm -f -- $stage/report_runner.py $stage/update_daily_runner.py; rmdir -- $stage" EXIT
+              tar -xzf - -C "$stage" report_runner.py update_daily_runner.py
+              python3 -I -B "$stage/update_daily_runner.py"'
