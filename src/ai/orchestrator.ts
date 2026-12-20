@@ -9,7 +9,7 @@ import {matchFieldGuide,withFieldImages} from '../learning/fieldGuides.js';
 import {conversationRevision, correctedOrder, customerFacts, goalTerms, startsNewTask, switchesTask, taskSummary} from './conversation.js';
 import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQuestion.js';
 import { InMemorySessionStore, mergeDiagnosis, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
-import { interpretScreenshot, screenshotData } from './screenshot.js';
+import { buildContextualScreenshotFallback, interpretScreenshot, screenshotData } from './screenshot.js';
 import { exactQuestion, rankCandidates } from '../kb/rerank.js';
 import {afterTargetedQuestion,linkedPrompts,confirmsOldPrescription,isTargetedQuestion,prescriptionSaveQuestion,targetedQuestion} from './targetedQuestions.js';
 import {confirmedVisitRemoval,missingDetail,wasDetailQuestion} from './operationFollowUp.js';
@@ -547,6 +547,33 @@ export class ReplyOrchestrator {
           v,
           allowScreenshotHint: true,
           askedSlot: 'screenshot',
+        });
+      }
+      // 客户已发图但无明确报错弹窗、且文字较短/有指代词导致未命中知识库时：
+      // 先顺着客户原话与截图画面追问 1 句搞清真实意图（绝不重复索图）；确实处理不了再转接
+      const shortOrDeictic =
+        input.userText.trim().length > 0 &&
+        (input.userText.trim().length <= 18 ||
+          /这个|这里|这些|这块|这两个|怎么分开|怎么改|怎么调|怎么去掉|怎么弄|怎么设置|怎么办|怎么处理/.test(
+            input.userText,
+          ));
+      if (
+        !asked &&
+        Boolean(v) &&
+        !v?.errorText &&
+        shortOrDeictic &&
+        Boolean(replyGenerator.generateClarification) &&
+        canBenefitFromScreenshot(userText)
+      ) {
+        return clarifyAlongIntent({
+          fallbackQuestion: buildContextualScreenshotFallback(
+            v?.page && v.page !== '未知' ? v.page : '',
+            input.userText,
+          ),
+          fallbackReason: reason,
+          matchedHits,
+          v,
+          allowScreenshotHint: false,
         });
       }
       return handoff(reason, matchedHits, v);

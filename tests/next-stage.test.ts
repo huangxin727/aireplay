@@ -838,4 +838,31 @@ test('截图+口语短问（如处方打印预览+“这个怎么分开”）按
   assert.equal(r3.source, 'clarify');
   assert.ok(r3.replyText.includes('处方打印'));
   assert.ok(r3.replyText.includes('这个怎么分开'));
+
+  // 5. 视觉判定为 user_operation 且无报错弹窗 + 指代短问「这个怎么分开」：同样必须先按客户本意追问，不能直接冷转接
+  const userOpVision = { ...prescriptionVision, issueType: 'user_operation' as const };
+  const bot4 = new ReplyOrchestrator({
+    config,
+    store: new InMemorySessionStore(),
+    replyGenerator: {
+      async generateReply() { return '[NEED_HANDOFF]'; },
+      async generateClarification(inp) {
+        assert.equal(inp.userText, '这个怎么分开');
+        return {
+          action: 'clarify',
+          question: '老师您好，看您发的是处方打印预览~ 您是想把药品分开打印到不同处方上，还是把某几项字段分开显示呢？',
+        };
+      },
+    },
+    visionAnalyzer: { async analyze() { return userOpVision; } },
+  });
+  const r4 = await bot4.decide({
+    sessionId: 'split-4',
+    uid: 'u4',
+    userText: '这个怎么分开',
+    images: ['data:image/png;base64,AAAA'],
+  });
+  assert.equal(r4.action, 'reply');
+  assert.equal(r4.source, 'clarify');
+  assert.ok(r4.replyText.includes('分开'));
 });

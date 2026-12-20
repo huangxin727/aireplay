@@ -49,12 +49,27 @@ export function interpretScreenshot(text: string, vision: VisionAnalysis, count:
     };
   }
   if (count>1 && !vision.difference && !text.trim()) return unclear();
-  const vague = !text.trim() || isVagueUserQuery(text) || /^(这个|这里|这|咋回事|怎么回事|怎么办)[呢呀啊?？!！]*$/.test(text.trim());
+  const trimmedText = text.trim();
+  const deicticShort =
+    !errorText &&
+    trimmedText.length > 0 &&
+    trimmedText.length <= 16 &&
+    /^(?:请问|老师|您好|你好)?(?:这个|这里|这些|这两个|这几个|上面这个|下面这个|这块|这一块|这儿|这边)/.test(
+      trimmedText,
+    ) &&
+    !/(?:有效期|生产日期|进价|批号|追溯码|条形码|码上放心|药师帮|医保|盘点|报损|挂单|退费|退药|纸张|医嘱|删除|作废|审核|反审核|新建|建档|安装|登录|密码)/.test(
+      trimmedText,
+    );
+  const vague =
+    !trimmedText ||
+    isVagueUserQuery(text) ||
+    deicticShort ||
+    /^(这个|这里|这|咋回事|怎么回事|怎么办)[呢呀啊?？!！]*$/.test(trimmedText);
   if (vague && !errorText) {
     return {
       question: buildContextualScreenshotFallback(knownPage, text),
-      routingText: text,
-      needsIntentClarify: Boolean(knownPage || text.trim()),
+      routingText: [text, knownPage].filter(Boolean).join(' '),
+      needsIntentClarify: Boolean(knownPage || trimmedText),
     };
   }
   if (!knownPage && !errorText && !vision.summary) return unclear();
