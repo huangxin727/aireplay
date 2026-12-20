@@ -1279,3 +1279,78 @@ test('告警推送包含具体影响与处理指引、优雅停机不误报 brow
   runtime.updateBrowserStatus(false, '浏览器实例已关闭或意外断开');
   assert.equal(emitted, 1);
 });
+
+test('SQLite 数据库持久化转接记录与会话上下文，服务重启后完整恢复且支持标记已沉淀入库', async (t) => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sqlite-archive-test-'));
+  const dbPath = path.join(tmpDir, 'console-records.db');
+  t.after(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const makeCfg = () => {
+    const cfg = loadConfig();
+    cfg.console.stateFile = '';
+    cfg.console.metricsFile = '';
+    cfg.console.dbFile = dbPath;
+    cfg.console.authPassword = '';
+    cfg.console.allowRemote = false;
+    cfg.console.enableCaseDesk = false;
+    cfg.kb.vectorEnabled = false;
+    return cfg;
+  };
+
+  // 1. 首次启动：产生一条带视觉诊断与转接摘要的已转接会话 + 一条待人工会话
+  const rt1 = new RpaRuntimeController(makeCfg(), new InMemorySessionStore());
+  rt1.upsertSession('sess-tr-1', {
+    title: '济民诊所-光谱云诊',
+    lastVisitorText: '从码上放心导入没法导，这是什么原因',
+    diagnosis: '视觉诊断[采购入库 / 电脑]: 批发企业不允许调用医疗机构接口',
+    handoffReason: '医保与追溯码报错需核查',
+    handoffSummary: '【转人工原因】模块:医保与追溯码 | 报错:企业类型为批发企业不允许调用[码上放心-医疗机构]',
+  });
+  rt1.appendSessionMessage('sess-tr-1', '济民诊所-光谱云诊', {
+    role: 'visitor',
+    text: '从码上放心导入没法导，这是什么原因',
+    images: ['https://ysb08.qiyukf.com/mock-img.png', 'data:image/png;base64,AAA'],
+  });
+  rt1.markSessionTransferred('sess-tr-1', '光谱云诊/客服组', '济民诊所-光谱云诊');
+
+  rt1.setSessionTakeover('sess-hum-1', true, '需核对单据状态', '【转人工原因】模块:库存与采购');
+  rt1.closeArchive();
+
+  // 2. 模拟容器发版重启：全新 RpaRuntimeController 实例挂载同一 SQLite 文件
+  const store2 = new InMemorySessionStore();
+  const rt2 = new RpaRuntimeController(makeCfg(), store2);
+  t.after(() => {
+    rt2.closeArchive();
+  });
+
+  const restoredTr = rt2.getSessionDetail('sess-tr-1');
+  assert.ok(restoredTr, '重启后已转接会话必须从 SQLite 恢复');
+  assert.equal(restoredTr.status, 'transferred');
+  assert.equal(restoredTr.transferredTo, '光谱云诊/客服组');
+  assert.ok(restoredTr.handoffSummary?.includes('企业类型为批发企业'));
+  assert.ok(restoredTr.diagnosis?.includes('批发企业'));
+  assert.equal(restoredTr.messages.length, 2);
+  // 验证大体积 data:image base64 未写入 SQLite，HTTP 图片 URL 保留
+  assert.deepEqual(restoredTr.messages[0].images, ['https://ysb08.qiyukf.com/mock-img.png']);
+  assert.equal(store2.isHumanTakeover('sess-tr-1'), true);
+  assert.equal(store2.isHumanTakeover('sess-hum-1'), true);
+
+  // 3. 验证 /api/transfers 检索与沉淀状态标记持久化
+  const app = await startConsoleServer(rt2, 0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+
+  const trBefore = (await app.inject({ method: 'GET', url: '/api/transfers?q=码上放心&adopted=pending' })).json();
+  assert.equal(trBefore.total, 1);
+  assert.equal(trBefore.items[0].sessionId, 'sess-tr-1');
+  assert.equal(trBefore.items[0].adoptedToKb, false);
+
+  rt2.markSessionAdoptedToKb('sess-tr-1');
+  const trAfter = (await app.inject({ method: 'GET', url: '/api/transfers?adopted=done' })).json();
+  assert.equal(trAfter.total, 1);
+  assert.equal(trAfter.items[0].adoptedToKb, true);
+  assert.equal(rt2.getSessionDetail('sess-tr-1')?.adoptedToKb, true);
+});

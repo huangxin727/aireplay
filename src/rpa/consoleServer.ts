@@ -890,19 +890,37 @@ export async function startConsoleServer(
     },
   );
 
+  app.get<{
+    Querystring: { q?: string; adopted?: string; page?: string; pageSize?: string };
+  }>('/api/transfers', async (req) => {
+    const rawAdopted = req.query?.adopted;
+    const adopted =
+      rawAdopted === 'pending' || rawAdopted === 'done' ? rawAdopted : 'all';
+    return runtime.queryTransferRecords({
+      q: req.query?.q,
+      adopted,
+      page: Number(req.query?.page || 1),
+      pageSize: Number(req.query?.pageSize || 20),
+    });
+  });
+
   app.post('/api/kb/reload', async () => runtime.reloadKnowledgeBase());
 
-  app.post<{ Body: { module?: string; question?: string; answer?: string; keywords?: string } }>(
+  app.post<{ Body: { module?: string; question?: string; answer?: string; keywords?: string; sessionId?: string } }>(
     '/api/kb/add',
     async (req, reply) => {
       try {
         const body = req.body ?? {};
-        return await runtime.addManualKnowledgeEntry({
+        const result = await runtime.addManualKnowledgeEntry({
           module: body.module ?? '其他',
           question: body.question ?? '',
           answer: body.answer ?? '',
           keywords: body.keywords,
         });
+        if (typeof body.sessionId === 'string' && body.sessionId.trim()) {
+          runtime.markSessionAdoptedToKb(body.sessionId.trim());
+        }
+        return result;
       } catch (err) {
         return reply.code(400).send({
           ok: false,

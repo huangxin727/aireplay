@@ -22,6 +22,7 @@ import { rankCandidates } from '../kb/rerank.js';
 import { KnowledgeBaseRetriever, type KnowledgeHit } from '../kb/retriever.js';
 import { createHash } from 'node:crypto';
 import { taskTtlMs, type SessionStore, type SessionDiagnosisState } from '../store/memoryStore.js';
+import { SqliteSessionArchive, type ArchiveStats, type TransferRecordRow } from '../store/sqliteSessionArchive.js';
 import { customerFacts, switchesTask } from '../ai/conversation.js';
 import { AlertNotifier, isValidAlertWebhookUrl, type AlertSeverity } from './alertNotifier.js';
 import {
@@ -108,6 +109,8 @@ export interface SessionSummary {
   replyCount: number;
   updatedAt: number;
   messages: SessionMessageEntry[];
+  adoptedToKb?: boolean;
+  adoptedAt?: number;
 }
 
 export interface ConsoleLogEntry {
@@ -245,6 +248,7 @@ export class RpaRuntimeController {
   private readonly alertNotifier: AlertNotifier;
   private readonly handoffLearningStore: HandoffLearningStore;
   private readonly resolutionTracker: ResolutionTracker;
+  private readonly sessionArchive: SqliteSessionArchive;
   private lastResolutionSweepAt = 0;
   private kbRetriever?: KnowledgeBaseRetriever;
   private totalReplies = 0;
@@ -501,7 +505,69 @@ export class RpaRuntimeController {
       ? path.join(path.dirname(path.resolve(process.cwd(), ledgerBase)), 'resolution-ledger.json')
       : undefined;
     this.resolutionTracker = new ResolutionTracker(resolutionLedgerFile, message=>this.addLog('warn',message));
+    const explicitDb = (config.console.dbFile ?? '').trim();
+    const resolvedDbPath =
+      explicitDb ||
+      (ledgerBase ? path.join(path.dirname(path.resolve(process.cwd(), ledgerBase)), 'console-records.db') : '');
+    this.sessionArchive = new SqliteSessionArchive(resolvedDbPath, (msg) => this.addLog('warn', msg));
+    this.restoreSessionsFromArchive();
     this.loadMetricsFromDisk();
+  }
+
+  private restoreSessionsFromArchive(): void {
+    if (!this.sessionArchive.isEnabled()) return;
+    const restored = this.sessionArchive.loadRestorableSessions({ limit: 300 });
+    let transferredRestored = 0;
+    let humanRestored = 0;
+    for (const s of restored) {
+      this.sessions.set(s.sessionId, s);
+      if (s.status === 'transferred') {
+        transferredRestored += 1;
+        this.store.setHumanTakeover(s.sessionId, true);
+      } else if (s.status === 'human') {
+        humanRestored += 1;
+        this.store.setHumanTakeover(s.sessionId, true);
+      }
+    }
+    if (restored.length > 0) {
+      this.addLog(
+        'info',
+        `已从 SQLite 数据库恢复历史会话 ${restored.length} 条（已转接 ${transferredRestored} 条 · 待人工 ${humanRestored} 条）`,
+      );
+    }
+  }
+
+  getArchiveStats(): ArchiveStats {
+    return this.sessionArchive.getStats();
+  }
+
+  queryTransferRecords(params?: {
+    q?: string;
+    adopted?: 'all' | 'pending' | 'done';
+    page?: number;
+    pageSize?: number;
+  }): { total: number; page: number; pageSize: number; items: TransferRecordRow[]; stats: ArchiveStats } {
+    return {
+      ...this.sessionArchive.listTransferRecords(params),
+      stats: this.sessionArchive.getStats(),
+    };
+  }
+
+  markSessionAdoptedToKb(sessionId: string): void {
+    const id = sessionId.trim();
+    if (!id) return;
+    const now = Date.now();
+    const existing = this.sessions.get(id);
+    if (existing) {
+      existing.adoptedToKb = true;
+      existing.adoptedAt = existing.adoptedAt ?? now;
+      this.sessionArchive.saveSession(existing);
+    }
+    this.sessionArchive.markAdoptedToKb(id, now);
+  }
+
+  closeArchive(): void {
+    this.sessionArchive.close();
   }
 
   private buildAlertContextSnapshot(): string {
@@ -1058,8 +1124,11 @@ export class RpaRuntimeController {
       replyCount: patch.replyCount ?? existing?.replyCount ?? 0,
       updatedAt: Date.now(),
       messages: patch.messages ?? existing?.messages ?? [],
+      adoptedToKb: patch.adoptedToKb ?? existing?.adoptedToKb,
+      adoptedAt: patch.adoptedAt ?? existing?.adoptedAt,
     };
     this.sessions.set(sessionId, updated);
+    this.sessionArchive.saveSession(updated);
     return updated;
   }
 
@@ -1110,6 +1179,7 @@ export class RpaRuntimeController {
         time: now - (slice.length - idx) * 1000,
       }));
       existing.updatedAt = now;
+      this.sessionArchive.saveSession(existing);
       if (slice.some((m) => m.role === 'staff')) {
         this.tryIngestHandoffLearning(existing);
       }
@@ -1147,6 +1217,7 @@ export class RpaRuntimeController {
         existing.messages.splice(0, existing.messages.length - 80);
       }
       existing.updatedAt = Date.now();
+      this.sessionArchive.saveSession(existing);
     }
     if (addedLearningTurn) {
       this.tryIngestHandoffLearning(existing);
@@ -1164,6 +1235,7 @@ export class RpaRuntimeController {
       existing.messages.splice(0, existing.messages.length - 80);
     }
     existing.updatedAt = Date.now();
+    this.sessionArchive.saveSession(existing);
     if (entry.role === 'staff' || entry.role === 'visitor') {
       this.tryIngestHandoffLearning(existing);
     }
@@ -1459,6 +1531,10 @@ export class RpaRuntimeController {
       role: 'system',
       text: `已成功转接至人工客服组：${targetGroup}`,
     });
+    const saved = this.sessions.get(sessionId);
+    if (saved) {
+      this.sessionArchive.recordTransfer(saved, targetGroup, now);
+    }
     if(existing?.status!=='human')this.resolutionTracker.recordEscalated(sessionId, now);
     this.ensureTodayBucket(now).transferred += 1;
     this.scheduleMetricsFlush();

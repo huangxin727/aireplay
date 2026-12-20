@@ -1959,11 +1959,73 @@
       refresh();
     }
 
-    function openAdoptModal(question, answer) {
+    let activeAdoptSessionId = '';
+    function openAdoptModal(question, answer, options) {
+      const opts = options || {};
+      activeAdoptSessionId = opts.sessionId || '';
       document.getElementById('adoptQuestion').value = (question || '').replace(/\s*\[\+\d+张截图\]$/, '').trim();
       document.getElementById('adoptAnswer').value = (answer || '').trim();
-      document.getElementById('adoptKeywords').value = '';
+      document.getElementById('adoptKeywords').value = opts.keywords || '';
+      if (opts.module) {
+        const sel = document.getElementById('adoptModule');
+        for (const opt of sel.options) {
+          if (opt.value === opts.module) { sel.value = opts.module; break; }
+        }
+      }
       document.getElementById('adoptModal').classList.add('open');
+    }
+    function sanitizeForKnowledge(text) {
+      return String(text || '')
+        .replace(/^@[^\s（(]+(?:[（(][^）)]*[）)])?\s*/g, '')
+        .replace(/【\s*AppKey[\s\S]*?】/gi, '')
+        .replace(/[\(（][^）)]*(?:有限公司|诊所|卫生室|卫生服务站|医院|药房|药店)[^）)]*[\)）]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+    function adoptTransferredSession(sid) {
+      const s = latestSessionsMap[sid];
+      if (!s) return;
+      const summary = s.handoffSummary || '';
+      const diag = s.diagnosis || '';
+      const modMatch = summary.match(/模块[:：]([^\s|｜，,]+)/);
+      const errMatch = summary.match(/报错[:：]([^|｜\n]+)/);
+      const rawErr = errMatch ? sanitizeForKnowledge(errMatch[1]) : '';
+      const rawQ = sanitizeForKnowledge(s.lastVisitorText || '');
+      let question = rawQ;
+      if (rawErr && !question.includes(rawErr.slice(0, 12))) {
+        question = question ? `${question}（报错：${rawErr}）` : rawErr;
+      } else if (!question && diag) {
+        question = sanitizeForKnowledge(diag.replace(/^视觉诊断\[[^\]]+\][:：]?/, ''));
+      }
+      let mod = modMatch ? modMatch[1].trim() : '';
+      const moduleMap = {
+        '医保与追溯码': '医保与追溯码',
+        '追溯码': '医保与追溯码',
+        '医保': '医保与追溯码',
+        '库存与采购': '库存与采购',
+        '库存': '库存与采购',
+        '采购': '库存与采购',
+        '收费与药房': '收费与药房',
+        '收费': '收费与药房',
+        '问诊与处方': '问诊与处方',
+        '处方': '问诊与处方',
+        '设备与打印': '设备与打印',
+        '打印': '设备与打印',
+        '系统安装与登录': '系统安装与登录',
+      };
+      mod = moduleMap[mod] || '';
+      const kwParts = [];
+      if (rawErr) kwParts.push(rawErr.slice(0, 40));
+      if (/码上放心/.test(summary + rawQ + diag)) kwParts.push('码上放心');
+      if (/采购入库/.test(summary + rawQ + diag)) kwParts.push('采购入库');
+      if (/批发企业/.test(summary + rawQ + diag)) kwParts.push('批发企业');
+      if (/医疗机构/.test(summary + rawQ + diag)) kwParts.push('医疗机构');
+      const staffReply = (s.messages || []).slice().reverse().find(m => m.role === 'staff' && !/发起了会话|手动结束会话/.test(m.text));
+      openAdoptModal(question, staffReply ? staffReply.text : '', {
+        sessionId: s.sessionId,
+        module: mod,
+        keywords: Array.from(new Set(kwParts)).join(', '),
+      });
     }
     function adoptFromSession(sid, msgIdx) {
       const s = latestSessionsMap[sid];
@@ -1972,25 +2034,29 @@
       let q = '';
       let a = '';
       if (cur.role === 'visitor') {
-        q = cur.text;
+        q = sanitizeForKnowledge(cur.text);
         for (let i = msgIdx + 1; i < s.messages.length; i++) {
           if (s.messages[i].role === 'staff' || s.messages[i].role === 'ai') { a = s.messages[i].text; break; }
         }
       } else {
         a = cur.text;
         for (let i = msgIdx - 1; i >= 0; i--) {
-          if (s.messages[i].role === 'visitor') { q = s.messages[i].text; break; }
+          if (s.messages[i].role === 'visitor') { q = sanitizeForKnowledge(s.messages[i].text); break; }
         }
       }
-      openAdoptModal(q, a);
+      openAdoptModal(q, a, { sessionId: sid });
     }
-    function closeAdoptModal() { document.getElementById('adoptModal').classList.remove('open'); }
+    function closeAdoptModal() {
+      document.getElementById('adoptModal').classList.remove('open');
+      activeAdoptSessionId = '';
+    }
     async function submitAdopt() {
       const btn = document.getElementById('btnSaveAdopt');
       const module = document.getElementById('adoptModule').value;
       const question = document.getElementById('adoptQuestion').value.trim();
       const answer = document.getElementById('adoptAnswer').value.trim();
       const keywords = document.getElementById('adoptKeywords').value.trim();
+      const sessionId = activeAdoptSessionId;
       if (!question || !answer) { showToast('请填写客户问题和标准回复话术', true); return; }
       btn.disabled = true;
       btn.textContent = '入库并重载中...';
@@ -1998,14 +2064,18 @@
         const res = await fetch('/api/kb/add', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ module, question, answer, keywords })
+          body: JSON.stringify({ module, question, answer, keywords, sessionId: sessionId || undefined })
         });
         const data = await res.json();
         if (!res.ok || !data.ok) { showToast(data.error || '入库失败', true); return; }
         closeAdoptModal();
         showToast('已成功入库并热重载，当前知识库共 ' + data.count + ' 条记录');
         await refresh();
+        if (currentView === 'sessions') await loadSessionsView();
         if (currentView === 'knowledge') await loadKnowledgeView();
+        if (sessionId && document.getElementById('sessionDrawerMask').classList.contains('open')) {
+          await openSessionDrawer(sessionId);
+        }
       } finally {
         btn.disabled = false;
         btn.textContent = '保存并立即生效';
@@ -2116,7 +2186,7 @@
               ${s.pendingDraft ? draftButton(s) : ''}
               <button class="xs" type="button" onclick="openSessionDrawer('${esc(s.sessionId)}')">${s.pendingDraft ? '编辑发送' : '查看详情'}</button>
               ${isTransferred
-                ? `<button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
+                ? `<button class="${s.adoptedToKb ? 'xs' : 'soft-primary xs'}" type="button" onclick="adoptTransferredSession('${esc(s.sessionId)}')">${s.adoptedToKb ? '✓ 已沉淀' : '沉淀入库'}</button><button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
                 : isHuman
                   ? `<button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
                   : `<button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
@@ -2160,9 +2230,14 @@
 
       const isHuman = s.status === 'human';
       const isTransferred = s.status === 'transferred';
+      const adoptedTag = s.adoptedToKb
+        ? '<span class="tag green" style="margin-left:6px">✓ 已沉淀入库</span>'
+        : '';
       document.getElementById('drawerFoot').innerHTML =
-        `<div>${renderStatusBadge(s)}</div>` +
-        `<div class="head-actions">${isTransferred
+        `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${renderStatusBadge(s)}${adoptedTag}</div>` +
+        `<div class="head-actions">${(isTransferred || isHuman)
+          ? `<button class="primary sm" type="button" onclick="adoptTransferredSession('${esc(s.sessionId)}')">${s.adoptedToKb ? '再次沉淀知识' : '一键沉淀转接知识'}</button>`
+          : ''}${isTransferred
           ? `<button class="sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`
           : isHuman
             ? `<button class="soft-primary sm" type="button" onclick="transferSessionNow('${esc(s.sessionId)}').then(()=>openSessionDrawer('${esc(s.sessionId)}'))">转接客服组</button><button class="primary sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`

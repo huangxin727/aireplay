@@ -96,6 +96,7 @@ async function main() {
     await consoleServer.close();
     runtime.flushMetricsNow();
     await runtime.flushResolutionStats();
+    runtime.closeArchive();
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown());
