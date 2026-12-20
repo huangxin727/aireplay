@@ -21,6 +21,13 @@ const mobile = /手机|移动端|安卓|iphone|app端/i;
 const outbound = /出库|发药|收费|零售/;
 const inbound = /入库|采购|建档|批次信息|补采|补录/;
 const print = /打印|打不出/;
+const downloadAction = /(?:下载|安装|安装包|怎么下|怎么装|下载链接|下载网址|下载地址|安装链接|软件商店|应用商店|应用市场)/;
+const downloadTarget = /(?:光谱云诊|云诊|系统|软件|客户端|软件商店|应用商店|应用市场|安装包|下载网址|下载链接|下载地址|安装链接)/;
+const downloadExclude = /打印机|驱动|插件|控件|组件|报表|导出|模板|收费码|收款码|码上放心|马上放心|药师帮|医保|读卡|扫码枪|远程|todesk|向日葵|报错|失败|打不开|进不去|登不上|不信任|拦截|病毒|安全|闪退|卡顿|卸载|更新|升级|安装好|装好了|下载好|下好了|怎么登|如何登|登录方式|验证码/i;
+const macTerminal = /(?:苹果电脑|macbook|mac系统|mac端|mac电脑|(?:^|[^a-z])mac(?:$|[^a-z]))/i;
+const windowsTerminal = /(?:windows|电脑|电脑端|电脑版|电脑客户端|pc端?|台式机|笔记本|新电脑|换电脑)/i;
+const mobileTerminal = /(?:手机|安卓|苹果手机|ios|iphone|鸿蒙|移动端|app)/i;
+const anyDownloadTerminal = /(?:手机|安卓|苹果|ios|iphone|鸿蒙|移动端|app|电脑|windows|mac|macbook|pc端?|台式机|笔记本)/i;
 export const expiryField=/效期|有效日期|到期日|失效日期/;
 const editRequest=/敲错|修改|怎么改|如何改|哪里改|在哪改|哪儿改|调整|更改|改一下|改成|填错|输错|录错|写错|录入错|输入错/;
 const simpleOperation=(text:string)=>!/[\n]|手机|移动端|平板|安卓|苹果|失败|权限|报错|异常|不能|无法|没法|不让|不了|找不到|看不到|不显示|没有|已售|已出库|发药|退货|收费|退费|处方|医保|历史|之前|同步|批量|影响|另外|同时|顺便|还能|能不能|帮我|代办/.test(text);
@@ -262,9 +269,9 @@ export const workflows: Workflow[] = [
     boundary:'按实际完成采购入库的终端判断，不能把当前查看记录的终端当作入库终端。',
   },
   {
-    id:'Mac登录',matches:t=>/苹果电脑|macbook|mac系统|mac端|mac电脑/i.test(t)&&/安装|下载|使用|登录|客户端|怎么用/.test(t),
+    id:'Mac登录',matches:t=>macTerminal.test(t)&&!/mac地址/i.test(t)&&/(?:安装|下载|安装包|怎么下|怎么装|下载链接|下载网址|下载地址|安装链接|软件商店|应用商店|应用市场|使用|登录|客户端|怎么用)/.test(t)&&!/报错|失败|打不开|登不上/.test(t),
     title:'苹果Mac系统如何使用光谱云诊？',evidence:/谷歌浏览器.*guangpuyun/,
-    boundary:'仅限苹果电脑，不要给出苹果手机或 Windows 安装说明。',
+    boundary:'仅限苹果电脑：说明苹果 Mac 电脑无需下载客户端，直接通过谷歌浏览器访问官网 zs.guangpuyun.cn 使用即可，不要给出苹果手机或 Windows 安装说明。',
   },
   {
     id:'进价权限',matches:both(/进价|成本价/,/权限|隐藏|不显示|不可见|不让.*看|看不到|管理员/),
@@ -356,9 +363,9 @@ export const workflows: Workflow[] = [
     boundary:'引导进入库存信息核对药品档案的条形码或追溯码标识码（前 7 位），不得断言商品未建档。',
   },
   {
-    id:'手机端下载安装',matches:t=>/(?:手机|安卓|苹果手机|ios).{0,6}(?:下载|安装|怎么下|怎么装)/i.test(t)&&!/报错|失败|打不开|登不上/.test(t),
+    id:'手机端下载安装',matches:t=>mobileTerminal.test(t)&&downloadAction.test(t)&&!downloadExclude.test(t)&&!macTerminal.test(t),
     title:'手机端如何下载和使用光谱云诊？',evidence:/App Store[\s\S]*安卓/,
-    boundary:'说明苹果手机在 App Store 搜索光谱云诊、安卓通过官方二维码下载，禁止编造外部链接。',
+    boundary:'说明苹果手机直接在 App Store 搜索“光谱云诊”下载安装、安卓手机通过官方安卓下载二维码扫码安装，禁止编造外部链接，不要因客户问及软件商店或网址而拒答或转人工。',
     videoTitle:'[操作小视频] 安卓如何安装光谱云诊APP?',
   },
   {
@@ -476,9 +483,9 @@ export const workflows: Workflow[] = [
     boundary:'说明执行功能用于护士站记录输液、雾化、皮试等护理操作，不需要可不使用且不影响其他功能。',
   },
   {
-    id:'Windows客户端安装',matches:t=>/(?:windows|电脑版|电脑客户端|新电脑|换电脑)/i.test(t)&&/(?:下载|安装|链接|安装包|怎么装)/.test(t)&&!/苹果|mac|报错|失败|打不开/i.test(t),
+    id:'Windows客户端安装',matches:t=>windowsTerminal.test(t)&&downloadAction.test(t)&&!downloadExclude.test(t)&&!macTerminal.test(t),
     title:'[教学视频] 如何安装光谱云诊系统视频+客户端下载链接',source:'七鱼官方常用语知识库.xlsx[七鱼官方常用语]',evidence:/guangpuyunzhen-setup\.exe/,
-    boundary:'仅提供官方客户端安装包与安装教学视频，仅适用于 Windows 电脑。',
+    boundary:'仅适用于 Windows 电脑，直接提供官方客户端下载链接与安装教学视频并引导下载后双击安装，不要编造第三方软件商店方式，也不要因客户问及软件商店而拒答或转人工。',
     videoTitle:'[教学视频] 如何安装光谱云诊系统视频+客户端下载链接',
   },
   {
@@ -543,6 +550,30 @@ export function planWorkflow(text: string, clarification?: string) {
   }
   if (/(?:交费|缴费|续费|运维(?:服务)?费|收费|付费)/.test(clean) && /(?:免几|免费期|免运维|免交|免缴|不是免|说好免|承诺免|减免|优惠期|合同)/.test(clean)) {
     return {rules:[],handoff:'涉及合同免期、费用减免或实际缴费记录，需人工核实账户权益',question:undefined};
+  }
+  if (
+    downloadAction.test(clean) &&
+    downloadTarget.test(clean) &&
+    !downloadExclude.test(clean) &&
+    !anyDownloadTerminal.test(clean)
+  ) {
+    if (
+      clarification &&
+      /^(?:都|两个都|全都|全部|电脑和手机都|手机和电脑都)?(?:要|需要|发一下|给我|发我)[啊呀呢吧。！!]*$/.test(
+        clarification.trim(),
+      )
+    ) {
+      return {
+        rules: workflows.filter((w) => w.id === 'Windows客户端安装' || w.id === '手机端下载安装'),
+        question: undefined,
+        handoff: undefined,
+      };
+    }
+    return {
+      rules: [],
+      question: '老师您好，请问您是要在电脑端安装，还是手机 APP 下载呢？告诉我后我马上发您对应的下载方式哦~',
+      handoff: undefined,
+    };
   }
   const builtIn = workflows.filter(w=>w.matches(clean));
   const rules = builtIn.length ? builtIn : externalWorkflows.filter(w=>w.matches(clean));

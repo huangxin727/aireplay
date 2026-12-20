@@ -1013,3 +1013,115 @@ test('处方预览把操作对象与目标分开判断，模型误判定制也�
     assert.equal(d.action,'handoff');
   }
 });
+
+test('下载系统未说明终端时先问电脑还是手机，回复终端后精准命中对应知识库',async()=>{
+  const config=loadConfig();
+  config.ai.mode='echo';
+  Object.assign(config.kb,{enabled:true,strictMode:true,vectorEnabled:false});
+  const kbRetriever=new KnowledgeBaseRetriever([
+    {
+      id:'win-install',
+      source:'七鱼官方常用语知识库.xlsx[七鱼官方常用语]',
+      question:'[教学视频] 如何安装光谱云诊系统视频+客户端下载链接',
+      answer:'安装光谱云诊系统超简单！操作视频：https://weixin.qq.com/sph/AH9uy9CJl 下载链接：https://com-cms-pub.guangpuyun.cn/gpyz/pc/production/guangpuyunzhen-setup.exe 下载后双击安装即可。',
+      content:'[教学视频] 如何安装光谱云诊系统视频+客户端下载链接\n安装光谱云诊系统超简单！操作视频：https://weixin.qq.com/sph/AH9uy9CJl 下载链接：https://com-cms-pub.guangpuyun.cn/gpyz/pc/production/guangpuyunzhen-setup.exe 下载后双击安装即可。',
+      isFaq:true,
+    },
+    {
+      id:'mobile-install',
+      source:'光谱云诊标准常见回复库(图文版).docx > 手机端如何下载和使用光谱云诊？',
+      content:'手机端如何下载和使用光谱云诊？\n苹果手机（iOS）直接在 App Store 搜索“光谱云诊”下载安装即可；安卓手机可通过官方安卓下载二维码扫码下载安装。',
+      isFaq:false,
+    },
+    {
+      id:'android-video',
+      source:'七鱼官方常用语知识库.xlsx[七鱼官方常用语]',
+      question:'[操作小视频] 安卓如何安装光谱云诊APP?',
+      answer:'安卓手机安装光谱云诊APP的操作视频：https://weixin.qq.com/sph/AqUdgDIme',
+      content:'[操作小视频] 安卓如何安装光谱云诊APP?\n安卓手机安装光谱云诊APP的操作视频：https://weixin.qq.com/sph/AqUdgDIme',
+      isFaq:true,
+    },
+    {
+      id:'mac-login',
+      source:'光谱云诊标准常见回复库(图文版).docx > 苹果Mac系统如何使用光谱云诊？',
+      content:'苹果Mac系统如何使用光谱云诊？\n苹果Mac电脑无需客户端，直接通过谷歌浏览器访问官网 zs.guangpuyun.cn 使用即可。',
+      isFaq:false,
+    },
+  ]);
+
+  const makeBot=()=>new ReplyOrchestrator({
+    config,
+    store:new InMemorySessionStore(),
+    kbRetriever,
+    replyGenerator:{
+      async generateReply(input){
+        const ctx=input.knowledgeContext??'';
+        if(ctx.includes('guangpuyunzhen-setup.exe')&&ctx.includes('App Store')){
+          return '电脑端下载链接：https://com-cms-pub.guangpuyun.cn/gpyz/pc/production/guangpuyunzhen-setup.exe ；手机端苹果在 App Store 搜索“光谱云诊”，安卓扫码下载。';
+        }
+        if(ctx.includes('guangpuyunzhen-setup.exe')){
+          return '老师您好，Windows 电脑直接点下载链接安装即可：https://com-cms-pub.guangpuyun.cn/gpyz/pc/production/guangpuyunzhen-setup.exe';
+        }
+        if(ctx.includes('App Store')){
+          return '老师您好，苹果手机在 App Store 搜索“光谱云诊”下载，安卓手机扫描官方安卓下载二维码即可安装。';
+        }
+        if(ctx.includes('zs.guangpuyun.cn')){
+          return '老师您好，苹果 Mac 电脑无需客户端，直接用谷歌浏览器打开 zs.guangpuyun.cn 即可使用。';
+        }
+        return '[NEED_HANDOFF]';
+      },
+      async verifyReply(){return {ok:true,source:0};},
+    },
+  });
+
+  // 场景1：未指定终端 → 先问电脑端还是手机 APP；答“电脑” → 命中 Windows 客户端安装知识库
+  const botWin=makeBot();
+  const askWin=await botWin.decide({sessionId:'dl-win',uid:'u1',userText:'下载系统可以从软件商店直接搜索吗，或者发个下载网址'});
+  assert.ok(askWin.action==='reply' && askWin.source==='clarify');
+  assert.match(askWin.replyText,/电脑端.*手机\s*APP/);
+  botWin.recordExchange('dl-win','下载系统可以从软件商店直接搜索吗，或者发个下载网址',askWin.replyText,undefined,false,undefined,{clarification:true});
+  const replyWin=await botWin.decide({sessionId:'dl-win',uid:'u1',userText:'电脑'});
+  assert.equal(replyWin.action,'reply');
+  assert.deepEqual(replyWin.workflowIds,['Windows客户端安装']);
+  assert.match(replyWin.replyText,/guangpuyunzhen-setup\.exe/);
+
+  // 场景2：答“手机app” → 命中手机端下载安装知识库并附带安卓小视频
+  const botMob=makeBot();
+  const askMob=await botMob.decide({sessionId:'dl-mob',uid:'u2',userText:'下载系统可以从软件商店直接搜索吗，或者发个下载网址'});
+  assert.ok(askMob.action==='reply' && askMob.source==='clarify');
+  botMob.recordExchange('dl-mob','下载系统可以从软件商店直接搜索吗，或者发个下载网址',askMob.replyText,undefined,false,undefined,{clarification:true});
+  const replyMob=await botMob.decide({sessionId:'dl-mob',uid:'u2',userText:'手机app'});
+  assert.equal(replyMob.action,'reply');
+  assert.deepEqual(replyMob.workflowIds,['手机端下载安装']);
+  assert.match(replyMob.replyText,/App Store.*安卓/);
+  assert.match(replyMob.replyText,/AqUdgDIme/);
+
+  // 场景3：答“苹果电脑” / “Mac” → 命中 Mac 登录知识库
+  const botMac=makeBot();
+  const askMac=await botMac.decide({sessionId:'dl-mac',uid:'u3',userText:'系统怎么下载，有下载链接吗'});
+  assert.ok(askMac.action==='reply' && askMac.source==='clarify');
+  botMac.recordExchange('dl-mac','系统怎么下载，有下载链接吗',askMac.replyText,undefined,false,undefined,{clarification:true});
+  const replyMac=await botMac.decide({sessionId:'dl-mac',uid:'u3',userText:'Mac'});
+  assert.equal(replyMac.action,'reply');
+  assert.deepEqual(replyMac.workflowIds,['Mac登录']);
+  assert.match(replyMac.replyText,/zs\.guangpuyun\.cn/);
+
+  // 场景4：答“都要” → 同时带出电脑端与手机端两条知识库
+  const botBoth=makeBot();
+  const askBoth=await botBoth.decide({sessionId:'dl-both',uid:'u4',userText:'发个下载网址'});
+  assert.ok(askBoth.action==='reply' && askBoth.source==='clarify');
+  botBoth.recordExchange('dl-both','发个下载网址',askBoth.replyText,undefined,false,undefined,{clarification:true});
+  const replyBoth=await botBoth.decide({sessionId:'dl-both',uid:'u4',userText:'都要'});
+  assert.equal(replyBoth.action,'reply');
+  assert.deepEqual(replyBoth.workflowIds,['手机端下载安装','Windows客户端安装']);
+
+  // 场景5：明确说出电脑/手机时直接命中对应知识库，不再多余追问；排除项不误触
+  const directWin=await makeBot().decide({sessionId:'dl-direct',uid:'u5',userText:'电脑端怎么下载安装光谱云诊系统'});
+  assert.equal(directWin.action,'reply');
+  assert.deepEqual(directWin.workflowIds,['Windows客户端安装']);
+  assert.deepEqual(planWorkflow('使用Edge浏览器下载客户端提示不信任怎么办').rules,[]);
+  assert.equal(planWorkflow('使用Edge浏览器下载客户端提示不信任怎么办').question,undefined);
+  assert.deepEqual(planWorkflow('电脑怎么下载导出报表').rules,[]);
+  assert.equal(planWorkflow('电脑端安装好后怎么登录').question,undefined);
+  assert.equal(planWorkflow('收款码在哪下载').question,undefined);
+});

@@ -658,3 +658,33 @@ test('只新增客户气泡也更新结果，未解决禁止直接润色或原�
  assert.equal(runtime.listHandoffLearnings('pending').length,1);
  assert.equal((await loadCorrections(dir)).length,0);
 });
+
+test('自动过滤七鱼系统提示气泡（发起会话/手动结束/长时间未回复/无效会话）',()=>{
+  const onlySystemNotices=makeHandedOffSession({
+    sessionId:'sys-only',
+    messages:[
+      {role:'visitor',text:'追溯码也删除后重新入库嘛',time:1000},
+      {role:'staff',text:'您长时间未回复，请尽快回复！',time:2000},
+      {role:'staff',text:'客服 姜亦俊 手动结束会话',time:3000},
+      {role:'staff',text:'姜亦俊发起了会话',time:4000},
+      {role:'staff',text:'当前会话无访客消息，将默认识别为无效会话',time:5000},
+    ],
+  });
+  assert.equal(extractHandoffCandidate(onlySystemNotices),null);
+
+  const mixedNotices=makeHandedOffSession({
+    sessionId:'sys-mixed',
+    messages:[
+      {role:'visitor',text:'下载系统可以从软件商店直接搜索吗，或者发个下载网址',time:1000},
+      {role:'staff',text:'子豪发起了会话',time:2000},
+      {role:'staff',text:'电脑端还是手机app呢老师',time:3000},
+      {role:'visitor',text:'电脑',time:4000},
+      {role:'staff',text:'电脑端下载后双击安装，一路下一步就好，有疑问随时找我~',time:5000},
+      {role:'staff',text:'客服 子豪 手动结束会话',time:6000},
+    ],
+  });
+  const cand=extractHandoffCandidate(mixedNotices);
+  assert.ok(cand);
+  assert.equal(cand.staffMessages.some(m=>/发起了会话|手动结束会话/.test(m)),false);
+  assert.ok(cand.staffMessages.some(m=>/双击安装/.test(m)));
+});
