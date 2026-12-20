@@ -1520,7 +1520,7 @@ export class ReplyOrchestrator {
         });
       } else if (d.action === 'handoff') {
         sections.push(
-          `${num}、【${item.label}】这项需要人工客服进一步核实。您可以回复“转人工”，我帮您转接。`,
+          `${num}、【${item.label}】这项需要负责这块处理的同事帮您进一步核实一下，这边马上为您跟进哦~`,
         );
         pendingTopics.push({
           goal: goalTerms(item.subQ) ?? item.label,

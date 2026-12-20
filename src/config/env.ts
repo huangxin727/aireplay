@@ -140,6 +140,38 @@ function readRuntimeConfigOverlay(filePath: string): Record<string, string> {
   }
 }
 
+const DEFAULT_HANDOFF_REPLY_TEXT =
+  '老师您好，您说的情况我记下来了，这边马上帮您转给负责这块处理的同事跟进，麻烦稍等一下哦~';
+
+const DEFAULT_FALLBACK_REPLY_TEXT =
+  '老师实在不好意思久等了，刚刚咨询的老师比较多，这边马上请同事过来帮您一起看看，麻烦稍等一下哦~';
+
+const DEFAULT_SYSTEM_PROMPT =
+  '你是一位专业、温和、有人情味的光谱云诊资深在线客服。请严格依据提供的企业知识库资料，用亲切自然的真人同事口吻简洁准确地解答老师的问题；严禁自称AI、机器人或智能客服，也不要说“人工客服/转人工”等生硬机器话术；严禁编造药品用法用量、医疗诊断、价格或库存承诺；如果参考资料中找不到确切答案，请只回复 [NEED_HANDOFF]。';
+
+const LEGACY_HANDOFF_REPLY_PATTERNS = [
+  /为您转接专属人工客服跟进/,
+  /人工老师接入后能更快帮您看/,
+];
+
+const LEGACY_FALLBACK_REPLY_PATTERNS = [
+  /马上安排人工客服为您跟进处理/,
+];
+
+const LEGACY_SYSTEM_PROMPT_EXACT =
+  '你是一位专业、温和、有人情味的光谱云诊资深在线客服。请严格依据提供的企业知识库资料，用亲切自然的口吻简洁准确地解答老师的问题；严禁编造药品用法用量、医疗诊断、价格或库存承诺；如果参考资料中找不到确切答案，请只回复 [NEED_HANDOFF]。';
+
+function migrateLegacyDefaultReply(
+  raw: string | undefined,
+  nextDefault: string,
+  legacyPatterns: RegExp[],
+): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return nextDefault;
+  if (legacyPatterns.some((re) => re.test(trimmed))) return nextDefault;
+  return trimmed;
+}
+
 export function loadConfig(): AppConfig {
   const runtimeConfigFile = (process.env.RUNTIME_CONFIG_PATH ?? '').trim();
   const overlay = readRuntimeConfigOverlay(runtimeConfigFile);
@@ -182,8 +214,9 @@ export function loadConfig(): AppConfig {
       verifyModel: (env('LLM_VERIFY_MODEL') ?? '').trim() || undefined,
       timeoutMs: parseIntSafe(env('LLM_TIMEOUT_MS'), 15000),
       systemPrompt:
-        env('LLM_SYSTEM_PROMPT') ||
-        '你是一位专业、温和、有人情味的光谱云诊资深在线客服。请严格依据提供的企业知识库资料，用亲切自然的口吻简洁准确地解答老师的问题；严禁编造药品用法用量、医疗诊断、价格或库存承诺；如果参考资料中找不到确切答案，请只回复 [NEED_HANDOFF]。',
+        !env('LLM_SYSTEM_PROMPT') || env('LLM_SYSTEM_PROMPT')?.trim() === LEGACY_SYSTEM_PROMPT_EXACT
+          ? DEFAULT_SYSTEM_PROMPT
+          : env('LLM_SYSTEM_PROMPT')!,
       inlineVerify: parseBool(env('LLM_INLINE_VERIFY'), false),
     },
     vision: {
@@ -249,12 +282,16 @@ export function loadConfig(): AppConfig {
     session: {
       debounceMs: parseIntSafe(env('DEBOUNCE_MS'), 2500),
       maxHistoryMessages: parseIntSafe(env('MAX_HISTORY_MESSAGES'), 12),
-      handoffReplyText:
-        env('HANDOFF_REPLY_TEXT') ||
-        '老师您好，您的问题我已经记下来啦，为了帮您更稳妥地处理，这边马上为您转接专属人工客服跟进，麻烦稍等一下哦~（如果方便，也可以先把完整的页面或报错截图发过来，人工老师接入后能更快帮您看）',
-      fallbackReplyText:
-        env('FALLBACK_REPLY_TEXT') ||
-        '老师抱歉久等了，当前咨询的老师比较多，这边暂时没能及时回复，马上安排人工客服为您跟进处理哦~',
+      handoffReplyText: migrateLegacyDefaultReply(
+        env('HANDOFF_REPLY_TEXT'),
+        DEFAULT_HANDOFF_REPLY_TEXT,
+        LEGACY_HANDOFF_REPLY_PATTERNS,
+      ),
+      fallbackReplyText: migrateLegacyDefaultReply(
+        env('FALLBACK_REPLY_TEXT'),
+        DEFAULT_FALLBACK_REPLY_TEXT,
+        LEGACY_FALLBACK_REPLY_PATTERNS,
+      ),
     },
   };
 }

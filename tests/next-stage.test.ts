@@ -446,8 +446,8 @@ test('多问题部分失败不向客户输出内部异常，按编号继续待�
   const d=await bot.decide({sessionId:'two',uid:'test',userText:q,deferState:true});
   assert.ok(d.action==='reply');
   assert.match(d.replyText,/采购入库/);
-  assert.match(d.replyText,/人工客服/);
-  assert.doesNotMatch(d.replyText,/TEST_INTERNAL_ERROR|大模型|知识库|复核未通过/);
+  assert.match(d.replyText,/进一步核实/);
+  assert.doesNotMatch(d.replyText,/TEST_INTERNAL_ERROR|大模型|知识库|复核未通过|人工客服|转人工/);
   assert.equal(d.pendingTopics?.[1].status,'handoff');
   bot.recordExchange('two',q,d.replyText,undefined,false,undefined,{pendingTopics:d.pendingTopics});
   const next=await bot.decide({sessionId:'two',uid:'test',userText:'第二个呢',deferState:true});
