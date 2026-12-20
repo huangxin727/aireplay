@@ -516,6 +516,8 @@
     .sample-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
     .chip-btn { padding: 3px 9px; font-size: 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface-2); color: #475467; }
     .chip-btn:hover { background: var(--primary-soft); color: var(--primary); border-color: var(--primary-border); }
+    .chip-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); font-weight: 600; box-shadow: 0 2px 6px rgba(37, 99, 235, 0.22); }
+    .chip-btn.active:hover { background: var(--primary); color: #fff; border-color: var(--primary); }
     .kb-search-row { display: flex; gap: 8px; }
     .kb-search-row input { flex: 1; min-width: 0; }
     .kb-hits { margin-top: 10px; display: grid; gap: 8px; max-height: 290px; overflow-y: auto; padding-right: 2px; }
@@ -1354,11 +1356,14 @@
             </div>
 
             <div class="field">
-              <label>Token Plan 一键场景预设</label>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <label style="margin:0">Token Plan 一键场景预设</label>
+                <span id="cfgPresetBadge" class="tag">当前：检测中</span>
+              </div>
               <div class="sample-chips" style="margin:0">
-                <button class="chip-btn" type="button" onclick="applyModelPreset('balanced')">异构极速均衡（推荐）</button>
-                <button class="chip-btn" type="button" onclick="applyModelPreset('fast')">全极速省额度</button>
-                <button class="chip-btn" type="button" onclick="applyModelPreset('flagship')">旗舰高精度</button>
+                <button class="chip-btn" type="button" data-preset="balanced" onclick="applyModelPreset('balanced')">异构极速均衡（推荐）</button>
+                <button class="chip-btn" type="button" data-preset="fast" onclick="applyModelPreset('fast')">全极速省额度</button>
+                <button class="chip-btn" type="button" data-preset="flagship" onclick="applyModelPreset('flagship')">旗舰高精度</button>
               </div>
               <small>按模型特色分工：主力回复负责自然亲和表达，质检模型交叉核对防幻觉，视觉模型专注软件报错截图</small>
             </div>
@@ -1366,17 +1371,17 @@
             <div class="cfg-form-grid">
               <div class="field">
                 <label for="cfgLlmModel">主力回复模型（LLM_MODEL）</label>
-                <input id="cfgLlmModel" type="text" list="tpTextModels" placeholder="如 deepseek-v4.1-flash" />
+                <input id="cfgLlmModel" type="text" list="tpTextModels" placeholder="如 deepseek-v4.1-flash" oninput="syncModelPresetState()" />
                 <small>推荐 deepseek-v4.1-flash（600ms 亲和）或 qwen3.8-flash</small>
               </div>
               <div class="field">
                 <label for="cfgVerifyModel">质检与分流模型（LLM_VERIFY_MODEL）</label>
-                <input id="cfgVerifyModel" type="text" list="tpTextModels" placeholder="留空则复用主力模型" />
+                <input id="cfgVerifyModel" type="text" list="tpTextModels" placeholder="留空则复用主力模型" oninput="syncModelPresetState()" />
                 <small>推荐 qwen3.8-flash 与主力异构交叉质检</small>
               </div>
               <div class="field">
                 <label for="cfgVisionModel">视觉看图模型（VISION_MODEL）</label>
-                <input id="cfgVisionModel" type="text" list="tpVisionModels" placeholder="如 qwen3.7-plus" />
+                <input id="cfgVisionModel" type="text" list="tpVisionModels" placeholder="如 qwen3.7-plus" oninput="syncModelPresetState()" />
                 <small>推荐 qwen3.7-plus（界面弹窗专长）或 qwen4-max / qwen3.8-flash</small>
               </div>
               <div class="field">
@@ -2311,17 +2316,73 @@
     }
 
     // ==================== 视图 4：机器人配置 (/api/config) ====================
+    const MODEL_PRESETS = {
+      balanced: {
+        llm: 'deepseek-v4.1-flash',
+        verify: 'qwen3.8-flash',
+        vision: 'qwen3.7-plus',
+        shortLabel: '异构极速均衡（推荐）',
+        label: '异构极速均衡（DeepSeek回复 + Qwen质检 + Qwen3.7看图）',
+      },
+      fast: {
+        llm: 'qwen3.8-flash',
+        verify: 'qwen3.8-flash',
+        vision: 'qwen3.8-flash',
+        shortLabel: '全极速省额度',
+        label: '全极速省额度（全链路 qwen3.8-flash）',
+      },
+      flagship: {
+        llm: 'qwen4-max',
+        verify: 'qwen3.8-max',
+        vision: 'qwen4-max',
+        shortLabel: '旗舰高精度',
+        label: '旗舰高精度（Qwen4-Max + Qwen3.8-Max 交叉核对）',
+      },
+    };
+    let savedModelTriple = { llm: '', verify: '', vision: '' };
+
+    function syncModelPresetState() {
+      const llm = (document.getElementById('cfgLlmModel')?.value || '').trim();
+      const verify = (document.getElementById('cfgVerifyModel')?.value || '').trim();
+      const vision = (document.getElementById('cfgVisionModel')?.value || '').trim();
+
+      let matchedKey = '';
+      for (const [key, p] of Object.entries(MODEL_PRESETS)) {
+        if (llm === p.llm && verify === p.verify && vision === p.vision) {
+          matchedKey = key;
+          break;
+        }
+      }
+
+      document.querySelectorAll('button[data-preset]').forEach((btn) => {
+        const key = btn.getAttribute('data-preset') || '';
+        const meta = MODEL_PRESETS[key];
+        const isActive = key === matchedKey;
+        btn.classList.toggle('active', isActive);
+        if (meta) {
+          btn.textContent = (isActive ? '✓ ' : '') + meta.shortLabel;
+        }
+      });
+
+      const badge = document.getElementById('cfgPresetBadge');
+      if (badge) {
+        const dirty =
+          savedModelTriple.llm !== '' &&
+          (llm !== savedModelTriple.llm || verify !== savedModelTriple.verify || vision !== savedModelTriple.vision);
+        const name = matchedKey ? MODEL_PRESETS[matchedKey].shortLabel : '自定义模型组合';
+        badge.textContent = '当前：' + name + (dirty ? '（待保存）' : '（已生效）');
+        badge.style.background = dirty ? '#fef3c7' : matchedKey ? 'var(--primary-soft)' : '#f2f4f7';
+        badge.style.color = dirty ? '#b45309' : matchedKey ? 'var(--primary)' : '#475467';
+      }
+    }
+
     function applyModelPreset(preset) {
-      const map = {
-        balanced: { llm: 'deepseek-v4.1-flash', verify: 'qwen3.8-flash', vision: 'qwen3.7-plus', label: '异构极速均衡（DeepSeek回复 + Qwen质检 + Qwen3.7看图）' },
-        fast: { llm: 'qwen3.8-flash', verify: 'qwen3.8-flash', vision: 'qwen3.8-flash', label: '全极速省额度（全链路 qwen3.8-flash）' },
-        flagship: { llm: 'qwen4-max', verify: 'qwen3.8-max', vision: 'qwen4-max', label: '旗舰高精度（Qwen4-Max + Qwen3.8-Max 交叉核对）' },
-      };
-      const p = map[preset];
+      const p = MODEL_PRESETS[preset];
       if (!p) return;
       document.getElementById('cfgLlmModel').value = p.llm;
       document.getElementById('cfgVerifyModel').value = p.verify;
       document.getElementById('cfgVisionModel').value = p.vision;
+      syncModelPresetState();
       showToast('已填入预设：' + p.label + '，请点「保存配置」生效');
     }
 
@@ -2333,6 +2394,12 @@
       document.getElementById('cfgLlmModel').value = c.ai.model || '';
       document.getElementById('cfgVerifyModel').value = c.ai.verifyModel || '';
       document.getElementById('cfgVisionModel').value = c.vision.model || '';
+      savedModelTriple = {
+        llm: (c.ai.model || '').trim(),
+        verify: (c.ai.verifyModel || '').trim(),
+        vision: (c.vision.model || '').trim(),
+      };
+      syncModelPresetState();
       document.getElementById('cfgEmbedModelText').textContent = c.kb.vectorEnabled ? c.kb.embeddingModel : 'BM25 关键词检索';
       document.getElementById('cfgDebounceMs').value = c.session.debounceMs;
       document.getElementById('cfgStrictMode').checked = Boolean(c.kb.strictMode);
@@ -2414,6 +2481,12 @@
         });
         const data = await res.json();
         if (!res.ok || !data.ok) { showToast(data.error || '保存配置失败', true); return; }
+        savedModelTriple = {
+          llm: payload.ai.model,
+          verify: payload.ai.verifyModel,
+          vision: payload.vision.model,
+        };
+        syncModelPresetState();
         showToast(
           data.persisted
             ? '配置已保存并写入 ' + (data.persistedTarget || '持久化配置') + '，立即生效'
