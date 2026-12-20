@@ -99,13 +99,16 @@ tar -xzf /tmp/spectrum-daily-report.tar.gz -C "$REMOTE_DIR"
 rm -f /tmp/spectrum-daily-report.tar.gz
 
 # 1. 配置独立 Python 虚拟环境（不污染系统 Python，不冲突 Docker）
-if [ "$SKIP_DEPS" != "1" ] || [ ! -x "$REMOTE_DIR/.venv/bin/python" ]; then
-  echo "[remote] 安装/检查 python3-venv 与 pandas / openpyxl..."
-  if ! python3 -m venv --help >/dev/null 2>&1; then
+if [ "$SKIP_DEPS" != "1" ] || [ ! -x "$REMOTE_DIR/.venv/bin/pip" ]; then
+  echo "[remote] 安装/检查 python3-venv (ensurepip) 与 pandas / openpyxl..."
+  if ! python3 -c "import ensurepip" >/dev/null 2>&1; then
+    PY_VER="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+    export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq python3-venv
+    apt-get install -y -qq "python${PY_VER}-venv" || apt-get install -y -qq python3-venv
   fi
-  if [ ! -x "$REMOTE_DIR/.venv/bin/python" ]; then
+  if [ ! -x "$REMOTE_DIR/.venv/bin/pip" ]; then
+    rm -rf "$REMOTE_DIR/.venv"
     python3 -m venv "$REMOTE_DIR/.venv"
   fi
   "$REMOTE_DIR/.venv/bin/pip" install --quiet --upgrade pip -i https://mirrors.aliyun.com/pypi/simple/
