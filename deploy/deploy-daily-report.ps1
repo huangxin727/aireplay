@@ -82,7 +82,7 @@ $remoteArchive = '/tmp/' + [System.IO.Path]::GetFileName($tmpArchive)
 
 try {
     Write-Host "[1/3] 打包 7 个核心 Python 脚本（跳过 Windows/SCF 旧依赖目录）..." -ForegroundColor Yellow
-    $tarArgs = @('-czf', $tmpArchive, '-C', $SourceDir) + $requiredFiles + @('-C', $PSScriptRoot, 'report_runner.py')
+    $tarArgs = @('-czf', $tmpArchive, '-C', $SourceDir) + $requiredFiles + @('-C', $PSScriptRoot, 'report_runner.py', 'notify-deployment.mjs')
     & tar @tarArgs
     if ($LASTEXITCODE -ne 0) {
         throw "tar 打包失败（退出码 $LASTEXITCODE）"
@@ -225,6 +225,8 @@ fi
 CRON_LINE="$CRON_EXPR $REMOTE_DIR/run_daily.sh >> $REMOTE_DIR/cron.log 2>&1"
 (crontab -l 2>/dev/null | grep -v "$REMOTE_DIR/run_daily.sh" || true; echo "$CRON_LINE") | crontab -
 
+systemctl is-active --quiet cron
+crontab -l | grep -Fx -- "$CRON_LINE" >/dev/null
 echo "[remote] 部署完成！当前服务器时间：$(date '+%F %T %Z')"
 echo "[remote] 当前定时任务："
 crontab -l | grep "$REMOTE_DIR/run_daily.sh" || true
@@ -233,6 +235,8 @@ if ! grep -qE '^WECOM_WEBHOOK=https://' "$ENV_FILE"; then
   echo "[remote][WARN] 注意：$ENV_FILE 中的 WECOM_WEBHOOK 尚未填写，当前将跳过企微推送！"
   echo "               请重新执行部署脚本传入 -WecomWebhook，或编辑 $ENV_FILE 补填。"
 fi
+
+timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - report-package < "$REMOTE_DIR/notify-deployment.mjs" || echo "日报业务包部署通知未确认"
 
 '@
 

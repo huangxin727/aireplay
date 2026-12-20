@@ -93,6 +93,7 @@ try {
     ".dockerignore",
     "docker-compose.yml",
     ".env.cloud.example",
+    "deploy/notify-deployment.mjs",
     "dist",
     "src/rpa/console.html",
     "src/rpa/quality.html",
@@ -228,6 +229,7 @@ curl -fsS "http://127.0.0.1:__CONSOLE_PORT__/health"
 echo ""
 docker stats --no-stream guangpu-ai-rpa || true
 echo "部署完成！控制台地址: http://__SERVER_IP__:__CONSOLE_PORT__/console"
+timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - service < deploy/notify-deployment.mjs || echo "客服部署通知未确认"
 '@
 
 $RemoteScript = $RemoteScript.

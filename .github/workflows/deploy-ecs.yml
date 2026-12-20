@@ -48,6 +48,7 @@ jobs:
             .dockerignore \
             docker-compose.yml \
             .env.cloud.example \
+            deploy/notify-deployment.mjs \
             dist \
             src/rpa/console.html \
             src/rpa/quality.html \
@@ -160,4 +161,5 @@ jobs:
           fi
           curl -fsS "http://127.0.0.1:${CONSOLE_PORT}/health"
           echo ""
+          timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - service "${GITHUB_SHA}" < deploy/notify-deployment.mjs || echo "::warning::客服部署通知未确认"
           EOF

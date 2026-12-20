@@ -5,6 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import Fastify from 'fastify';
 import { loadConfig } from '../src/config/env.js';
+import { notifyDeployment } from '../deploy/notify-deployment.mjs';
 import {
   createEmbeddingProvider,
   OllamaEmbeddingProvider,
@@ -25,6 +26,57 @@ test('Basic Auth 校验支持正确凭据并拒绝错误或缺失凭据', () => 
   assert.equal(verifyBasicAuth(badUser, 'admin', 'StrongPass123!'), false);
   assert.equal(verifyBasicAuth(undefined, 'admin', 'StrongPass123!'), false);
   assert.equal(verifyBasicAuth('Bearer token', 'admin', 'StrongPass123!'), false);
+});
+
+test('部署通知区分客服、日报入口和业务包，单次发送且不泄露地址', async () => {
+  const url = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-only';
+  const bodies: string[] = [];
+  const send = async (target: string, init: RequestInit) => {
+    assert.equal(target, url);
+    assert.equal(init.method, 'POST');
+    assert.equal(init.redirect, 'error');
+    assert.ok(init.signal);
+    const body = JSON.parse(String(init.body));
+    assert.equal(body.msgtype, 'text');
+    bodies.push(body.text.content);
+    return Response.json({ errcode: 0 });
+  };
+  for (const target of ['service', 'report-entry', 'report-package']) {
+    const sha = target === 'report-package' ? undefined : 'a'.repeat(40);
+    assert.match(await notifyDeployment(target, sha, url, send), /已获企业微信确认/);
+  }
+  assert.equal(bodies.length, 3);
+  assert.match(bodies[0], /客服系统部署成功.*\/health.*提交 aaaaaaaa/s);
+  assert.match(bodies[1], /日报入口部署成功.*补跑日期未变.*未运行日报/s);
+  assert.match(bodies[2], /日报业务包部署成功.*未运行日报.*手动部署/s);
+  for (const content of bodies) {
+    assert.match(content, /北京时间/);
+    assert.doesNotMatch(content, /test-only|webhook|aaaaaaaaa/);
+  }
+});
+
+test('部署通知只发给企微机器人，拒收、非 JSON 和超时均不重试或打印敏感内容', async () => {
+  const url = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-only';
+  let calls = 0;
+  const send = async () => {
+    calls++;
+    if (calls === 1) return Response.json({ errcode: 93000, errmsg: url });
+    if (calls === 2) return new Response(url, { status: 502 });
+    if (calls === 3) return new Response(url);
+    if (calls === 4) return Response.json({});
+    throw new Error(url);
+  };
+  for (const invalid of ['', url.replace('https:', 'http:'), url.replace('.com/', '.com.example/'), url + '&x=1']) {
+    assert.match(await notifyDeployment('service', '', invalid, send), /跳过/);
+  }
+  assert.match(await notifyDeployment('dry-run', '', url, send), /跳过/);
+  assert.equal(calls, 0);
+  for (const expected of [/93000/, /502/, /未确认/, /未返回有效确认/, /未确认/]) {
+    const log = await notifyDeployment('service', '', url, send);
+    assert.match(log, expected);
+    assert.doesNotMatch(log, /test-only|webhook|已获企业微信确认/);
+  }
+  assert.equal(calls, 5);
 });
 
 test('createEmbeddingProvider 按地址自动选择本地 Ollama 或云端 OpenAI 兼容客户端', () => {

@@ -51,10 +51,11 @@ jobs:
             cmd=(sshpass -e "${cmd[@]}")
           fi
           unset ECS_SSH_KEY ECS_PASSWORD
-          tar -C deploy -czf - report_runner.py update_daily_runner.py |
-            "${cmd[@]}" "$ECS_USER@$ECS_HOST" 'set -eu
+          tar -C deploy -czf - report_runner.py update_daily_runner.py notify-deployment.mjs |
+            "${cmd[@]}" "$ECS_USER@$ECS_HOST" "sha=$GITHUB_SHA;"'set -eu
               umask 077
               stage=$(mktemp -d)
-              trap "rm -f -- $stage/report_runner.py $stage/update_daily_runner.py; rmdir -- $stage" EXIT
-              tar -xzf - -C "$stage" report_runner.py update_daily_runner.py
-              python3 -I -B "$stage/update_daily_runner.py"'
+              trap "rm -f -- $stage/report_runner.py $stage/update_daily_runner.py $stage/notify-deployment.mjs; rmdir -- $stage" EXIT
+              tar -xzf - -C "$stage" report_runner.py update_daily_runner.py notify-deployment.mjs
+              python3 -I -B "$stage/update_daily_runner.py"
+              timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - report-entry "$sha" < "$stage/notify-deployment.mjs" || echo "::warning::日报入口部署通知未确认"'
