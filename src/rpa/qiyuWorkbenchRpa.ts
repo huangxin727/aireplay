@@ -3347,7 +3347,7 @@ export function isLoginButtonLabel(rawText: string): boolean {
 }
 
 export function detectLoginCaptchaText(bodyText: string): boolean {
-  return /拖动滑块|滑动验证|拼图验证|图形验证码|安全验证|滑块验证|人机验证|行为验证|短信验证码|手机验证|向右滑动/.test(
+  return /拖动滑块|滑动验证|拼图验证|图形验证码|安全验证|滑块验证|人机验证|行为验证|短信验证码|手机验证|向右滑动|点击完成验证|点击进行验证|点此进行验证|点此完成验证|网易易盾/.test(
     bodyText,
   );
 }

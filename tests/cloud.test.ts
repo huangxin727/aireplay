@@ -883,6 +883,7 @@ test('七鱼登录识别辅助函数与控制台 /api/agent/login、/api/agent/s
 
   assert.equal(detectLoginCaptchaText('请向右滑动完成安全验证'), true);
   assert.equal(detectLoginCaptchaText('请输入短信验证码'), true);
+  assert.equal(detectLoginCaptchaText('点击完成验证'), true);
   assert.equal(detectLoginCaptchaText('网易七鱼企业登录'), false);
 
   assert.equal(extractLoginErrorText('欢迎登录\n账号或密码错误，请重新输入\n忘记密码'), '账号或密码错误，请重新输入');
