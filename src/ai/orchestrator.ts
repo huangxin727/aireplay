@@ -463,11 +463,71 @@ export class ReplyOrchestrator {
       recordClarifySlot(askedSlot);
       return { action:'reply', source:'clarify', replyText, askedSlot, hits:[], vision };
     };
-    const askScreenshotOrHandoff = (
+    const clarifyAlongIntent = async (params: {
+      fallbackQuestion: string;
+      fallbackReason: string;
+      matchedHits?: KnowledgeHit[];
+      v?: VisionAnalysis;
+      allowScreenshotHint?: boolean;
+      askedSlot?: string;
+    }): Promise<OrchestratorDecision> => {
+      if (asked) {
+        return handoff(params.fallbackReason, params.matchedHits ?? [], params.v);
+      }
+      if (replyGenerator.generateClarification) {
+        const hintQuery = [
+          input.userText,
+          params.v?.page && params.v.page !== '未知' ? params.v.page : '',
+          params.v?.module && params.v.module !== '未知' ? params.v.module : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const kbHints =
+          config.kb.enabled && kbRetriever && kbRetriever.size > 0 && hintQuery
+            ? kbRetriever
+                .search(hintQuery, 3, 0.15)
+                .map((h) => h.item.question || h.item.source)
+                .filter(Boolean)
+            : [];
+        const knownParts = [
+          activeDiagnosis?.terminal ? `终端=${activeDiagnosis.terminal}` : '',
+          activeDiagnosis?.page ? `页面=${activeDiagnosis.page}` : '',
+          activeDiagnosis?.goal ? `目标=${activeDiagnosis.goal}` : '',
+          activeDiagnosis?.billStatus ? `状态=${activeDiagnosis.billStatus}` : '',
+        ].filter(Boolean);
+        const dynamic = await replyGenerator
+          .generateClarification({
+            userText: input.userText,
+            history,
+            vision: params.v
+              ? {
+                  page: params.v.page,
+                  module: params.v.module,
+                  terminal: params.v.terminal,
+                  state: params.v.state,
+                  errorText: params.v.errorText,
+                  summary: params.v.summary,
+                }
+              : undefined,
+            kbHints,
+            knownFacts: knownParts.join('、') || undefined,
+            allowScreenshotHint: params.allowScreenshotHint,
+          })
+          .catch(() => null);
+        if (dynamic?.action === 'handoff') {
+          return handoff(dynamic.reason, params.matchedHits ?? [], params.v);
+        }
+        if (dynamic?.action === 'clarify') {
+          return clarifyImage(dynamic.question, params.askedSlot);
+        }
+      }
+      return clarifyImage(params.fallbackQuestion, params.askedSlot);
+    };
+    const askScreenshotOrHandoff = async (
       reason: string,
       matchedHits: KnowledgeHit[] = [],
       v?: VisionAnalysis,
-    ): OrchestratorDecision => {
+    ): Promise<OrchestratorDecision> => {
       if (
         !v &&
         !hasImages &&
@@ -479,10 +539,15 @@ export class ReplyOrchestrator {
         Boolean(visionAnalyzer) &&
         canBenefitFromScreenshot(userText)
       ) {
-        return clarifyImage(
-          '老师您好，仅凭文字暂时还不太好确认页面的具体情况，方便发一张完整的页面或报错截图给我看看吗？我先帮您核对一下~',
-          'screenshot',
-        );
+        return clarifyAlongIntent({
+          fallbackQuestion:
+            '老师您好，仅凭文字暂时还不太好确认页面的具体情况，方便发一张完整的页面或报错截图给我看看吗？我先帮您核对一下~',
+          fallbackReason: reason,
+          matchedHits,
+          v,
+          allowScreenshotHint: true,
+          askedSlot: 'screenshot',
+        });
       }
       return handoff(reason, matchedHits, v);
     };
@@ -635,15 +700,38 @@ export class ReplyOrchestrator {
     }
     if (unavailable) return clarifyImage(unavailable);
     if (visual?.question) {
-      if (!visual.unclear || !userText.trim() || isVagueUserQuery(userText))
+      if (!visual.unclear || !userText.trim() || isVagueUserQuery(userText)) {
+        if (visual.needsIntentClarify && !visual.conflict) {
+          return clarifyAlongIntent({
+            fallbackQuestion: visual.question,
+            fallbackReason: vision
+              ? `模块:${vision.module}，已追问仍无法明确客户意图，转交同事核实`
+              : '已追问仍无法明确客户意图，转交同事核实',
+            v: vision,
+            allowScreenshotHint: false,
+          });
+        }
         return clarifyImage(visual.question);
+      }
       // 看不清图片时，只采用能独立定位业务的客户文字，不能把模糊图的摘要带入检索或生成。
       const route = planWorkflow(userText);
       if (!route.rules.length && !route.question && !route.handoff) {
         const specific = targetedQuestion(userText);
         if (specific.reason) return handoff(specific.reason, [], vision);
         if (specific.ask) return clarifyImage(specific.ask);
-        if (!analyzeClinicTurn(userText,followUp).question) return clarifyImage(visual.question);
+        if (!analyzeClinicTurn(userText,followUp).question) {
+          if (visual.needsIntentClarify && !visual.conflict) {
+            return clarifyAlongIntent({
+              fallbackQuestion: visual.question,
+              fallbackReason: vision
+                ? `模块:${vision.module}，截图与文字仍需同事进一步核实`
+                : '截图与文字仍需同事进一步核实',
+              v: vision,
+              allowScreenshotHint: false,
+            });
+          }
+          return clarifyImage(visual.question);
+        }
       }
       vision = undefined;
     }
@@ -1169,7 +1257,7 @@ export class ReplyOrchestrator {
           : [];
     matchedWorkflowSpecs = findWorkflowSpecs(specLookupIds, routingText);
     matchedWorkflowEx = matchWorkflowException(matchedWorkflowSpecs, routingText, activeDiagnosis);
-    const reject = (reason:string): OrchestratorDecision => askScreenshotOrHandoff('答复复核未通过：'+reason, hits, vision);
+    const reject = (reason:string): Promise<OrchestratorDecision> => askScreenshotOrHandoff('答复复核未通过：'+reason, hits, vision);
     if (
       !fieldGuide && !vision && !hasImages && !complex && !queries.size &&
       topHit && topHit === originalTop && exactQuestion(userText,topHit) && exactAnswers.size===1 &&

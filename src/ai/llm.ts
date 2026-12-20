@@ -78,11 +78,70 @@ export interface QueryRewriteInput {
   visionSummary?: string;
 }
 
+export interface ClarificationInput {
+  userText: string;
+  history: ChatMessage[];
+  vision?: {
+    page?: string;
+    module?: string;
+    terminal?: string;
+    state?: string;
+    errorText?: string;
+    summary?: string;
+  };
+  kbHints?: string[];
+  knownFacts?: string;
+  allowScreenshotHint?: boolean;
+}
+
+export type ClarificationOutput =
+  | { action: 'clarify'; question: string }
+  | { action: 'handoff'; reason: string };
+
+export function parseClarificationOutput(raw: string): ClarificationOutput | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(candidate.slice(start, end + 1)) as {
+      action?: string;
+      question?: string;
+      reason?: string;
+    };
+    if (parsed.action === 'handoff') {
+      const reason = typeof parsed.reason === 'string' && parsed.reason.trim()
+        ? parsed.reason.trim().slice(0, 120)
+        : '客户诉求需同事进一步核实处理';
+      return { action: 'handoff', reason };
+    }
+    if (parsed.action === 'clarify' && typeof parsed.question === 'string') {
+      const q = cleanReplyTail(parsed.question).replace(/^["'“”]+|["'“”]+$/g, '').trim();
+      // 安全护栏：必须是简短追问，不可编造分步操作、不可暴露 AI/转人工/医疗建议
+      if (!q || q.length < 6 || q.length > 95) return null;
+      if (!/[？?吗呢哪什么还是呀哦]/.test(q)) return null;
+      if (/AI|人工智能|机器人|智能客服|人工客服|转人工|用法用量|用药建议|剂量|禁忌|根据资料|参考资料/i.test(q)) {
+        return null;
+      }
+      if (/(?:^|\n)\s*[123][.、．]/.test(q)) return null;
+      return { action: 'clarify', question: q };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export interface ReplyGenerator {
   verifyReply?(input: ReviewInput): Promise<ReviewResult>;
   generateReply(input: ReplyGeneratorInput): Promise<string>;
   /** 可选：单次结构化生成答复并附带原文引证，减少一次串行复核调用 */
   generateVerifiedReply?(input: VerifiedReplyInput): Promise<VerifiedReplyOutput>;
+  /** 可选：顺着客户原话与截图画面动态生成 1 句自然追问，或直接判定需转接同事 */
+  generateClarification?(input: ClarificationInput): Promise<ClarificationOutput | null>;
   /** 可选：结合多轮上下文与业务术语将口语/省略句改写为规范检索词 */
   planSearch?(input: QueryRewriteInput): Promise<SearchPlan | undefined>;
   rewriteQuery?(input: QueryRewriteInput): Promise<string | null>;
@@ -343,6 +402,69 @@ export class AiReplyGenerator implements ReplyGenerator {
         .replace(/^["'“”]+|["'“”]+$/g, '');
       if (!rewritten || rewritten.length > 60) return null;
       return rewritten;
+    } catch {
+      return null;
+    }
+  }
+
+  async generateClarification(input: ClarificationInput): Promise<ClarificationOutput | null> {
+    if (this.config.mode !== 'llm' || !this.openai) return null;
+
+    const recentHistory = input.history
+      .slice(-4)
+      .map((m) => `${m.role === 'user' ? '客户' : '客服'}: ${m.content.slice(0, 140)}`)
+      .join('\n');
+
+    const visionDesc = input.vision
+      ? [
+          input.vision.page && input.vision.page !== '未知' ? `页面=${input.vision.page}` : '',
+          input.vision.module && input.vision.module !== '未知' ? `模块=${input.vision.module}` : '',
+          input.vision.terminal && input.vision.terminal !== '未知' ? `终端=${input.vision.terminal}` : '',
+          input.vision.state ? `状态=${input.vision.state}` : '',
+          input.vision.errorText ? `报错=${input.vision.errorText}` : '',
+          input.vision.summary ? `画面=${input.vision.summary}` : '',
+        ]
+          .filter(Boolean)
+          .join(' | ')
+      : '';
+
+    const systemPrompt = [
+      '你是“光谱云诊”诊所软件的资深真人售后同事。',
+      '客户刚才的提问或截图暂时还不够具体，你的任务是：严格顺着客户刚才表达的意思和截图画面，问出 1 句自然、简短、直击重点的追问，把客户真正想解决的问题问清楚；如果这个问题本身已经明确且明显超出现有软件标准设置（例如需要定制开发、后台改数、权限/费用/医疗建议，或明显无法通过标准操作解决），直接判定转接同事。',
+      '硬性要求：',
+      '1. 严禁套用“请问您在哪个页面、想完成什么操作”“麻烦发一下截图”这种僵硬的万能模板！如果客户已经发了清晰的截图，绝不能再向他索要同一张截图。',
+      '2. 紧扣客户原话里的动词或对象去问（例如客户发处方笺打印图问“这个怎么分开” → 顺着问“老师您好，看您发的是处方打印预览~ 您是想把处方里的药品分开打成多张，还是想把某几项信息分开显示呢？”；客户问“这里能去掉吗” → 问清是想隐藏打印字段还是删掉这笔记录）。',
+      '3. 只问 1 个最关键的问题，20～70 字，自然有人情味；严禁编造操作步骤、菜单路径或功能承诺，严禁出现“AI / 机器人 / 人工客服 / 转人工 / 资料中提到”等字样。',
+      input.allowScreenshotHint
+        ? '4. 客户尚未发截图，仅在确实需要看页面或报错才能判断时，才可在问句末尾轻带一句“也可以顺手截个图给我看看”。'
+        : '4. 不要主动索要截图，直接顺着客户的意思把问题问清楚即可。',
+      '严格只输出 JSON（不要输出其他文字）：',
+      '- 需要追问清楚：{"action":"clarify","question":"给客户的自然追问"}',
+      '- 处理不了需直接转接同事：{"action":"handoff","reason":"简短内部转接原因"}',
+    ].join('\n');
+
+    const userPrompt = [
+      recentHistory ? `最近对话：\n${recentHistory}` : '',
+      input.knownFacts ? `已知事实（不要重复问）：${input.knownFacts}` : '',
+      visionDesc ? `客户本次截图识别：${visionDesc}` : '',
+      input.kbHints?.length ? `参考相关业务方向（仅用于帮助准确提问，不可直接编造步骤）：\n${input.kbHints.slice(0, 3).join('\n')}` : '',
+      `客户最新消息：${input.userText || '[仅发送了截图]'}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    try {
+      const completion = await this.complete('意图追问', {
+        model: this.config.model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: 0.2,
+        max_tokens: 180,
+        ...extraBodyForModel(this.config.baseUrl, this.config.model),
+      });
+      return parseClarificationOutput(completion.choices[0]?.message?.content ?? '');
     } catch {
       return null;
     }

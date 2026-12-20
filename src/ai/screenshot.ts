@@ -3,7 +3,24 @@ import { isVagueUserQuery } from '../kb/synonyms.js';
 
 export const requestDetail = '老师您好，麻烦发一下您想完成的操作和提示文字，或者直接补发一张清晰的完整页面/报错截图，我马上帮您看~';
 
-export function interpretScreenshot(text: string, vision: VisionAnalysis, count: number): { question?: string; routingText:string; conflict?:boolean; unclear?:boolean } {
+export function buildContextualScreenshotFallback(knownPage: string, text: string): string {
+  const clean = text.replace(/\s+/g, ' ').trim().replace(/[？?。！!]+$/, '');
+  if (knownPage && clean && clean.length <= 24) {
+    return `老师您好，看到您发的【${knownPage}】画面啦~ 您问的「${clean}」，方便具体说一下是想怎么调整，或者希望最后呈现成什么效果吗？`;
+  }
+  if (knownPage) {
+    return `老师您好，看到您在【${knownPage}】页面啦，方便具体说一下这一步想实现什么效果，或者遇到了什么提示吗？`;
+  }
+  return requestDetail;
+}
+
+export function interpretScreenshot(text: string, vision: VisionAnalysis, count: number): {
+  question?: string;
+  routingText: string;
+  conflict?: boolean;
+  unclear?: boolean;
+  needsIntentClarify?: boolean;
+} {
   const {page,terminal,issueType,errorText,focus} = vision;
   const unclear = () => ({question:requestDetail, routingText:text, unclear:true});
   const knownPage = page && page!=='未知' ? page : '';
@@ -17,11 +34,28 @@ export function interpretScreenshot(text: string, vision: VisionAnalysis, count:
   if (vision.conflict || differentTask || differentTerminal) {
     return {conflict:true,question:'老师您好，看截图和描述好像不太对应同一个操作，麻烦确认一下您现在要处理的是哪个页面、哪个终端上的问题呀？',routingText:text};
   }
-  if (issueType==='unknown' || issueType==='need_more_info') return unclear();
+  if (issueType==='unknown' || issueType==='need_more_info') {
+    if (knownPage && text.trim()) {
+      return {
+        question: buildContextualScreenshotFallback(knownPage, text),
+        routingText: [text, knownPage].filter(Boolean).join(' '),
+        unclear: true,
+        needsIntentClarify: true,
+      };
+    }
+    return {
+      ...unclear(),
+      needsIntentClarify: Boolean(text.trim() && !/^(这个|这里|这|咋回事|怎么回事|怎么办)[呢呀啊?？!！]*$/.test(text.trim())),
+    };
+  }
   if (count>1 && !vision.difference && !text.trim()) return unclear();
   const vague = !text.trim() || isVagueUserQuery(text) || /^(这个|这里|这|咋回事|怎么回事|怎么办)[呢呀啊?？!！]*$/.test(text.trim());
   if (vague && !errorText) {
-    return {question:knownPage ? '老师您好，看到您在【'+knownPage+'】页面啦，方便说一下这一步想完成什么操作，或者点击后有什么提示吗？' : requestDetail,routingText:text};
+    return {
+      question: buildContextualScreenshotFallback(knownPage, text),
+      routingText: text,
+      needsIntentClarify: Boolean(knownPage || text.trim()),
+    };
   }
   if (!knownPage && !errorText && !vision.summary) return unclear();
   // 规则只接收受限页面、当前终端和可识别的界面词。摘要和模型推理不能作为操作事实。

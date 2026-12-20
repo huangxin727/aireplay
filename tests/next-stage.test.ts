@@ -732,3 +732,110 @@ test('码上放心批发企业接口报错：首轮发官方绑定教程 → 次
   assert.equal(d3.action, 'handoff');
   assert.ok(d3.reason?.includes('远程'));
 });
+
+test('截图+口语短问（如处方打印预览+“这个怎么分开”）按客户原意动态追问，无法处理直接转接且不套固定模板', async () => {
+  const { parseClarificationOutput } = await import('../src/ai/llm.js');
+
+  // 1. 校验动态追问输出护栏
+  assert.deepEqual(
+    parseClarificationOutput('{"action":"clarify","question":"老师您好，看您发的是处方打印预览，您是想把处方里的药品分开打成多张，还是把某几项信息分开显示呢？"}'),
+    { action: 'clarify', question: '老师您好，看您发的是处方打印预览，您是想把处方里的药品分开打成多张，还是把某几项信息分开显示呢？' },
+  );
+  assert.deepEqual(
+    parseClarificationOutput('{"action":"handoff","reason":"自定义处方模板拆分需同事核实"}'),
+    { action: 'handoff', reason: '自定义处方模板拆分需同事核实' },
+  );
+  // 拦截含 AI/转人工/分步编造的非法输出
+  assert.equal(parseClarificationOutput('{"action":"clarify","question":"我是AI客服，请回复转人工吧？"}'), null);
+  assert.equal(parseClarificationOutput('{"action":"clarify","question":"1. 打开设置\n2. 点击保存可以吗？"}'), null);
+
+  const config = loadConfig();
+  config.ai.mode = 'echo';
+  config.kb.enabled = false;
+  config.vision.enabled = true;
+
+  const prescriptionVision = {
+    module: '问诊',
+    page: '处方打印' as const,
+    terminal: '电脑' as const,
+    state: '处方打印预览',
+    visibleActions: ['打印'],
+    errorText: '',
+    issueType: 'need_more_info' as const,
+    summary: '客户在处方打印预览页面询问如何将药品分开显示，截图仅展示当前处方笺样式',
+    reason: '未说明希望按何种维度拆分',
+  };
+
+  // 2. 开启 generateClarification：按客户“分开”原意精准提问
+  const store1 = new InMemorySessionStore();
+  let clarifyCalls = 0;
+  const bot1 = new ReplyOrchestrator({
+    config,
+    store: store1,
+    replyGenerator: {
+      async generateReply() { return '[NEED_HANDOFF]'; },
+      async generateClarification(inp) {
+        clarifyCalls += 1;
+        assert.equal(inp.userText, '这个怎么分开');
+        assert.equal(inp.vision?.page, '处方打印');
+        assert.equal(inp.allowScreenshotHint, false);
+        return {
+          action: 'clarify',
+          question: '老师您好，看您发的是处方打印预览~ 您是想把处方里的药品分开打成多张，还是想把某几项信息分开显示呢？',
+        };
+      },
+    },
+    visionAnalyzer: { async analyze() { return prescriptionVision; } },
+  });
+
+  const r1 = await bot1.decide({
+    sessionId: 'split-1',
+    uid: 'u1',
+    userText: '这个怎么分开',
+    images: ['data:image/png;base64,AAAA'],
+  });
+  assert.equal(r1.action, 'reply');
+  assert.equal(r1.source, 'clarify');
+  assert.equal(clarifyCalls, 1);
+  assert.ok(r1.replyText.includes('分开'));
+  assert.doesNotMatch(r1.replyText, /补发一张清晰的完整页面/);
+
+  // 3. 若动态追问判定处理不了 → 直接转接同事
+  const bot2 = new ReplyOrchestrator({
+    config,
+    store: new InMemorySessionStore(),
+    replyGenerator: {
+      async generateReply() { return '[NEED_HANDOFF]'; },
+      async generateClarification() {
+        return { action: 'handoff', reason: '客户需定制处方笺特殊拆分样式，转同事核实' };
+      },
+    },
+    visionAnalyzer: { async analyze() { return prescriptionVision; } },
+  });
+  const r2 = await bot2.decide({
+    sessionId: 'split-2',
+    uid: 'u2',
+    userText: '这个怎么分开',
+    images: ['data:image/png;base64,AAAA'],
+  });
+  assert.equal(r2.action, 'handoff');
+  assert.ok(r2.reason?.includes('定制处方笺'));
+
+  // 4. 离线兜底（无 generateClarification）也不再要求已发清晰截图的客户重发截图
+  const bot3 = new ReplyOrchestrator({
+    config,
+    store: new InMemorySessionStore(),
+    replyGenerator: { async generateReply() { return '[NEED_HANDOFF]'; } },
+    visionAnalyzer: { async analyze() { return prescriptionVision; } },
+  });
+  const r3 = await bot3.decide({
+    sessionId: 'split-3',
+    uid: 'u3',
+    userText: '这个怎么分开',
+    images: ['data:image/png;base64,AAAA'],
+  });
+  assert.equal(r3.action, 'reply');
+  assert.equal(r3.source, 'clarify');
+  assert.ok(r3.replyText.includes('处方打印'));
+  assert.ok(r3.replyText.includes('这个怎么分开'));
+});
