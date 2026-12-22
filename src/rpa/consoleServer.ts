@@ -446,7 +446,11 @@ export async function startConsoleServer(
   }>('/api/sessions', async (req) => {
     const rawStatus = req.query?.status;
     const status =
-      rawStatus === 'ai' || rawStatus === 'human' || rawStatus === 'transferred' || rawStatus === 'active'
+      rawStatus === 'ai' ||
+      rawStatus === 'human' ||
+      rawStatus === 'transferred' ||
+      rawStatus === 'resolved' ||
+      rawStatus === 'active'
         ? rawStatus
         : 'all';
     return runtime.querySessions({
@@ -887,6 +891,26 @@ export async function startConsoleServer(
         if (res) transferResult = res;
       }
       return { ok: true, transferResult };
+    },
+  );
+
+  app.post<{ Body: { sessionId?: string; sessionIds?: string[]; reason?: string } }>(
+    '/api/session/resolve',
+    async (req, reply) => {
+      const ids = Array.isArray(req.body?.sessionIds)
+        ? req.body.sessionIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        : req.body?.sessionId
+          ? [req.body.sessionId]
+          : [];
+      if (ids.length === 0) return reply.code(400).send({ error: 'sessionId required' });
+      const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim()
+        : '控制台手动标记已处理';
+      let count = 0;
+      for (const sid of ids) {
+        if (runtime.markSessionResolved(sid, reason)) count += 1;
+      }
+      return { ok: true, count };
     },
   );
 

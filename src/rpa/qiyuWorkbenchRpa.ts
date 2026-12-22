@@ -3068,22 +3068,71 @@ export class QiyuWorkbenchRpa {
       }
     }
 
-    const sidebarRows = await frame.evaluate(() => {
+    const sidebarScan = await frame.evaluate(() => {
       const w = window.innerWidth;
       const h = window.innerHeight;
+      const sectionHeaderRe = /^(?:[>v▼▶\s]*)(会话中|已离线|已结束|排队中)\s*[\(（](\d+)[\)）]/;
 
-      // 找到左侧会话栏中像“会话行”的候选容器，并去重（避免父子同时命中）
-      // 兼容左侧黑色主导航展开（约 180px，会话栏右边界可达 ~440px）与折叠（约 48px）两种布局
+      // 定位七鱼左侧栏分组标题：「会话中(N)」、「已离线(M)」、「已结束(K)」
+      // 严禁把「已离线 / 已结束」分组下的历史会话误当成当前进行中的会话！
+      let activeHeaderCount: number | null = null;
+      let activeHeaderBottom = 40;
+      let nextSectionTop = h;
+
+      const headerEls = Array.from(document.querySelectorAll('div, li, span, p, header')).filter((el) => {
+        if (el.closest('.msg, .msg-bubble, [class*="msg-list"], [class*="message-list"]')) return false;
+        const r = el.getBoundingClientRect();
+        if (r.left < w * 0.025 || r.right > w * 0.42 || r.top < 36 || r.bottom > h * 0.96) return false;
+        if (r.height < 14 || r.height > 54) return false;
+        const txt = ((el as HTMLElement).innerText || '').trim().replace(/\s+/g, ' ');
+        return txt.length <= 40 && sectionHeaderRe.test(txt);
+      });
+      // 只保留最内层分组标题节点
+      const leafHeaders = headerEls.filter(
+        (el) => !headerEls.some((other) => other !== el && el.contains(other)),
+      );
+      for (const el of leafHeaders) {
+        const txt = ((el as HTMLElement).innerText || '').trim().replace(/\s+/g, ' ');
+        const m = txt.match(sectionHeaderRe);
+        if (!m) continue;
+        const r = el.getBoundingClientRect();
+        if (m[1] === '会话中') {
+          activeHeaderCount = Number(m[2]);
+          activeHeaderBottom = Math.max(activeHeaderBottom, r.bottom);
+        } else if (m[1] === '已离线' || m[1] === '已结束') {
+          if (r.top >= activeHeaderBottom - 8 && r.top < nextSectionTop) {
+            nextSectionTop = r.top;
+          }
+        }
+      }
+
+      if (activeHeaderCount === 0) {
+        return { activeHeaderCount: 0 as number | null, rows: [] as Array<{
+          title: string;
+          snapshot: string;
+          isActive: boolean;
+          hasUnread: boolean;
+          centerX: number;
+          centerY: number;
+        }> };
+      }
+
+      // 找到左侧会话栏中像“会话行”的候选容器，并严格限定在「会话中」分组可视区域内
       const rawCandidates = Array.from(document.querySelectorAll('li, div')).filter((el) => {
         if (el.closest('.msg, .msg-bubble, [class*="msg-list"], [class*="message-list"]')) {
           return false;
         }
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || '1') === 0) {
+          return false;
+        }
         const r = el.getBoundingClientRect();
-        if (r.left < w * 0.025 || r.right > w * 0.38 || r.top < 40 || r.bottom > h * 0.96) {
+        if (r.left < w * 0.025 || r.right > w * 0.38 || r.top < activeHeaderBottom - 4 || r.bottom > Math.min(h * 0.96, nextSectionTop + 4)) {
           return false;
         }
         if (r.width < 110 || r.width > 360 || r.height < 40 || r.height > 104) return false;
         const text = ((el as HTMLElement).innerText || '').trim();
+        if (!text || sectionHeaderRe.test(text) || /^全部清除$/.test(text)) return false;
         // 真实会话行一般包含时间（如 11:42:05 或 11:42）或多行（标题 + 预览）
         return text.length >= 2 && (/\d{1,2}:\d{2}/.test(text) || text.includes('\n'));
       });
@@ -3093,7 +3142,7 @@ export class QiyuWorkbenchRpa {
         (el) => !rawCandidates.some((other) => other !== el && el.contains(other)),
       );
 
-      return leafRows.map((el, idx) => {
+      const rows = leafRows.map((el, idx) => {
         const text = ((el as HTMLElement).innerText || '').trim();
         const lines = text
           .split('\n')
@@ -3145,10 +3194,12 @@ export class QiyuWorkbenchRpa {
           centerY: Math.round(r.top + r.height / 2),
         };
       });
+      return { activeHeaderCount, rows };
     });
 
-    this.deps.runtime.updateQiyuSidebarState(
-      sidebarRows.length,
+    const sidebarRows = sidebarScan.rows;
+    this.deps.runtime.reconcileActiveQiyuSessions(
+      sidebarScan.activeHeaderCount,
       sidebarRows.map((r) => r.title),
     );
 
@@ -3334,19 +3385,19 @@ export class QiyuWorkbenchRpa {
 
   private async readActiveSessionTitle(frame: Frame, fallback: string): Promise<string> {
     const uiTabTitleRe =
-      /^(会话中|当前会话|排队中|已结束|全部会话|历史会话|未读|全部|搜索|在线|挂起|离线|会话转接|小休|忙碌)(\s*[\(（]\d+[\)）])?$/i;
+      /^(?:会话中|当前会话|排队中|已离线|已结束|全部会话|历史会话|未读|全部|搜索|在线|挂起|离线|会话转接|小休|忙碌|全部清除|New|当前会话时长.*|等待时长.*|排队时长.*|\d{1,2}:\d{2}(?::\d{2})?)(\s*[\(（]\d+[\)）])?$/i;
 
     const titleEl = await this.findFirstVisible(frame, this.selectors.activeSessionTitle);
     if (titleEl) {
       const text = (await titleEl.textContent().catch(() => ''))?.trim();
       if (text && !uiTabTitleRe.test(text)) return text;
     }
-    // 以聊天消息区/输入框的真实左边界为基准，只抓聊天窗口顶部的客户名称，绝不误抓左侧「会话中(2)」标签
+    // 以聊天消息区/输入框的真实左边界为基准，只抓聊天窗口顶部的客户名称，绝不误抓左侧「会话中(2)」或「当前会话时长 / New」标签
     const topTitle = await frame
       .evaluate(() => {
         const w = window.innerWidth;
         const uiRe =
-          /^(会话中|当前会话|排队中|已结束|全部会话|历史会话|未读|全部|搜索|在线|挂起|离线|会话转接|小休|忙碌)(\s*[\(（]\d+[\)）])?$/i;
+          /^(?:会话中|当前会话|排队中|已离线|已结束|全部会话|历史会话|未读|全部|搜索|在线|挂起|离线|会话转接|小休|忙碌|全部清除|New|当前会话时长.*|等待时长.*|排队时长.*|\d{1,2}:\d{2}(?::\d{2})?)(\s*[\(（]\d+[\)）])?$/i;
         const chatAnchor =
           document.querySelector('.msg-list, [class*="msg-list"], [class*="message-list"]') ||
           document.querySelector('[contenteditable="true"], textarea');

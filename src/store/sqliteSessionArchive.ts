@@ -236,7 +236,7 @@ export class SqliteSessionArchive {
           const rows = db
             .prepare(
               `SELECT * FROM sessions
-               WHERE status IN ('transferred', 'human') OR (status = 'ai' AND updated_at >= ?)
+               WHERE status IN ('transferred', 'human', 'resolved') OR (status = 'ai' AND updated_at >= ?)
                ORDER BY updated_at DESC
                LIMIT ?`,
             )
@@ -246,7 +246,7 @@ export class SqliteSessionArchive {
             sessionId: String(r.session_id),
             title: String(r.title || r.session_id),
             status:
-              r.status === 'transferred' || r.status === 'human' || r.status === 'ai'
+              r.status === 'transferred' || r.status === 'human' || r.status === 'ai' || r.status === 'resolved'
                 ? r.status
                 : 'transferred',
             lastVisitorText: typeof r.last_visitor_text === 'string' ? r.last_visitor_text : undefined,

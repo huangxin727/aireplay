@@ -377,6 +377,7 @@
     .status-pill.ai { background: var(--success-soft); color: var(--success); }
     .status-pill.human { background: var(--warn-soft); color: var(--warn); }
     .status-pill.transferred { background: #EEF2FF; color: #4338CA; }
+    .status-pill.resolved { background: #F1F5F9; color: #475569; }
     .ai-stage-tag {
       display: inline-flex;
       align-items: center;
@@ -986,6 +987,7 @@
               <div class="filter-pills" style="margin-right:4px">
                 <button class="filter-pill active" type="button" data-ovfilter="active" onclick="setOverviewSessionTab('active')">当前托管 (<span id="ovActiveCount">0</span>)</button>
                 <button class="filter-pill" type="button" data-ovfilter="transferred" onclick="setOverviewSessionTab('transferred')">已转接 (<span id="ovTransferredCount">0</span>)</button>
+                <button class="filter-pill" type="button" data-ovfilter="resolved" onclick="setOverviewSessionTab('resolved')">已结束 (<span id="ovResolvedCount">0</span>)</button>
                 <button class="filter-pill" type="button" data-ovfilter="all" onclick="setOverviewSessionTab('all')">全部 (<span id="ovAllCount">0</span>)</button>
               </div>
               <button class="sm" type="button" onclick="toggleAllContexts(true)">展开全部上下文</button>
@@ -1221,6 +1223,7 @@
               <button class="filter-pill" type="button" data-sfilter="ai" onclick="setSessionFilter('ai')">AI 接待中 (<span id="smAiCount">0</span>)</button>
               <button class="filter-pill" type="button" data-sfilter="human" onclick="setSessionFilter('human')">待人工接管 (<span id="smHumanCount">0</span>)</button>
               <button class="filter-pill" type="button" data-sfilter="transferred" onclick="setSessionFilter('transferred')">已转接 (<span id="smTransferredCount">0</span>)</button>
+              <button class="filter-pill" type="button" data-sfilter="resolved" onclick="setSessionFilter('resolved')">已结束 (<span id="smResolvedCount">0</span>)</button>
             </div>
             <div class="search-group">
               <input id="smSearch" type="text" placeholder="搜索会话标题、消息内容或转人工原因..." onkeydown="if(event.key==='Enter'){ smPage=1; loadSessionsView(); }" />
@@ -1738,6 +1741,8 @@
         const tStr = s.transferredAt ? ' · ' + new Date(s.transferredAt).toLocaleTimeString() : '';
         const target = s.transferredTo ? '已转至 ' + esc(s.transferredTo) + tStr : '已转接至人工客服组' + tStr;
         main = '<span class="status-pill transferred"><span class="sdot"></span>已转接人工</span><div class="src-note">' + target + '</div>';
+      } else if (s.status === 'resolved') {
+        main = '<span class="status-pill resolved"><span class="sdot"></span>已处理/结束</span>';
       } else if (s.status === 'human') {
         main = '<span class="status-pill human"><span class="sdot"></span>待人工接管</span>' + (s.handoffReason ? '<div class="src-note">' + esc(s.handoffReason) + '</div>' : '');
       } else {
@@ -2205,6 +2210,8 @@
       document.getElementById('smAiCount').textContent = data.aiCount;
       document.getElementById('smHumanCount').textContent = data.humanCount;
       document.getElementById('smTransferredCount').textContent = data.transferredCount || 0;
+      const smResEl = document.getElementById('smResolvedCount');
+      if (smResEl) smResEl.textContent = data.resolvedCount || 0;
       document.getElementById('smTotalLabel').textContent = '共 ' + data.total + ' 条匹配会话';
       document.getElementById('smPageNum').textContent = data.page + ' / ' + data.totalPages;
       document.getElementById('smPrevBtn').disabled = data.page <= 1;
@@ -2218,6 +2225,7 @@
       tbody.innerHTML = data.items.map(s => {
         const isHuman = s.status === 'human';
         const isTransferred = s.status === 'transferred';
+        const isResolved = s.status === 'resolved';
         const checked = smSelected.has(s.sessionId) ? 'checked' : '';
         return `
         <tr>
@@ -2240,9 +2248,11 @@
               <button class="xs" type="button" onclick="openSessionDrawer('${esc(s.sessionId)}')">${s.pendingDraft ? '编辑发送' : '查看详情'}</button>
               ${isTransferred
                 ? `<button class="${s.adoptedToKb ? 'xs' : 'soft-primary xs'}" type="button" onclick="adoptTransferredSession('${esc(s.sessionId)}')">${s.adoptedToKb ? '✓ 已沉淀' : '沉淀入库'}</button><button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
-                : isHuman
-                  ? `<button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
-                  : `<button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
+                : isResolved
+                  ? `<button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
+                  : isHuman
+                    ? `<button class="xs" type="button" onclick="resolveSessionNow('${esc(s.sessionId)}')">已处理</button><button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
+                    : `<button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
             </div>
             ${s.pendingDraft ? draftFeedback(s) : ''}
           </td>
@@ -2293,8 +2303,10 @@
           : ''}${isTransferred
           ? `<button class="sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`
           : isHuman
-            ? `<button class="soft-primary sm" type="button" onclick="transferSessionNow('${esc(s.sessionId)}').then(()=>openSessionDrawer('${esc(s.sessionId)}'))">转接客服组</button><button class="primary sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`
-            : `<button class="soft-primary sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">转人工接管</button>`}</div>`;
+            ? `<button class="sm" type="button" onclick="resolveSessionNow('${esc(s.sessionId)}').then(()=>closeSessionDrawer())">标记已处理</button><button class="soft-primary sm" type="button" onclick="transferSessionNow('${esc(s.sessionId)}').then(()=>openSessionDrawer('${esc(s.sessionId)}'))">转接客服组</button><button class="primary sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`
+            : s.status === 'resolved'
+              ? `<button class="sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`
+              : `<button class="soft-primary sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">转人工接管</button>`}</div>`;
       document.getElementById('sessionDrawerMask').classList.add('open');
     }
     function closeSessionDrawer() { document.getElementById('sessionDrawerMask').classList.remove('open'); }
@@ -2846,19 +2858,24 @@
 
       const tbody = document.getElementById('sessionsBody');
       const allSessions = data.sessions || [];
-      const activeSessions = allSessions.filter(s => s.status !== 'transferred');
+      const activeSessions = allSessions.filter(s => s.status === 'ai' || s.status === 'human');
       const transferredSessions = allSessions.filter(s => s.status === 'transferred');
+      const resolvedSessions = allSessions.filter(s => s.status === 'resolved');
       document.getElementById('ovActiveCount').textContent = activeSessions.length;
       document.getElementById('ovTransferredCount').textContent = transferredSessions.length;
+      const ovResEl = document.getElementById('ovResolvedCount');
+      if (ovResEl) ovResEl.textContent = resolvedSessions.length;
       document.getElementById('ovAllCount').textContent = allSessions.length;
       updateLiveSidebarBadge(data);
 
       const visibleSessions =
         ovSessionTab === 'transferred'
           ? transferredSessions
-          : ovSessionTab === 'all'
-            ? allSessions
-            : activeSessions;
+          : ovSessionTab === 'resolved'
+            ? resolvedSessions
+            : ovSessionTab === 'all'
+              ? allSessions
+              : activeSessions;
 
       latestSessionIds = visibleSessions.map(s => s.sessionId);
       latestSessionsMap = Object.fromEntries(allSessions.map(s => [s.sessionId, s]));
@@ -2868,7 +2885,7 @@
       const pageSessions = visibleSessions.slice(startIdx, startIdx + SESSION_PAGE_SIZE);
 
       document.getElementById('sessionTotalLabel').textContent =
-        (ovSessionTab === 'transferred' ? '已转接 ' : ovSessionTab === 'active' ? '当前托管 ' : '全部 ') +
+        (ovSessionTab === 'transferred' ? '已转接 ' : ovSessionTab === 'resolved' ? '已结束 ' : ovSessionTab === 'active' ? '当前托管 ' : '全部 ') +
         visibleSessions.length +
         ' 条会话';
       document.getElementById('sessionPageNum').textContent = String(sessionPage);
@@ -2902,7 +2919,9 @@
           const emptyMsg =
             ovSessionTab === 'transferred'
               ? '暂无已转接会话。成功转接至人工客服组的会话会自动归类到这里。'
-              : '暂无托管会话，新的客户咨询将在这里显示。可在下方测试知识库检索，或进入左侧「质量与学习」进行模拟客服对话。';
+              : ovSessionTab === 'resolved'
+                ? '暂无已结束会话。七鱼已离线/已处理归档的会话会保存在这里供随时查阅。'
+                : '暂无托管会话，新的客户咨询将在这里显示。可在下方测试知识库检索，或进入左侧「质量与学习」进行模拟客服对话。';
           tbody.innerHTML = '<tr class="empty-row"><td colspan="5" class="empty-state">' + emptyMsg + '</td></tr>';
         } else {
           tbody.innerHTML = pageSessions.map(s => {
@@ -2935,6 +2954,7 @@
 
             const isHuman = s.status === 'human';
             const isTransferred = s.status === 'transferred';
+            const isResolved = s.status === 'resolved';
             const hasDraft = Boolean(s.pendingDraft);
             return `
             <tr>
@@ -2966,9 +2986,11 @@
                   <button class="xs" type="button" onclick="toggleContext('${esc(s.sessionId)}')">${isOpen ? '收起上下文' : '查看上下文'}</button>
                   ${isTransferred
                     ? `<button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
-                    : isHuman
-                      ? `<button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
-                      : `<button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
+                    : isResolved
+                      ? `<button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
+                      : isHuman
+                        ? `<button class="xs" type="button" onclick="resolveSessionNow('${esc(s.sessionId)}')">已处理</button><button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
+                        : `<button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
                 </div>
                 ${hasDraft && !isOpen ? draftFeedback(s) : ''}
               </td>
@@ -3339,6 +3361,25 @@
       await refresh();
       if (currentView === 'sessions') await loadSessionsView();
     }
+    async function resolveSessionNow(sessionId) {
+      try {
+        const res = await fetch('/api/session/resolve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || '归档失败，请稍后重试', true);
+        } else {
+          showToast('已标记为已处理并归档到「已结束」');
+        }
+      } catch (err) {
+        showToast('归档请求异常：' + (err.message || err), true);
+      }
+      await refresh();
+      if (currentView === 'sessions') await loadSessionsView();
+    }
     async function toggleTakeover(sessionId, takeover) {
       if (takeover && !confirm('确认将该会话切换为人工接管并转接客服组？')) return;
       showToast(takeover ? '正在转人工并转接七鱼客服组...' : '正在恢复 AI 托管...');
@@ -3435,20 +3476,20 @@
       const sbCount = Number(statusData.qiyuSidebarCount || 0);
       const sbTitles = Array.isArray(statusData.qiyuSidebarTitles) ? statusData.qiyuSidebarTitles : [];
       const sbUpdatedAt = Number(statusData.qiyuSidebarUpdatedAt || 0);
-      const consoleActive = (statusData.sessions || []).filter(s => s.status !== 'transferred').length;
+      const consoleActive = (statusData.sessions || []).filter(s => s.status === 'ai' || s.status === 'human').length;
       if (!sbUpdatedAt) {
         badge.className = 'tag gray';
-        badge.textContent = '七鱼侧栏尚未巡检';
+        badge.textContent = '七鱼会话中尚未巡检';
         if (listEl) listEl.textContent = '';
         return;
       }
-      const hasGap = sbCount > consoleActive;
+      const hasGap = sbCount !== consoleActive;
       badge.className = hasGap ? 'tag warn' : 'tag green';
       badge.textContent = hasGap
-        ? `七鱼侧栏 ${sbCount} 条 · 控制台 ${consoleActive} 条（有差额，请核验）`
-        : `七鱼侧栏 ${sbCount} 条 · 控制台 ${consoleActive} 条（已对齐）`;
+        ? `七鱼会话中 ${sbCount} 条 · 控制台当前托管 ${consoleActive} 条（有差额，请核验）`
+        : `七鱼会话中 ${sbCount} 条 · 控制台当前托管 ${consoleActive} 条（已对齐）`;
       if (listEl) {
-        listEl.textContent = sbTitles.length ? '侧栏会话：' + sbTitles.join('、') : '当前七鱼侧栏无进行中会话';
+        listEl.textContent = sbTitles.length ? '会话中：' + sbTitles.join('、') : '当前七鱼「会话中(0)」无进行中会话';
       }
     }
 

@@ -93,7 +93,7 @@ export interface PendingDraft {
 export interface SessionSummary {
   sessionId: string;
   title: string;
-  status: 'ai' | 'human' | 'transferred';
+  status: 'ai' | 'human' | 'transferred' | 'resolved';
   lastVisitorText?: string;
   lastReplyText?: string;
   lastSource?: string;
@@ -1340,11 +1340,69 @@ export class RpaRuntimeController {
   private qiyuSidebarCount = 0;
   private qiyuSidebarTitles: string[] = [];
   private qiyuSidebarUpdatedAt = 0;
+  private consecutiveZeroActivePolls = 0;
 
   updateQiyuSidebarState(count: number, titles: string[]): void {
     this.qiyuSidebarCount = Math.max(0, count);
     this.qiyuSidebarTitles = titles.slice(0, 30);
     this.qiyuSidebarUpdatedAt = Date.now();
+  }
+
+  /**
+   * 对齐七鱼工作台左侧「会话中(N)」列表与控制台托管列表：
+   * 当七鱼 DOM 明确显示「会话中(0)」连续两次时，自动把已离线/已结束的旧托管会话归档为 resolved，
+   * 避免已经处理完或离开工作台的会话长期滞留在「待人工接管」。
+   */
+  reconcileActiveQiyuSessions(
+    activeHeaderCount: number | null,
+    activeTitles: string[],
+    now = Date.now(),
+  ): string[] {
+    const reportedCount = activeHeaderCount !== null ? activeHeaderCount : activeTitles.length;
+    this.updateQiyuSidebarState(reportedCount, activeTitles);
+    if (activeHeaderCount === 0) {
+      this.consecutiveZeroActivePolls += 1;
+    } else {
+      this.consecutiveZeroActivePolls = 0;
+      return [];
+    }
+    if (this.consecutiveZeroActivePolls < 2) {
+      return [];
+    }
+    const archivedIds: string[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.status !== 'human' && s.status !== 'ai') continue;
+      if (now - s.updatedAt < 10_000) continue;
+      this.markSessionResolved(s.sessionId, '七鱼工作台会话已结束/离线，自动归档', now);
+      archivedIds.push(s.sessionId);
+    }
+    if (archivedIds.length > 0) {
+      this.addLog(
+        'info',
+        `检测到七鱼「会话中(0)」，已自动归档 ${archivedIds.length} 条已结束/离线会话`,
+      );
+    }
+    return archivedIds;
+  }
+
+  markSessionResolved(sessionId: string, reason = '人工已处理归档', now = Date.now()): boolean {
+    const existing = this.sessions.get(sessionId);
+    if (!existing) return false;
+    if (existing.status === 'resolved') return true;
+    this.manualProgress.delete(sessionId);
+    this.store.setHumanTakeover(sessionId, false);
+    this.upsertSession(sessionId, {
+      status: 'resolved',
+      pendingDraft: undefined,
+      aiStage: 'idle',
+      aiStageDetail: reason,
+      aiStageAt: now,
+    });
+    const updated = this.sessions.get(sessionId);
+    if (updated) {
+      this.sessionArchive.saveSession(updated);
+    }
+    return true;
   }
 
   recordPollHeartbeat(): void {
@@ -1581,7 +1639,7 @@ export class RpaRuntimeController {
 
   querySessions(params: {
     q?: string;
-    status?: 'all' | 'active' | 'ai' | 'human' | 'transferred';
+    status?: 'all' | 'active' | 'ai' | 'human' | 'transferred' | 'resolved';
     page?: number;
     pageSize?: number;
   }) {
@@ -1589,6 +1647,7 @@ export class RpaRuntimeController {
     const aiCount = all.filter((s) => s.status === 'ai').length;
     const humanCount = all.filter((s) => s.status === 'human').length;
     const transferredCount = all.filter((s) => s.status === 'transferred').length;
+    const resolvedCount = all.filter((s) => s.status === 'resolved').length;
     const status = params.status ?? 'all';
     const q = (params.q ?? '').trim().toLowerCase();
 
@@ -1596,7 +1655,7 @@ export class RpaRuntimeController {
       status === 'all'
         ? all
         : status === 'active'
-          ? all.filter((s) => s.status !== 'transferred')
+          ? all.filter((s) => s.status === 'ai' || s.status === 'human')
           : all.filter((s) => s.status === status);
     if (q) {
       filtered = filtered.filter((s) =>
@@ -1629,6 +1688,7 @@ export class RpaRuntimeController {
       aiCount,
       humanCount,
       transferredCount,
+      resolvedCount,
       page,
       pageSize,
       totalPages,
@@ -2021,7 +2081,8 @@ export class RpaRuntimeController {
     const sessions = Array.from(this.sessions.values()).sort((a, b) => b.updatedAt - a.updatedAt);
     const humanCount = sessions.filter((s) => s.status === 'human').length;
     const transferredCount = sessions.filter((s) => s.status === 'transferred').length;
-    const activeCount = sessions.length - transferredCount;
+    const resolvedCount = sessions.filter((s) => s.status === 'resolved').length;
+    const activeCount = sessions.filter((s) => s.status === 'ai' || s.status === 'human').length;
     return {
       startedAt: this.startedAt,
       deployment: this.getDeploymentInfo(),
@@ -2054,6 +2115,7 @@ export class RpaRuntimeController {
       activeSessionsCount: activeCount,
       humanTakeoverCount: humanCount,
       transferredCount,
+      resolvedCount,
       handoffLearningPendingCount: this.handoffLearningStore.pendingCount(),
       currentActivity: this.currentActivity,
       lastPollAt: this.lastPollAt,

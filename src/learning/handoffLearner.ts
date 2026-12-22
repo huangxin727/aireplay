@@ -41,7 +41,7 @@ export interface HandoffSessionMessageLike {
 export interface HandoffSessionLike {
   sessionId: string;
   title: string;
-  status: 'ai' | 'human' | 'transferred';
+  status: 'ai' | 'human' | 'transferred' | 'resolved';
   lastVisitorText?: string;
   handoffReason?: string;
   transferredAt?: number;

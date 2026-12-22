@@ -1484,3 +1484,57 @@ test('主页面状态接口暴露七鱼侧栏实时会话数与标题，console.
   assert.ok(htmlRes.body.includes('id="liveSidebarBadge"'));
   assert.ok(htmlRes.body.includes('refreshLiveWorkbenchScreen'));
 });
+
+test('七鱼会话中(0)连续两次巡检自动归档已结束/离线待人工会话，并支持手动标记已处理', async (t) => {
+  const cfg = loadConfig();
+  cfg.console.authPassword = '';
+  cfg.console.allowRemote = false;
+  cfg.console.enableCaseDesk = false;
+  cfg.kb.vectorEnabled = false;
+
+  const store = new InMemorySessionStore();
+  const runtime = new RpaRuntimeController(cfg, store);
+  const oldTime = Date.now() - 30_000;
+
+  runtime.setSessionTakeover('sess-old-human', true, '检测到真人坐席手动回复');
+  // 模拟 30 秒前更新的旧待人工会话
+  runtime.getSessionDetail('sess-old-human')!.updatedAt = oldTime;
+  runtime.setSessionTakeover('sess-manual-resolve', true, '控制台手动切为人工接管');
+  runtime.getSessionDetail('sess-manual-resolve')!.updatedAt = Date.now();
+
+  assert.equal(runtime.getSnapshot().humanTakeoverCount, 2);
+  assert.equal(runtime.getSnapshot().activeSessionsCount, 2);
+
+  // 第 1 次看到会话中(0)：保守不立即归档（防短暂闪烁）
+  assert.deepEqual(runtime.reconcileActiveQiyuSessions(0, [], Date.now()), []);
+  assert.equal(runtime.getSnapshot().humanTakeoverCount, 2);
+
+  // 第 2 次连续看到会话中(0)：自动归档超过 10 秒未更新的旧会话，刚更新的新会话暂不误归档
+  const archived = runtime.reconcileActiveQiyuSessions(0, [], Date.now());
+  assert.deepEqual(archived, ['sess-old-human']);
+  assert.equal(runtime.getSessionDetail('sess-old-human')?.status, 'resolved');
+  assert.equal(store.isHumanTakeover('sess-old-human'), false);
+  assert.equal(runtime.getSnapshot().humanTakeoverCount, 1);
+  assert.equal(runtime.getSnapshot().resolvedCount, 1);
+
+  // 手动点击「已处理」归档剩余待人工会话
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/session/resolve',
+    payload: { sessionId: 'sess-manual-resolve' },
+  });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.json().count, 1);
+  assert.equal(runtime.getSessionDetail('sess-manual-resolve')?.status, 'resolved');
+  assert.equal(runtime.getSnapshot().activeSessionsCount, 0);
+  assert.equal(runtime.getSnapshot().humanTakeoverCount, 0);
+  assert.equal(runtime.getSnapshot().resolvedCount, 2);
+
+  const qRes = await app.inject({ method: 'GET', url: '/api/sessions?status=resolved' });
+  assert.equal(qRes.statusCode, 200);
+  assert.equal(qRes.json().total, 2);
+});
