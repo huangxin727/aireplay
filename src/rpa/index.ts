@@ -73,6 +73,7 @@ async function main() {
   const consoleServer = await startConsoleServer(runtime, config.port, config.host, {
     inspectSidebarDom: () => rpa.inspectSidebarDom(),
     transferSession: (sessionId) => rpa.triggerTransferCurrentSession(sessionId),
+    closeSession: (sessionId) => rpa.triggerCloseCurrentSession(sessionId),
     sendDraft: (sessionId, text, createdAt) => rpa.sendPendingDraft(sessionId, text, createdAt),
     setAgentOnline: (online) => rpa.setAgentOnlineState(online),
     loginQiyu: (input) => rpa.loginQiyuWithCredentials(input),

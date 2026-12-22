@@ -248,6 +248,9 @@ export async function startConsoleServer(
     transferSession?: (
       sessionId: string,
     ) => Promise<{ ok: boolean; alreadyGone?: boolean; message?: string; error?: string } | void>;
+    closeSession?: (
+      sessionId: string,
+    ) => Promise<{ ok: boolean; alreadyGone?: boolean; message?: string; error?: string }>;
     sendDraft?: (
       sessionId: string,
       text?: string,
@@ -911,6 +914,23 @@ export async function startConsoleServer(
         if (runtime.markSessionResolved(sid, reason)) count += 1;
       }
       return { ok: true, count };
+    },
+  );
+
+  app.post<{ Body: { sessionId?: string } }>(
+    '/api/session/close',
+    async (req, reply) => {
+      const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+      if (!sessionId) return reply.code(400).send({ error: 'sessionId required' });
+      if (debugHooks?.closeSession) {
+        const res = await debugHooks.closeSession(sessionId);
+        if (!res.ok) {
+          return reply.code(400).send({ ok: false, error: res.error || '结束会话失败' });
+        }
+        return { ok: true, alreadyGone: Boolean(res.alreadyGone), message: res.message || '已结束会话并归档' };
+      }
+      runtime.markSessionResolved(sessionId, '控制台已手动结束会话');
+      return { ok: true, message: '已结束会话并归档' };
     },
   );
 

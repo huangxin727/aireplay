@@ -2765,6 +2765,172 @@ export class QiyuWorkbenchRpa {
     }
   }
 
+  /**
+   * 控制台手动点击「结束会话」：
+   * 切到目标会话后点击七鱼聊天顶栏的「结束会话」（若会话已离线/已转接则点击「清除会话」），
+   * 自动确认弹窗并把该会话在控制台归档为「已结束/已处理」。
+   */
+  async triggerCloseCurrentSession(
+    sessionId: string,
+  ): Promise<{ ok: boolean; alreadyGone?: boolean; message?: string; error?: string }> {
+    const page = this.resolveWorkbenchPage();
+    if (!page) {
+      return { ok: false, error: '未检测到七鱼工作台页面，请先登录七鱼' };
+    }
+    const url = page.url().toLowerCase();
+    if (url.includes('/login') || !url.includes('/chat')) {
+      return { ok: false, error: '七鱼坐席当前未登录或不在会话页，请先重新登录七鱼' };
+    }
+
+    for (let i = 0; i < 30 && this.processingLock; i += 1) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (this.processingLock) {
+      return { ok: false, error: '工作台正忙（正在处理当前消息），请 3 秒后重试' };
+    }
+
+    this.processingLock = true;
+    try {
+      let chat = await this.resolveChatFrame(page);
+      const savedTitle = this.deps.runtime.getSessionDetail(sessionId)?.title ?? sessionId;
+      const switched = await this.activateSessionInSidebar(
+        page,
+        chat?.frame ?? page.mainFrame(),
+        sessionId,
+        savedTitle,
+      );
+      if (!switched) {
+        this.cleanupClosedSessionCaches(sessionId, savedTitle);
+        this.deps.runtime.markSessionResolved(sessionId, '该会话已不在七鱼会话中列表，已自动归档结束');
+        this.deps.runtime.addLog('info', `会话 [${savedTitle}] 已不在七鱼进行中列表，控制台已归档为已结束`, sessionId);
+        return { ok: true, alreadyGone: true, message: '该会话在七鱼中已结束/离线，控制台已同步归档' };
+      }
+
+      chat = await this.resolveChatFrame(page);
+      for (let i = 0; i < 8 && !chat; i += 1) {
+        chat = await this.resolveChatFrame(page);
+        if (!chat) await page.waitForTimeout(200);
+      }
+
+      const framesToSearch = Array.from(new Set([chat?.frame, page.mainFrame()].filter(Boolean) as Frame[]));
+      type CloseHit = { x: number; y: number; label: string; tier: number; area: number };
+      let hitBtn: CloseHit | null = null;
+      let hitFrame: Frame = chat?.frame ?? page.mainFrame();
+
+      for (const f of framesToSearch) {
+        const found = await f
+          .evaluate(() => {
+            const nodes = Array.from(
+              document.querySelectorAll('button, a, span, div, li, i, [title], [aria-label]'),
+            );
+            let best: { x: number; y: number; label: string; tier: number; area: number } | null = null;
+            for (const el of nodes) {
+              if (el.closest('.msg, .msg-bubble, [class*="msg-list"], [class*="message-list"]')) continue;
+              const rawText = ((el as HTMLElement).innerText || '').trim().replace(/\s+/g, '');
+              const title = (
+                el.getAttribute('title') ||
+                el.getAttribute('aria-label') ||
+                el.getAttribute('data-original-title') ||
+                ''
+              ).trim();
+              const tier =
+                /^(?:结束会话|手动结束会话|关闭会话|endsession)$/i.test(rawText)
+                  ? 1
+                  : /^(?:清除会话)$/.test(rawText)
+                    ? 2
+                    : /结束会话|关闭会话|清除会话|end\s*session/i.test(title)
+                      ? 3
+                      : 0;
+              if (!tier) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width < 12 || r.height < 12 || r.width > 200 || r.height > 72) continue;
+              if (r.left < 180 || r.top < 0 || r.bottom > window.innerHeight) continue;
+              const style = window.getComputedStyle(el);
+              if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || '1') === 0) {
+                continue;
+              }
+              const area = r.width * r.height;
+              const label = tier === 3 ? title : rawText;
+              if (!best || tier < best.tier || (tier === best.tier && area < best.area)) {
+                best = { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), label, tier, area };
+              }
+            }
+            return best;
+          })
+          .catch(() => null);
+        if (found && (!hitBtn || found.tier < hitBtn.tier || (found.tier === hitBtn.tier && found.area < hitBtn.area))) {
+          hitBtn = found;
+          hitFrame = f;
+        }
+      }
+
+      if (!hitBtn) {
+        this.cleanupClosedSessionCaches(sessionId, savedTitle);
+        this.deps.runtime.markSessionResolved(sessionId, '未检测到进行中的结束按钮（会话可能已结束），控制台已归档');
+        this.deps.runtime.addLog('info', `会话 [${savedTitle}] 未找到结束/清除按钮（可能已结束），控制台已归档`, sessionId);
+        return { ok: true, alreadyGone: true, message: '该会话在七鱼中可能已结束，控制台已同步归档' };
+      }
+
+      await page.mouse.click(hitBtn.x, hitBtn.y);
+      await page.waitForTimeout(450);
+
+      // 若七鱼弹出二次确认对话框（如“确认结束当前会话？”），自动点击「确定 / 确认」
+      for (const f of Array.from(new Set([hitFrame, page.mainFrame()]))) {
+        const confirmCoord = await f
+          .evaluate(() => {
+            const modalRoots = Array.from(
+              document.querySelectorAll('.ant-modal, .ant-popover, .m-modal, .u-modal, [role="dialog"], [class*="modal"], [class*="confirm"]'),
+            ).filter((root) => {
+              const st = window.getComputedStyle(root);
+              const r = root.getBoundingClientRect();
+              return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 60 && r.height > 40;
+            });
+            for (const root of modalRoots) {
+              const btns = Array.from(root.querySelectorAll('button, a, span')).filter((b) => {
+                const t = ((b as HTMLElement).innerText || '').trim().replace(/\s+/g, '');
+                if (!/^(?:确定|确认|确认结束|结束|确定结束|ok)$/i.test(t)) return false;
+                const r = b.getBoundingClientRect();
+                const st = window.getComputedStyle(b);
+                return r.width >= 20 && r.height >= 16 && st.display !== 'none' && st.visibility !== 'hidden';
+              });
+              if (btns.length > 0) {
+                const b = btns[0].getBoundingClientRect();
+                return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
+              }
+            }
+            return null;
+          })
+          .catch(() => null);
+        if (confirmCoord) {
+          await page.mouse.click(confirmCoord.x, confirmCoord.y);
+          await page.waitForTimeout(450);
+          break;
+        }
+      }
+
+      this.cleanupClosedSessionCaches(sessionId, savedTitle);
+      this.deps.runtime.markSessionResolved(sessionId, `已在七鱼工作台点击「${hitBtn.label}」结束会话`);
+      this.deps.runtime.addLog('info', `已手动结束会话 [${savedTitle}]（七鱼按钮：${hitBtn.label}）`, sessionId);
+      return { ok: true, message: `已在七鱼工作台执行「${hitBtn.label}」并归档` };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.deps.runtime.addLog('warn', `结束会话 [${sessionId}] 异常: ${msg}`, sessionId);
+      return { ok: false, error: msg };
+    } finally {
+      this.processingLock = false;
+    }
+  }
+
+  private cleanupClosedSessionCaches(sessionId: string, sessionTitle: string): void {
+    this.lastVisitorFingerprint.delete(sessionId);
+    this.lastStaffMessageCount.delete(sessionId);
+    this.sessionBaselineAt.delete(sessionId);
+    this.sidebarRowSnapshots.delete(sessionTitle);
+    this.startupVisitedTitles.delete(sessionTitle);
+    this.pendingDraftMeta.delete(sessionId);
+    this.debounce.clear(sessionId);
+  }
+
   /** 仅接受目标会话末尾的系统通知。客户及坐席自己输入的同名文本不作凭证。 */
   private async hasTransferNotice(frame: Frame, sessionId: string): Promise<boolean> {
     if (!sessionId || sessionId === 'active-session') return false;

@@ -2251,8 +2251,8 @@
                 : isResolved
                   ? `<button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
                   : isHuman
-                    ? `<button class="xs" type="button" onclick="resolveSessionNow('${esc(s.sessionId)}')">已处理</button><button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
-                    : `<button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
+                    ? `<button class="danger xs" type="button" onclick="closeSessionNow('${esc(s.sessionId)}')">结束会话</button><button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
+                    : `<button class="danger xs" type="button" onclick="closeSessionNow('${esc(s.sessionId)}')">结束会话</button><button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
             </div>
             ${s.pendingDraft ? draftFeedback(s) : ''}
           </td>
@@ -2303,10 +2303,10 @@
           : ''}${isTransferred
           ? `<button class="sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`
           : isHuman
-            ? `<button class="sm" type="button" onclick="resolveSessionNow('${esc(s.sessionId)}').then(()=>closeSessionDrawer())">标记已处理</button><button class="soft-primary sm" type="button" onclick="transferSessionNow('${esc(s.sessionId)}').then(()=>openSessionDrawer('${esc(s.sessionId)}'))">转接客服组</button><button class="primary sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`
+            ? `<button class="danger sm" type="button" onclick="closeSessionNow('${esc(s.sessionId)}').then(()=>closeSessionDrawer())">结束会话</button><button class="soft-primary sm" type="button" onclick="transferSessionNow('${esc(s.sessionId)}').then(()=>openSessionDrawer('${esc(s.sessionId)}'))">转接客服组</button><button class="primary sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`
             : s.status === 'resolved'
               ? `<button class="sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">恢复 AI 托管</button>`
-              : `<button class="soft-primary sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">转人工接管</button>`}</div>`;
+              : `<button class="danger sm" type="button" onclick="closeSessionNow('${esc(s.sessionId)}').then(()=>closeSessionDrawer())">结束会话</button><button class="soft-primary sm" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true).then(()=>openSessionDrawer('${esc(s.sessionId)}'))">转人工接管</button>`}</div>`;
       document.getElementById('sessionDrawerMask').classList.add('open');
     }
     function closeSessionDrawer() { document.getElementById('sessionDrawerMask').classList.remove('open'); }
@@ -2989,8 +2989,8 @@
                     : isResolved
                       ? `<button class="xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
                       : isHuman
-                        ? `<button class="xs" type="button" onclick="resolveSessionNow('${esc(s.sessionId)}')">已处理</button><button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
-                        : `<button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
+                        ? `<button class="danger xs" type="button" onclick="closeSessionNow('${esc(s.sessionId)}')">结束会话</button><button class="soft-primary xs" type="button" onclick="transferSessionNow('${esc(s.sessionId)}')">转接客服组</button><button class="primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', false)">恢复 AI</button>`
+                        : `<button class="danger xs" type="button" onclick="closeSessionNow('${esc(s.sessionId)}')">结束会话</button><button class="soft-primary xs" type="button" onclick="toggleTakeover('${esc(s.sessionId)}', true)">转人工</button>`}
                 </div>
                 ${hasDraft && !isOpen ? draftFeedback(s) : ''}
               </td>
@@ -3360,6 +3360,28 @@
       }
       await refresh();
       if (currentView === 'sessions') await loadSessionsView();
+    }
+    async function closeSessionNow(sessionId) {
+      if (!confirm('确认在七鱼工作台结束该会话并归档到「已结束」吗？')) return;
+      showToast('正在七鱼工作台结束该会话...');
+      try {
+        const res = await fetch('/api/session/close', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '结束会话失败，请稍后重试', true);
+        } else {
+          showToast(data.message || '已结束会话并归档');
+        }
+      } catch (err) {
+        showToast('结束会话请求异常：' + (err.message || err), true);
+      }
+      await refresh();
+      if (currentView === 'sessions') await loadSessionsView();
+      refreshLiveWorkbenchScreen(false);
     }
     async function resolveSessionNow(sessionId) {
       try {

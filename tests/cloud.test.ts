@@ -1537,4 +1537,27 @@ test('七鱼会话中(0)连续两次巡检自动归档已结束/离线待人工�
   const qRes = await app.inject({ method: 'GET', url: '/api/sessions?status=resolved' });
   assert.equal(qRes.statusCode, 200);
   assert.equal(qRes.json().total, 2);
+
+  // 一键「结束会话」接口：调用七鱼关闭钩子并支持无钩子降级归档
+  runtime.upsertSession('sess-close-1', { title: '康一诊所', status: 'ai', lastVisitorText: '明天吧' });
+  let closedId = '';
+  const appWithClose = await startConsoleServer(runtime, 0, '127.0.0.1', {
+    closeSession: async (sid) => {
+      closedId = sid;
+      runtime.markSessionResolved(sid, '已在七鱼工作台点击「结束会话」结束会话');
+      return { ok: true, message: '已在七鱼工作台执行「结束会话」并归档' };
+    },
+  });
+  t.after(async () => {
+    await appWithClose.close();
+  });
+  const closeRes = await appWithClose.inject({
+    method: 'POST',
+    url: '/api/session/close',
+    payload: { sessionId: 'sess-close-1' },
+  });
+  assert.equal(closeRes.statusCode, 200);
+  assert.equal(closeRes.json().ok, true);
+  assert.equal(closedId, 'sess-close-1');
+  assert.equal(runtime.getSessionDetail('sess-close-1')?.status, 'resolved');
 });
