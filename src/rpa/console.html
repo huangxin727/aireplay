@@ -494,6 +494,9 @@
     .ctx-system { align-self: center; background: #FFFBEB; border: 1px solid #FDE68A; color: #92400E; font-size: 12px; max-width: 92%; }
     .ctx-meta { font-size: 11.5px; color: var(--muted); margin-bottom: 4px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
     .ctx-imgs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .ctx-photo-nav { margin-bottom: 8px; }
+    .ctx-imgs a:focus { outline: 3px solid var(--primary); outline-offset: 2px; border-radius: 6px; }
+    .ctx-imgs a { display: inline-flex; align-items: center; min-height: 48px; }
     .ctx-imgs img { max-width: 220px; max-height: 150px; border-radius: 6px; border: 1px solid var(--line-strong); cursor: zoom-in; object-fit: contain; background: #fff; }
 
     /* ===== 下方三栏运营与运维区 ===== */
@@ -1959,6 +1962,27 @@
       return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
 
+    function customerPhotoNav(messages) {
+      const count = messages.reduce((n,m) => n + (m.role === 'visitor' ? m.images?.length || 0 : 0), 0);
+      return count ? `<button type="button" class="xs ctx-photo-nav" onclick="locateCustomerPhoto(this)">定位最新客户图片（共 ${count} 张）</button>` : '';
+    }
+
+    function locateCustomerPhoto(button) {
+      const photos = button.nextElementSibling.querySelectorAll('.ctx-visitor .ctx-imgs a');
+      const photo = photos[photos.length - 1];
+      if (!photo) return;
+      photo.focus({preventScroll:true});
+      photo.scrollIntoView({block:'center',inline:'nearest'});
+    }
+
+    function contextImages(message) {
+      if (!message.images?.length) return '';
+      return '<div class="ctx-imgs">' + message.images.map(url => {
+        const src = esc(url.startsWith('data:image/') ? url : '/api/img?url=' + encodeURIComponent(url));
+        return `<a href="${src}" target="_blank" rel="noopener" title="查看原图"><img src="${src}" loading="lazy" alt="聊天截图" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span hidden>图片加载失败，点击打开原图或在七鱼中核对</span></a>`;
+      }).join('') + '</div>';
+    }
+
     function formatUptime(startedAt) {
       if (!startedAt) return '运行正常';
       const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
@@ -2282,6 +2306,7 @@
       if (s.diagnosis) parts.push('<div class="diag-note">' + esc(s.diagnosis) + '</div>');
       if (s.pendingDraft) parts.push(renderDraftCard(s, 'drawer'));
       const msgs = s.messages || [];
+      parts.push(customerPhotoNav(msgs));
       parts.push('<div class="ctx-list" style="max-height:none">' + (msgs.length ? msgs.map((m, idx) => {
         const t = new Date(m.time).toLocaleTimeString();
         const roleLabel = m.role === 'visitor' ? '客户' : m.role === 'staff' ? '人工客服' : m.role === 'ai' ? 'AI 客服' : '系统/转接';
@@ -2289,12 +2314,7 @@
         const adoptBtn = (m.role === 'staff' || m.role === 'visitor')
           ? `<button class="primary xs" type="button" onclick="adoptFromSession('${esc(s.sessionId)}', ${idx})">采纳入库</button>`
           : '';
-        const imgsHtml = (m.images && m.images.length)
-          ? `<div class="ctx-imgs">${m.images.map(u => {
-              const src = u.startsWith('data:image/') ? u : '/api/img?url=' + encodeURIComponent(u);
-              return `<a href="${esc(src)}" target="_blank" rel="noopener"><img src="${esc(src)}" loading="lazy" alt="聊天截图" /></a>`;
-            }).join('')}</div>`
-          : '';
+        const imgsHtml = contextImages(m);
         return `<div class="ctx-msg ${cls}"><div class="ctx-meta"><span>${roleLabel} · ${t}${m.meta ? ' · ' + esc(m.meta) : ''}</span>${adoptBtn}</div><div>${esc(m.text)}</div>${imgsHtml}</div>`;
       }).join('') : '<div class="empty-state">暂无消息记录</div>') + '</div>');
       document.getElementById('drawerBody').innerHTML = parts.join('');
@@ -2939,6 +2959,7 @@
             const isOpen = expandedSessions.has(s.sessionId);
             const ctxHtml = isOpen
               ? `<tr class="ctx-row"><td colspan="5">
+                  ${customerPhotoNav(msgs)}
                   <div class="ctx-list" data-sid="${esc(s.sessionId)}">${
                     msgs.length
                       ? msgs.map((m, idx) => {
@@ -2948,12 +2969,7 @@
                           const adoptBtn = (m.role === 'staff' || m.role === 'visitor')
                             ? `<button class="primary xs" type="button" onclick="adoptFromSession('${esc(s.sessionId)}', ${idx})">采纳入库</button>`
                             : '';
-                          const imgsHtml = (m.images && m.images.length)
-                            ? `<div class="ctx-imgs">${m.images.map(u => {
-                                const src = u.startsWith('data:image/') ? u : '/api/img?url=' + encodeURIComponent(u);
-                                return `<a href="${esc(src)}" target="_blank" rel="noopener"><img src="${esc(src)}" loading="lazy" alt="聊天截图" /></a>`;
-                              }).join('')}</div>`
-                            : '';
+                          const imgsHtml = contextImages(m);
                           return `<div class="ctx-msg ${cls}"><div class="ctx-meta"><span>${roleLabel} · ${t}${m.meta ? ' · ' + esc(m.meta) : ''}</span>${adoptBtn}</div><div>${esc(m.text)}</div>${imgsHtml}</div>`;
                         }).join('')
                       : '<div style="color:var(--muted);font-size:12.5px">暂无上下文记录（等待新消息进线）</div>'

@@ -1257,6 +1257,9 @@ export class QiyuWorkbenchRpa {
 
     // 读取当前会话的访客消息（含文本和图片截图）与真实客服消息（自动过滤七鱼系统提示）
     const visitorMsgs = await this.readVisitorMessages(frame);
+    // 会话记录按页面气泡顺序同步；AI 合并的本轮文本和借用的上一轮截图只用于推理。
+    const synced = await this.syncSessionTimelineFromDom(frame, sessionId, sessionTitle);
+    if (synced === 'switched') return false;
     if (visitorMsgs.length === 0) return false;
 
     const staffMsgs = (await this.readMessageTexts(frame, this.selectors.staffMessages)).filter(
@@ -1287,7 +1290,6 @@ export class QiyuWorkbenchRpa {
           aiStageDetail: '未处理：启动前已回复的历史基线，等待客户发下一条新消息',
           aiStageAt: Date.now(),
         });
-        await this.syncSessionTimelineFromDom(frame, sessionId, sessionTitle);
         this.deps.runtime.addLog(
           'info',
           `已建立会话 [${sessionTitle} / ${sessionId}] 基线（访客 ${visitorMsgs.length} 条，客服 ${staffMsgs.length} 条）`,
@@ -1314,7 +1316,7 @@ export class QiyuWorkbenchRpa {
           const latestStaffMsg = staffMsgs[staffMsgs.length - 1] ?? '';
           const sentByAi = this.aiSentTexts.get(sessionId);
           if (latestStaffMsg && !sentByAi?.has(normalizeForCompare(latestStaffMsg))) {
-            this.deps.runtime.appendSessionMessage(sessionId, sessionTitle, {
+            if (!synced?.staff) this.deps.runtime.appendSessionMessage(sessionId, sessionTitle, {
               role: 'staff',
               text: latestStaffMsg,
               meta: '人工手动回复（可一键采纳入库）',
@@ -1346,8 +1348,6 @@ export class QiyuWorkbenchRpa {
           this.deps.runtime.addLog('info', '已重新核对本轮消息，恢复原草稿等待确认', sessionId);
         }
       }
-      // 即使访客没发新消息，若检测到人工发了新回复，也实时把 DOM 气泡同步进控制台上下文
-      await this.syncSessionTimelineFromDom(frame, sessionId, sessionTitle);
       return false;
     }
 
@@ -1378,8 +1378,6 @@ export class QiyuWorkbenchRpa {
     }
 
     if (this.deps.store.isHumanTakeover(sessionId)) {
-      // 客户换题后立即采集新问题，避免下一条人工答复仍被归给旧问题。
-      await this.syncSessionTimelineFromDom(frame,sessionId,sessionTitle);
       this.lastVisitorFingerprint.set(sessionId, fingerprint);
       this.deps.runtime.upsertSession(sessionId, {
         title: sessionTitle,
@@ -1432,10 +1430,10 @@ export class QiyuWorkbenchRpa {
       title: sessionTitle,
       lastVisitorText: displayVisitorText,
     });
-    this.deps.runtime.appendSessionMessage(sessionId, sessionTitle, {
+    if (!synced?.visitor) this.deps.runtime.appendSessionMessage(sessionId, sessionTitle, {
       role: 'visitor',
-      text: displayVisitorText,
-      images: rawImageUrls.length > 0 ? rawImageUrls : undefined,
+      text: cleanText || `[发送了 ${turn.imageUrls.length} 张图片]`,
+      images: turn.imageUrls.length > 0 ? turn.imageUrls : undefined,
     });
     this.deps.runtime.addLog(
       'info',
@@ -3322,10 +3320,10 @@ export class QiyuWorkbenchRpa {
     frame: Frame,
     sessionId: string,
     sessionTitle: string,
-  ): Promise<void> {
+  ): Promise<{visitor:boolean; staff:boolean} | 'switched' | undefined> {
     const rawBubbles = await frame
       .evaluate(() => {
-        const nodes = Array.from(document.querySelectorAll('.msg.msg-left, .msg.msg-right'));
+        const nodes = Array.from(document.querySelectorAll('.msg-left, .msg-right'));
         return nodes
           .slice(-30)
           .map((el) => {
@@ -3334,41 +3332,48 @@ export class QiyuWorkbenchRpa {
             const clone = bubble.cloneNode(true) as HTMLElement;
             clone.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
             const text = (clone.innerText || clone.textContent || '').trim();
-            const imgs = Array.from(bubble.querySelectorAll('img'))
+            const identity = bubble.closest<HTMLElement>('[data-msg-id],[data-message-id],[data-msgid]')?.dataset;
+            const messageId = identity?.msgId || identity?.messageId || identity?.msgid;
+            const imgs = Array.from(el.querySelectorAll('img'))
               .filter((img) => {
+                if (img.closest('[class*="avatar" i],[class*="emoji" i],.msg-footer,.msg-time')) return false;
                 const r = img.getBoundingClientRect();
-                return Boolean(img.src) && Math.max(img.naturalWidth || 0, r.width || 0) >= 56;
+                return Math.max(img.naturalWidth, img.naturalHeight, r.width, r.height) >= 56;
               })
-              .map((img) => img.src);
+              .map((img) => img.src || img.currentSrc)
+              .filter(Boolean);
             const display =
               text && imgs.length > 0 ? `${text} [+${imgs.length}张图片]` : text || (imgs.length > 0 ? `[发送了 ${imgs.length} 张图片]` : '');
-            return { isLeft, text: display, images: imgs };
+            return { isLeft, text: display, images: imgs, messageId };
           })
           .filter((item) => item.text.length > 0);
       })
       .catch(() => []);
 
+    if (await this.readActiveSessionId(frame.page(), frame) !== sessionId) return 'switched';
     if (rawBubbles.length === 0) return;
 
     const sentByAi = this.aiSentTexts.get(sessionId);
     const mapped = rawBubbles.map((b) => {
       const images = b.images.length > 0 ? b.images : undefined;
       if (b.isLeft) {
-        return { role: 'visitor' as const, text: b.text, images };
+        return { role: 'visitor' as const, text: b.text, images, messageId:b.messageId };
       }
       if (!images && isQiyuSystemNotice(b.text)) {
-        return { role: 'system' as const, text: b.text, meta: '七鱼系统提示' };
+        return { role: 'system' as const, text: b.text, meta: '七鱼系统提示', messageId:b.messageId };
       }
       const isAi = Boolean(sentByAi?.has(normalizeForCompare(b.text)));
       return {
         role: isAi ? ('ai' as const) : ('staff' as const),
         text: b.text,
+        messageId:b.messageId,
         meta: isAi ? 'AI 回复' : '人工客服',
         images,
       };
     });
 
     this.deps.runtime.syncDomTimeline(sessionId, sessionTitle, mapped);
+    return {visitor:mapped.some(m => m.role === 'visitor'), staff:mapped.some(m => m.role === 'staff')};
   }
 
   private async isLastMessageFromVisitor(frame: Frame): Promise<boolean> {

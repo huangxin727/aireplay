@@ -1,4 +1,5 @@
 import {businessNodes, classifyBusiness} from '../domain/business.js';
+import { imageIdentity } from './visitorTurn.js';
 import {detectDomains} from '../ai/multiQuestion.js';
 import {configurePhrases} from '../learning/phrases.js';
 import {loadCorrections, prepareCorrection, reviewKey, commitReviewedCorrection, type Correction} from '../kb/corrections.js';
@@ -52,6 +53,7 @@ export interface ReplyEvidence {
   hasVideo:boolean;source:string;
 }
 export interface SessionMessageEntry {
+  messageId?: string;
   evidence?:ReplyEvidence;
   role: 'visitor' | 'ai' | 'staff' | 'system';
   text: string;
@@ -1166,7 +1168,7 @@ export class RpaRuntimeController {
   syncDomTimeline(
     sessionId: string,
     title: string,
-    domMessages: Array<{ role: 'visitor' | 'ai' | 'staff' | 'system'; text: string; meta?: string; images?: string[] }>,
+    domMessages: Array<Omit<SessionMessageEntry,'time'>>,
   ): void {
     const existing = this.upsertSession(sessionId, { title });
     this.observeStaffTurn(sessionId,domMessages);
@@ -1186,27 +1188,39 @@ export class RpaRuntimeController {
       return;
     }
 
-    // 已有上下文时，仅追加末尾尚未记录的新气泡（防止重复，同时补齐已有气泡缺失的图片）
-    const existingByKey = new Map<string, SessionMessageEntry>();
-    for (const m of existing.messages.slice(-30)) {
-      existingByKey.set(`${m.role}:${m.text.replace(/\s+/g, '')}`, m);
-    }
-    const tail = domMessages.slice(-12);
+    // 从后向前对齐，每个已有气泡只能匹配一次。迟到的截图放回对应回复之前。
+    const tail = domMessages.slice(-30);
+    const available = existing.messages.slice(-80).reverse();
+    const imageKey = (images?: string[]) => JSON.stringify((images ?? []).map(imageIdentity));
+    const keys = new Map(available.map(m => [m, imageKey(m.images)]));
+    const caption = (text: string) => text.replace(/\s+/g,'').replace(/\[\+\d+张(?:截图|图片)\]$/, '');
+    let insertAt = existing.messages.length;
     let added = false;
     let addedLearningTurn = false;
-    for (const m of tail) {
-      const key = `${m.role}:${m.text.replace(/\s+/g, '')}`;
-      const prev = existingByKey.get(key);
+    const now = Date.now();
+    for (const m of tail.reverse()) {
+      const key = imageKey(m.images);
+      const byId = m.messageId && available.find(p => p.role === m.role && p.messageId === m.messageId);
+      const prev = byId || available.find(p =>
+        p.role === m.role && !(p.messageId && m.messageId) && caption(p.text) === caption(m.text)
+        && (keys.get(p) === key || !p.images?.length || !m.images?.length));
       if (prev) {
-        if ((!prev.images || prev.images.length === 0) && m.images && m.images.length > 0) {
+        available.splice(available.indexOf(prev), 1);
+        insertAt = existing.messages.indexOf(prev);
+        if (!prev.messageId && m.messageId) {
+          prev.messageId = m.messageId;
+          added = true;
+        }
+        if (m.images?.length && (m.images.length >= (prev.images?.length ?? 0))
+          && m.images.some((url,i) => url !== prev.images?.[i])) {
           prev.images = m.images;
+          prev.text = m.text;
           added = true;
         }
         continue;
       }
-      const entry: SessionMessageEntry = { ...m, time: Date.now() };
-      existing.messages.push(entry);
-      existingByKey.set(key, entry);
+      const entry: SessionMessageEntry = { ...m, time: existing.messages[insertAt]?.time ?? now };
+      existing.messages.splice(insertAt, 0, entry);
       added = true;
       if (m.role === 'staff' || m.role === 'visitor') {
         addedLearningTurn = true;

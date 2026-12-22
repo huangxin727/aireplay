@@ -9,7 +9,7 @@ export interface VisitorBubble {
   afterStaff: boolean;
 }
 
-function imageIdentity(src: string) {
+export function imageIdentity(src: string) {
   try {
     const url = new URL(src);
     for (const key of [...url.searchParams.keys()]) {
