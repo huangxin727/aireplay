@@ -1337,6 +1337,15 @@ export class RpaRuntimeController {
 
   private lastPollAt = 0;
   private pollCount = 0;
+  private qiyuSidebarCount = 0;
+  private qiyuSidebarTitles: string[] = [];
+  private qiyuSidebarUpdatedAt = 0;
+
+  updateQiyuSidebarState(count: number, titles: string[]): void {
+    this.qiyuSidebarCount = Math.max(0, count);
+    this.qiyuSidebarTitles = titles.slice(0, 30);
+    this.qiyuSidebarUpdatedAt = Date.now();
+  }
 
   recordPollHeartbeat(): void {
     const now = Date.now();
@@ -2050,6 +2059,9 @@ export class RpaRuntimeController {
       lastPollAt: this.lastPollAt,
       pollCount: this.pollCount,
       pollIntervalMs: this.config.rpa.pollIntervalMs,
+      qiyuSidebarCount: this.qiyuSidebarCount,
+      qiyuSidebarTitles: [...this.qiyuSidebarTitles],
+      qiyuSidebarUpdatedAt: this.qiyuSidebarUpdatedAt,
       health: this.getHealthReport(),
       sessions,
       logs: this.logs.slice(0, 60),

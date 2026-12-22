@@ -1029,6 +1029,39 @@
           </div>
         </section>
 
+        <!-- 七鱼工作台实时画面（主页面直接核验是否漏会话） -->
+        <section class="card" id="liveScreenSection" style="margin-bottom:18px">
+          <div class="card-head">
+            <div class="card-title-wrap">
+              <h2 class="card-title">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+                七鱼工作台实时画面
+              </h2>
+              <p class="card-desc">直接对照云端七鱼左侧会话栏与聊天窗口，第一时间核验是否有漏检或掉线</p>
+            </div>
+            <div class="head-actions" style="flex-wrap:wrap">
+              <span id="liveSidebarBadge" class="tag gray" style="font-size:12px">七鱼侧栏检测中...</span>
+              <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:var(--muted);cursor:pointer;margin:0 4px">
+                <input type="checkbox" id="liveScreenAutoToggle" checked onchange="toggleLiveScreenAuto(this.checked)" />
+                自动刷新(5秒)
+              </label>
+              <button class="xs" type="button" id="btnRefreshLiveScreen" onclick="refreshLiveWorkbenchScreen(true)">立即刷新</button>
+              <button class="xs" type="button" id="btnToggleLiveScreen" onclick="toggleLiveScreenCollapse()">收起画面</button>
+              <button class="soft-primary xs" type="button" onclick="openQiyuLoginModal()" title="打开远程交互画布(noVNC)或重新登录七鱼">远程交互 / 登录</button>
+            </div>
+          </div>
+          <div id="liveScreenBody" style="padding:12px 16px 16px">
+            <div id="liveScreenMeta" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-bottom:8px">
+              <span>正在抓取七鱼实时画面...</span>
+              <span id="liveScreenSidebarList" style="color:var(--ink-2)"></span>
+            </div>
+            <div style="border:1px solid var(--line);border-radius:10px;background:#0f172a;overflow:hidden;min-height:240px;display:flex;align-items:center;justify-content:center;position:relative">
+              <img id="liveScreenImg" alt="七鱼工作台实时画面" onclick="openLiveScreenLightbox()" title="点击放大全屏核验" style="width:100%;max-height:540px;object-fit:contain;display:none;cursor:zoom-in" />
+              <div id="liveScreenPlaceholder" style="color:#94a3b8;font-size:13px;padding:36px 16px;text-align:center">正在连接云端七鱼浏览器画面...</div>
+            </div>
+          </div>
+        </section>
+
         <div class="ops-grid">
           <section class="card ops-card" id="knowledgeSection">
             <div class="card-head">
@@ -1595,6 +1628,23 @@
     </div>
   </div>
 
+  <!-- 云端七鱼实时画面放大核验弹窗 -->
+  <div id="liveScreenLightbox" class="modal-mask" onclick="if(event.target===this) closeLiveScreenLightbox()">
+    <div class="modal-box" style="width:min(94vw,1280px);max-width:94vw;padding:14px 16px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px">
+        <strong style="font-size:14.5px">七鱼工作台实时画面（放大核验）</strong>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button class="xs" type="button" onclick="refreshLiveWorkbenchScreen(true)">立即刷新</button>
+          <button class="soft-primary xs" type="button" onclick="closeLiveScreenLightbox();openQiyuLoginModal()">远程交互 / noVNC</button>
+          <button class="primary xs" type="button" onclick="closeLiveScreenLightbox()">关闭</button>
+        </div>
+      </div>
+      <div style="background:#0f172a;border-radius:10px;overflow:auto;max-height:80vh;display:flex;justify-content:center">
+        <img id="liveScreenLightboxImg" alt="七鱼实时画面大图" style="max-width:100%;height:auto;display:block" />
+      </div>
+    </div>
+  </div>
+
   <!-- 云端七鱼登录与画面诊断 / noVNC 安全通道弹窗 -->
   <div id="qiyuLoginModal" class="modal-mask" onclick="if(event.target===this) closeQiyuLoginModal()">
     <div id="qiyuLoginModalBox" class="modal-box" style="max-width:720px;max-height:92vh;overflow-y:auto">
@@ -1862,6 +1912,9 @@
       document.querySelectorAll('.nav-item[data-view]').forEach(a => {
         a.classList.toggle('active', a.dataset.view === view);
       });
+      if (view === 'overview') {
+        refreshLiveWorkbenchScreen(false);
+      }
       if (!skipHash) {
         history.replaceState(null, '', '#' + view);
       }
@@ -2798,6 +2851,7 @@
       document.getElementById('ovActiveCount').textContent = activeSessions.length;
       document.getElementById('ovTransferredCount').textContent = transferredSessions.length;
       document.getElementById('ovAllCount').textContent = allSessions.length;
+      updateLiveSidebarBadge(data);
 
       const visibleSessions =
         ovSessionTab === 'transferred'
@@ -3340,11 +3394,120 @@
     }
 
     switchView(resolveHashView(location.hash), true);
+    let liveScreenAutoRefresh = true;
+    let liveScreenCollapsed = false;
+    let liveScreenBusy = false;
+    let liveScreenLastDataUrl = '';
+
+    function toggleLiveScreenAuto(enabled) {
+      liveScreenAutoRefresh = Boolean(enabled);
+      if (liveScreenAutoRefresh && !liveScreenCollapsed) {
+        refreshLiveWorkbenchScreen(true);
+      }
+    }
+
+    function toggleLiveScreenCollapse() {
+      liveScreenCollapsed = !liveScreenCollapsed;
+      const body = document.getElementById('liveScreenBody');
+      const btn = document.getElementById('btnToggleLiveScreen');
+      if (body) body.hidden = liveScreenCollapsed;
+      if (btn) btn.textContent = liveScreenCollapsed ? '展开画面' : '收起画面';
+      if (!liveScreenCollapsed) refreshLiveWorkbenchScreen(true);
+    }
+
+    function openLiveScreenLightbox() {
+      if (!liveScreenLastDataUrl) return;
+      const img = document.getElementById('liveScreenLightboxImg');
+      const modal = document.getElementById('liveScreenLightbox');
+      if (img) img.src = liveScreenLastDataUrl;
+      if (modal) modal.classList.add('open');
+    }
+
+    function closeLiveScreenLightbox() {
+      const modal = document.getElementById('liveScreenLightbox');
+      if (modal) modal.classList.remove('open');
+    }
+
+    function updateLiveSidebarBadge(statusData) {
+      const badge = document.getElementById('liveSidebarBadge');
+      const listEl = document.getElementById('liveScreenSidebarList');
+      if (!badge) return;
+      const sbCount = Number(statusData.qiyuSidebarCount || 0);
+      const sbTitles = Array.isArray(statusData.qiyuSidebarTitles) ? statusData.qiyuSidebarTitles : [];
+      const sbUpdatedAt = Number(statusData.qiyuSidebarUpdatedAt || 0);
+      const consoleActive = (statusData.sessions || []).filter(s => s.status !== 'transferred').length;
+      if (!sbUpdatedAt) {
+        badge.className = 'tag gray';
+        badge.textContent = '七鱼侧栏尚未巡检';
+        if (listEl) listEl.textContent = '';
+        return;
+      }
+      const hasGap = sbCount > consoleActive;
+      badge.className = hasGap ? 'tag warn' : 'tag green';
+      badge.textContent = hasGap
+        ? `七鱼侧栏 ${sbCount} 条 · 控制台 ${consoleActive} 条（有差额，请核验）`
+        : `七鱼侧栏 ${sbCount} 条 · 控制台 ${consoleActive} 条（已对齐）`;
+      if (listEl) {
+        listEl.textContent = sbTitles.length ? '侧栏会话：' + sbTitles.join('、') : '当前七鱼侧栏无进行中会话';
+      }
+    }
+
+    async function refreshLiveWorkbenchScreen(manual) {
+      if (liveScreenBusy) return;
+      if (!manual && (liveScreenCollapsed || currentView !== 'overview' || document.hidden)) return;
+      const imgEl = document.getElementById('liveScreenImg');
+      const phEl = document.getElementById('liveScreenPlaceholder');
+      const metaEl = document.getElementById('liveScreenMeta');
+      const btn = document.getElementById('btnRefreshLiveScreen');
+      if (!imgEl || !metaEl) return;
+      liveScreenBusy = true;
+      if (manual && btn) { btn.disabled = true; btn.textContent = '抓取中...'; }
+      try {
+        const res = await fetch('/api/agent/screenshot');
+        const data = await res.json();
+        const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+        if (!res.ok || !data.ok || !data.dataUrl) {
+          const errText = (data && data.error) || '暂未获取到浏览器画面';
+          metaEl.firstElementChild.textContent = `抓取失败（${ts}）：${errText}`;
+          if (!liveScreenLastDataUrl && phEl) {
+            phEl.textContent = errText;
+            phEl.style.display = 'block';
+          }
+          return;
+        }
+        liveScreenLastDataUrl = data.dataUrl;
+        imgEl.src = data.dataUrl;
+        imgEl.style.display = 'block';
+        if (phEl) phEl.style.display = 'none';
+        const lb = document.getElementById('liveScreenLightbox');
+        if (lb && lb.classList.contains('open')) {
+          const lbImg = document.getElementById('liveScreenLightboxImg');
+          if (lbImg) lbImg.src = data.dataUrl;
+        }
+        const stateTag = data.isLoginPage
+          ? (data.hasCaptcha ? '⚠ 登录页（需点选验证码，请点右侧「远程交互 / 登录」）' : '⚠ 当前停留在七鱼登录页')
+          : '✓ 已在七鱼工作台';
+        metaEl.firstElementChild.textContent = `${stateTag} · 更新于 ${ts} · ${data.url || ''}`;
+      } catch (e) {
+        const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+        metaEl.firstElementChild.textContent = `画面刷新异常（${ts}）：${e && e.message ? e.message : String(e)}`;
+      } finally {
+        liveScreenBusy = false;
+        if (manual && btn) { btn.disabled = false; btn.textContent = '立即刷新'; }
+      }
+    }
+
     refresh();
+    refreshLiveWorkbenchScreen(false);
     setInterval(() => {
       refresh();
       if (currentView === 'sessions') loadSessionsView();
     }, 2500);
+    setInterval(() => {
+      if (liveScreenAutoRefresh && !liveScreenCollapsed && currentView === 'overview' && !document.hidden) {
+        refreshLiveWorkbenchScreen(false);
+      }
+    }, 5000);
   </script>
 </body>
 </html>

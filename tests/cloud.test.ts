@@ -1455,3 +1455,32 @@ test('七鱼系统事件提示识别覆盖超时未回复/发起会话/手动结
     assert.equal(isQiyuSystemNotice(text), false, `不应误过滤真人回复: ${text}`);
   }
 });
+
+test('主页面状态接口暴露七鱼侧栏实时会话数与标题，console.html 包含实时画面核验卡片', async (t) => {
+  const cfg = loadConfig();
+  cfg.console.authPassword = '';
+  cfg.console.allowRemote = false;
+  cfg.console.enableCaseDesk = false;
+  cfg.kb.vectorEnabled = false;
+
+  const runtime = new RpaRuntimeController(cfg, new InMemorySessionStore());
+  runtime.updateQiyuSidebarState(2, ['诊所A-光谱云诊', '诊所B-光谱云诊']);
+
+  const app = await startConsoleServer(runtime, 0, '127.0.0.1');
+  t.after(async () => {
+    await app.close();
+  });
+
+  const statusRes = await app.inject({ method: 'GET', url: '/api/status' });
+  assert.equal(statusRes.statusCode, 200);
+  const body = statusRes.json();
+  assert.equal(body.qiyuSidebarCount, 2);
+  assert.deepEqual(body.qiyuSidebarTitles, ['诊所A-光谱云诊', '诊所B-光谱云诊']);
+  assert.ok(body.qiyuSidebarUpdatedAt > 0);
+
+  const htmlRes = await app.inject({ method: 'GET', url: '/console' });
+  assert.equal(htmlRes.statusCode, 200);
+  assert.ok(htmlRes.body.includes('id="liveScreenSection"'));
+  assert.ok(htmlRes.body.includes('id="liveSidebarBadge"'));
+  assert.ok(htmlRes.body.includes('refreshLiveWorkbenchScreen'));
+});

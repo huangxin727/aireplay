@@ -80,6 +80,8 @@ export class QiyuWorkbenchRpa {
   private readonly recentSentReplies = new Map<string, number>();
   /** 记录左侧会话列表每一行的“标题 -> 完整文本(含预览与时间)”，用于无红点也能感知后台会话来新消息 */
   private readonly sidebarRowSnapshots = new Map<string, string>();
+  /** 记录本次绑定/重登录后已经点进去核对过的左侧会话标题，避免重登后遗漏后台已有会话，也不重复来回切 */
+  private readonly startupVisitedTitles = new Set<string>();
   /** 记录已成功转接移出当前工作台的会话 ID（避免转接后残留标题屏蔽该客户后续新会话） */
   private readonly transferredSessionIds = new Set<string>();
   /** 演练模式下暂存每条待确认草稿的上下文元数据，供控制台一键发送后补记多轮上下文 */
@@ -1189,6 +1191,9 @@ export class QiyuWorkbenchRpa {
       this.attachedChatUrl = chatPageBase;
       this.attachedChatAt = Date.now();
       this.hadNoActiveChat = false;
+      this.sidebarInitialized = false;
+      this.startupVisitedTitles.clear();
+      this.sidebarRowSnapshots.clear();
       this.onlineConfirmed = false;
       this.lastOnlineCheckAt = 0;
       this.deps.runtime.addLog('info', `已绑定在线会话页: ${chatPageBase}`);
@@ -3142,6 +3147,11 @@ export class QiyuWorkbenchRpa {
       });
     });
 
+    this.deps.runtime.updateQiyuSidebarState(
+      sidebarRows.length,
+      sidebarRows.map((r) => r.title),
+    );
+
     if (sidebarRows.length === 0) {
       // 初始工作台为空（0 个会话）时，立刻标记侧边栏已完成初始化，确保后续第一位新进线客户不会被误当历史基线跳过
       this.sidebarInitialized = true;
@@ -3149,51 +3159,58 @@ export class QiyuWorkbenchRpa {
       return false;
     }
 
-    // 首次扫描左侧栏：仅在刚进入在线页的前 15 秒且右侧非空窗期时记录基线，避免把启动前旧会话全点一遍
-    const isStartupSidebarBaseline =
-      !this.sidebarInitialized &&
-      !noActiveChat &&
-      this.attachedChatAt > 0 &&
-      Date.now() - this.attachedChatAt < 15_000;
-    if (isStartupSidebarBaseline) {
+    if (!this.sidebarInitialized) {
       this.sidebarInitialized = true;
-      for (const row of sidebarRows) {
-        this.sidebarRowSnapshots.set(row.title, row.snapshot);
-      }
       this.deps.runtime.addLog(
         'info',
         `已识别左侧会话列表共 ${sidebarRows.length} 个会话: [${sidebarRows.map((r) => r.title).join(', ')}]`,
       );
-      return false;
     }
-    this.sidebarInitialized = true;
+
+    for (const row of sidebarRows) {
+      if (row.isActive) {
+        this.startupVisitedTitles.add(row.title);
+      }
+    }
 
     // 寻找需要切换的目标会话：
-    // - 正常情况：非当前选中 && 未被人工接管 && (有未读红点 || 预览文本变化 || 新进线会话)
+    // - 正常情况：非当前选中 && 未被人工接管 && (有未读红点 || 预览文本变化 || 新进线会话 || 重登/启动后尚未核对过)
     // - 空窗期（刚转接完，右侧无打开会话 noActiveChat=true）：只要左侧有未被人工接管的会话行，直接点进去处理！
+    // - 优先处理有未读红点的会话，其次处理重登/启动后尚未逐一同步核对过的会话
     let targetRow: (typeof sidebarRows)[number] | undefined;
+    let targetReason = '';
 
     for (const row of sidebarRows) {
       const prevSnap = this.sidebarRowSnapshots.get(row.title);
-      const isNewOrUpdated = prevSnap === undefined || prevSnap !== row.snapshot;
+      const isNewOrUpdated = prevSnap !== undefined && prevSnap !== row.snapshot;
+      const neverVisited = !this.startupVisitedTitles.has(row.title);
       this.sidebarRowSnapshots.set(row.title, row.snapshot);
 
       if (!noActiveChat && row.isActive) continue;
       const isHandedOff = handedOffKeys.some((k) => k && (row.title.includes(k) || row.snapshot.includes(k)));
-      if (isHandedOff) continue;
+      if (isHandedOff) {
+        this.startupVisitedTitles.add(row.title);
+        continue;
+      }
 
-      if (noActiveChat || row.hasUnread || isNewOrUpdated) {
+      if (row.hasUnread) {
         targetRow = row;
+        targetReason = '未读红点';
         break;
+      }
+      if (!targetRow && (noActiveChat || isNewOrUpdated || neverVisited)) {
+        targetRow = row;
+        targetReason = noActiveChat ? '主动接起' : isNewOrUpdated ? '预览更新' : '重登/启动补检';
       }
     }
 
     if (targetRow) {
+      this.startupVisitedTitles.add(targetRow.title);
       const prevUrl = page.url();
       await page.mouse.click(targetRow.centerX, targetRow.centerY);
       this.deps.runtime.addLog(
         'info',
-        `检测到${noActiveChat ? '空窗期新进线' : '后台'}会话 [${targetRow.title}] (${targetRow.hasUnread ? '未读红点' : noActiveChat ? '主动接起' : '预览更新'})，已自动切换处理`,
+        `检测到${noActiveChat ? '空窗期新进线' : '后台'}会话 [${targetRow.title}] (${targetReason})，已自动切换处理`,
       );
       // 等待 URL 真正切换到目标会话且气泡渲染出来（最多等 2 秒）
       for (let i = 0; i < 12; i += 1) {
