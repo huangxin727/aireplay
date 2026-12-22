@@ -73,6 +73,40 @@ export type OrchestratorDecision =
       vision?: VisionAnalysis;
     };
 
+export const NEW_GROUP_ONBOARDING_REPLY =
+  '欢迎开通光谱云诊系统！\n' +
+  '👉 请先在【光谱系统】小程序确认服务事项：\n' +
+  '#小程序://光谱系统/客户服务/LGNSaqqGWdLU5Rt\n' +
+  '允许授权 → 手机号快捷登录（使用开通预留手机号登录）\n' +
+  '获取验证码登录，进入【客户服务单】查看详情，选择服务提交\n' +
+  '跟您确认两点：\n' +
+  '① 是否需要开通医保对接？通用版暂不支持医保结算，后续可升级版本；\n' +
+  '② 通用版标配 5 个登录账号，账号不足可单独增购名额，版本详情可咨询售前。\n' +
+  '确认完服务单后和我说，我这边帮您推进！';
+
+const ONBOARDING_EXCLUDE_RE =
+  /医保|卫健|码上放心|马上放心|药师帮|对公|账户|转账|发票|抬头|改名|更名|数据迁移|导数据|导入|会员|次卡|挂号|预约|扫码收款|收款码|远程|打印|库存|入库|出库|处方|收费|退费|退款|退药|追溯码|报错|失败|打不开|进不去|登不上|登录|验证码|密码|下载|安装|卸载|运维费|续费|培训|怎么用|怎么操作|投诉|转人工/;
+
+export function isNewCustomerOnboardingServiceRequest(text: string): boolean {
+  const compact = text
+    .replace(/@[^\s，,。！!？?：:；;（）()]+(?:[（(][^）)\s]{1,12}[）)])?/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+  if (!compact || compact.length > 80) return false;
+  if (ONBOARDING_EXCLUDE_RE.test(compact)) return false;
+  if (/(?:怎么|如何|为什么|能不能|可以吗|在哪|哪里|是不是|多少|几点|[？?])/.test(compact)) return false;
+  if (/(?:对接(?:一下|下)?(?:服务|售后)|(?:新客户|新群|入群|开通).{0,6}(?:对接服务|入群服务|服务对接)|发一下入群服务)/.test(compact)) {
+    return true;
+  }
+  if (
+    /(?:老师|客户|诊所|这边).{0,6}(?:(?:已经?|刚)(?:开通|支付|付款|购买|付完|买完|下单)|(?:开通|支付|付款|购买|付完|买完|下单)(?:系统|光谱云诊)?(?:好了|完了|了))/.test(compact) &&
+    !/(?:想|打算|准备|咨询|未|没|还没)/.test(compact)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export interface OrchestratorDeps {
   config: AppConfig;
   store: SessionStore;
@@ -836,6 +870,26 @@ export class ReplyOrchestrator {
     const diagPatch = {...(hasImages ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(diagText, vision), ...facts};
     activeDiagnosis = mergeDiagnosis(prevDiagnosis, diagPatch);
     if (!input.deferState && Object.keys(diagPatch).length) store.mergeDiagnosisState?.(sessionId, diagPatch);
+
+    // 新客户开通对接服务：直接发送七鱼官方常用语「新群1」标准话术（同会话已发过不重复发送）
+    const alreadySentOnboarding = history.some(
+      (m) => m.role === 'assistant' && /LGNSaqqGWdLU5Rt|欢迎开通光谱云诊系统/.test(m.content),
+    );
+    if (
+      !hasImages &&
+      !input.expectedImages &&
+      !alreadySentOnboarding &&
+      isNewCustomerOnboardingServiceRequest(input.userText)
+    ) {
+      if (!input.deferState) store.resetClarificationCount?.(sessionId);
+      return {
+        action: 'reply',
+        source: 'kb_faq_direct',
+        hits: [],
+        workflowIds: ['新客户开通对接服务'],
+        replyText: NEW_GROUP_ONBOARDING_REPLY,
+      };
+    }
 
     // 码上放心绑定 API 报错（纯文字提问）及后续“不会操作 → 引导远程码 → 收到远程码转接同事”多轮闭环
     const mashangText = [input.userText, vision?.errorText, vision?.summary].filter(Boolean).join(' ');

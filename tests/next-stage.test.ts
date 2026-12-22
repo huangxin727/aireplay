@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import { splitMultiQuestions } from '../src/ai/multiQuestion.js';
-import { ReplyOrchestrator } from '../src/ai/orchestrator.js';
+import { NEW_GROUP_ONBOARDING_REPLY, ReplyOrchestrator, isNewCustomerOnboardingServiceRequest } from '../src/ai/orchestrator.js';
 import { FileBackedSessionStore, InMemorySessionStore } from '../src/store/memoryStore.js';
 import { KnowledgeBaseRetriever } from '../src/kb/retriever.js';
 import { loadKnowledgeDirectory } from '../src/kb/loader.js';
@@ -1210,4 +1210,53 @@ test('未提供截图且未指明业务对象时，禁止猜成处方或药品�
   assert.ok(dStock.action==='reply' && dStock.source==='clarify');
   assert.match(dStock.replyText,/采购入库/);
   assert.doesNotMatch(dStock.replyText,/处方|打印|截图/);
+});
+
+test('新客户开通对接服务直接发送七鱼常用语「新群1」，排除带医保/卫健/码上放心/具体提问的咨询',async()=>{
+  const config=loadConfig();
+  config.ai.mode='echo';
+  Object.assign(config.kb,{enabled:true,strictMode:true,vectorEnabled:false});
+  const kbRetriever=new KnowledgeBaseRetriever([{id:'other',source:'test',content:'重庆市医保服务商代码',isFaq:false}]);
+  const store=new InMemorySessionStore();
+  const bot=new ReplyOrchestrator({
+    config,
+    store,
+    kbRetriever,
+    replyGenerator:{async generateReply(){return '[NEED_HANDOFF]';}},
+  });
+
+  for(const text of [
+    '@宇宇（无法接入语音）对接一下服务，老师已开通',
+    '@宇宇（无法接入语音）对接一下服务',
+    '@光谱云诊-宇宇（无法接入语音） 对接一下服务，客户这边已经支付',
+    '@光谱云诊-宇宇（无法接入语音） 对接一下服务',
+    '新客户开通对接服务',
+    '老师开通了 看看 对接售后',
+    '@宇宇（无法接入语音） 老师这边购买了',
+  ]){
+    const d=await bot.decide({sessionId:'onb-'+text,uid:'u',userText:text});
+    assert.equal(d.action,'reply',text);
+    assert.equal(d.source,'kb_faq_direct',text);
+    assert.deepEqual(d.workflowIds,['新客户开通对接服务']);
+    assert.equal(d.replyText,NEW_GROUP_ONBOARDING_REPLY);
+    assert.match(d.replyText,/#小程序:\/\/光谱系统\/客户服务\/LGNSaqqGWdLU5Rt/);
+  }
+
+  // 同一会话已发过「新群1」后不重复轰炸
+  bot.recordExchange('onb-once','@宇宇（无法接入语音）对接一下服务，老师已开通',NEW_GROUP_ONBOARDING_REPLY);
+  const second=await bot.decide({sessionId:'onb-once',uid:'u',userText:'对接一下服务'});
+  assert.notEqual(second.replyText,NEW_GROUP_ONBOARDING_REPLY);
+
+  // 带其他明确业务诉求或具体操作提问的不误触「新群1」
+  for(const excluded of [
+    '@宇宇（无法接入语音） 对接一下服务，老师这边昨天已经开通我们系统了，需要对接番禺卫健，还有卫健费用缴纳的对公账户',
+    '@宇宇（无法接入语音） 对接一下服务，老师已经开通系统了，现在是不是直接用他手机号号码登录就可以了',
+    '麻烦对接一下码上放心平台',
+    '怎么跟医保对接',
+    '怎么开通会员',
+    '不想开通医保',
+    '老师已经开通了，怎么下载软件',
+  ]){
+    assert.equal(isNewCustomerOnboardingServiceRequest(excluded),false,`不应误触新群1: ${excluded}`);
+  }
 });
