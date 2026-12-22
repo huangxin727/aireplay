@@ -52,6 +52,10 @@ export class TurnDebounce {
   clear(session: string) {
     this.pending.delete(session);
   }
+  isDue(session: string, delay: number, now = Date.now()) {
+    const pending = this.pending.get(session);
+    return !!pending && now - pending.since >= delay;
+  }
 }
 
 export function resolveTurnImages(

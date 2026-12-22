@@ -1766,22 +1766,29 @@
     // 演练模式待审核草稿的本地编辑缓存（防止定时刷新冲掉正在修改的文字）
     const draftEdits = {};
     let sendingDraftSid = '';
+    let draftLoginBlocked = false;
+    function draftBlockReason(s) {
+      if (draftLoginBlocked) return '请先登录七鱼';
+      return ['debouncing','vision','thinking'].includes(s?.aiStage) ? '等待新草稿' : '';
+    }
     function draftFeedback(s) {
       const error=s.pendingDraft?.sendError;
       return '<div role="status" data-draft-status="'+esc(s.sessionId)+'" class="draft-error">'+esc(error||'')+'</div>';
     }
     function draftButton(s,textareaId='') {
       const busy=sendingDraftSid===s.sessionId;
+      const blocked=draftBlockReason(s);
       const label=textareaId?'确认发送给客户':'确认发送';
       return `<button class="primary xs" type="button" data-draft-send="${esc(s.sessionId)}" data-label="${label}"
-        ${busy?'disabled':''} onclick="sendDraft(this.dataset.draftSend,'${textareaId}',${s.pendingDraft.createdAt})">${busy?'正在核对七鱼…':label}</button>`;
+        ${busy||blocked?'disabled':''} onclick="sendDraft(this.dataset.draftSend,'${textareaId}',${s.pendingDraft.createdAt})">${busy?'正在核对七鱼…':blocked||label}</button>`;
     }
     function updateDraftButtons(sid,error='') {
       const busy=sendingDraftSid===sid;
       for(const el of document.querySelectorAll('[data-draft-send]')){
         if(el.dataset.draftSend!==sid)continue;
-        el.disabled=busy;
-        el.textContent=busy?'正在核对七鱼…':el.dataset.label;
+        const blocked=draftBlockReason(latestSessionsMap[sid]);
+        el.disabled=busy||!!blocked;
+        el.textContent=busy?'正在核对七鱼…':blocked||el.dataset.label;
       }
       for(const el of document.querySelectorAll('[data-draft-status]')){
         if(el.dataset.draftStatus===sid)el.textContent=error;
@@ -1829,6 +1836,7 @@
       refresh();
     }
     async function sendDraft(sid, textareaId, createdAt) {
+      if (draftLoginBlocked) { showToast('云端七鱼未登录，请先登录后核对最新会话', true); return; }
       if (sendingDraftSid) { showToast('正在处理另一条发送请求，请稍候'); return; }
       const ta = textareaId ? document.getElementById(textareaId) : null;
       const s = latestSessionsMap[sid];
@@ -2797,6 +2805,7 @@
 
       // 6 维系统健康指示灯与异常告警横幅
       const h = data.health;
+      draftLoginBlocked = h?.checks?.qiyuLogin?.ok === false;
       if (h && h.checks) {
         const setPill = (id, label, check) => {
           const el = document.getElementById(id);
@@ -2893,6 +2902,7 @@
       document.getElementById('btnNextPage').disabled = sessionPage >= totalPages;
 
       const sessionsRenderKey = JSON.stringify({
+        draftLoginBlocked,
         tab: ovSessionTab,
         page: sessionPage,
         expanded: Array.from(expandedSessions).sort(),
@@ -3499,6 +3509,15 @@
       const sbTitles = Array.isArray(statusData.qiyuSidebarTitles) ? statusData.qiyuSidebarTitles : [];
       const sbUpdatedAt = Number(statusData.qiyuSidebarUpdatedAt || 0);
       const consoleActive = (statusData.sessions || []).filter(s => s.status === 'ai' || s.status === 'human').length;
+      const reason = statusData.health?.checks?.qiyuLogin?.ok === false ? '七鱼未登录'
+        : statusData.mode === 'paused' ? '已暂停监听'
+        : sbUpdatedAt && Date.now() - sbUpdatedAt > 60000 ? '巡检数据已过期' : '';
+      if (reason) {
+        badge.className = 'tag warn';
+        badge.textContent = reason + (sbUpdatedAt ? ' · 上次巡检 ' + sbCount + ' 条' : ' · 尚未巡检');
+        if (listEl) listEl.textContent = sbTitles.length ? '上次巡检记录：' + sbTitles.join('、') : '';
+        return;
+      }
       if (!sbUpdatedAt) {
         badge.className = 'tag gray';
         badge.textContent = '七鱼会话中尚未巡检';
@@ -3509,7 +3528,7 @@
       badge.className = hasGap ? 'tag warn' : 'tag green';
       badge.textContent = hasGap
         ? `七鱼会话中 ${sbCount} 条 · 控制台当前托管 ${consoleActive} 条（有差额，请核验）`
-        : `七鱼会话中 ${sbCount} 条 · 控制台当前托管 ${consoleActive} 条（已对齐）`;
+        : `七鱼会话中 ${sbCount} 条 · 控制台当前托管 ${consoleActive} 条（数量一致）`;
       if (listEl) {
         listEl.textContent = sbTitles.length ? '会话中：' + sbTitles.join('、') : '当前七鱼「会话中(0)」无进行中会话';
       }

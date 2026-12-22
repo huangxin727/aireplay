@@ -615,9 +615,13 @@ test('草稿确认前核对版本和最新气泡，过期或客户刚补图时�
     fillAndOptionallySend:async()=>{calls++;return false},
   });
   (rpa as any).pendingDraftMeta.set('session-1',{fingerprint:visitorTurn(turn).fingerprint});
-  assert.equal((await rpa.sendPendingDraft('session-1','人工编辑',99)).ok,false);
+  assert.match((await rpa.sendPendingDraft('session-1','人工编辑',99)).error!,/草稿版本/);
   turn[0].imageUrls=['mock-image'];
   assert.match((await rpa.sendPendingDraft('session-1','人工编辑',100)).error!,/过期/);
+  turn.length = 0;
+  assert.match((await rpa.sendPendingDraft('session-1','人工编辑',100)).error!,/尚未加载客户消息/);
+  Object.assign(rpa,{isLastMessageFromVisitor:async()=>false});
+  assert.match((await rpa.sendPendingDraft('session-1','人工编辑',100)).error!,/已是客服消息/);
   assert.equal(calls,0);
 });
 
