@@ -15,6 +15,7 @@ import { FileBackedSessionStore, InMemorySessionStore } from '../src/store/memor
 import { startConsoleServer, verifyBasicAuth } from '../src/rpa/consoleServer.js';
 import { RpaRuntimeController } from '../src/rpa/runtimeState.js';
 import { TurnDebounce, visitorTurn } from '../src/rpa/visitorTurn.js';
+import { QIYU_SYSTEM_NOTICE_PATTERN, isQiyuSystemNotice } from '../src/rpa/qiyuWorkbenchRpa.js';
 
 test('Basic Auth 校验支持正确凭据并拒绝错误或缺失凭据', () => {
   const okHeader = 'Basic ' + Buffer.from('admin:StrongPass123!').toString('base64');
@@ -1422,4 +1423,35 @@ test('SQLite 数据库持久化转接记录与会话上下文，服务重启后�
   assert.equal(trAfter.total, 1);
   assert.equal(trAfter.items[0].adoptedToKb, true);
   assert.equal(rt2.getSessionDetail('sess-tr-1')?.adoptedToKb, true);
+});
+
+test('七鱼系统事件提示识别覆盖超时未回复/发起会话/手动结束/无效会话，且不误过滤真实坐席回复', () => {
+  const re = new RegExp(QIYU_SYSTEM_NOTICE_PATTERN);
+  const systemNotices = [
+    '用户长时间未回复，稍后系统将自动结束会话',
+    '您长时间未回复，请尽快回复！',
+    '客服 子豪 手动结束会话',
+    '客服 姜亦俊 手动结束会话',
+    '子豪发起了会话',
+    '当前会话无访客消息，将默认识别为无效会话',
+    '用户进入',
+    '会话已结束',
+    '系统已自动结束会话',
+    '已转接给光谱云诊/客服组',
+    '请对本次服务进行评价',
+  ];
+  for (const text of systemNotices) {
+    assert.equal(isQiyuSystemNotice(text), true, `应识别为七鱼系统提示: ${text}`);
+    assert.equal(re.test(text.replace(/\s+/g, '')), true, `浏览器端正则应一致识别: ${text}`);
+  }
+
+  const realStaffReplies = [
+    '电脑端还是手机app呢老师',
+    '欢迎开通光谱云诊系统！请先在小程序确认服务事项',
+    '老师您好，请进入【采购入库】页面核对一下单据状态',
+    '好的老师，我这边马上帮您看下',
+  ];
+  for (const text of realStaffReplies) {
+    assert.equal(isQiyuSystemNotice(text), false, `不应误过滤真人回复: ${text}`);
+  }
 });

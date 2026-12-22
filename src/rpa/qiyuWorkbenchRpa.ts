@@ -33,10 +33,22 @@ function normalizeForCompare(text: string): string {
 }
 
 /** 网易七鱼常渲染在右侧气泡区(.msg-right)的系统提示文案，不应被误判为真人客服手动回复 */
-const QIYU_SYSTEM_NOTICE_RE =
-  /^(用户进入|系统关闭|会话开始|会话已结束|转接成功|客户已进入|接入成功|客服已接入|会话超时关闭|已转接给.+)$/;
+export const QIYU_SYSTEM_NOTICE_PATTERN =
+  '^(?:' +
+  '用户进入|访客进入|客户已进入|访客已离开|用户离开|' +
+  '系统关闭|系统自动关闭|系统已自动结束会话|' +
+  '会话开始|会话已结束|会话超时关闭|会话已超时|会话即将结束|' +
+  '转接成功|接入成功|客服已接入|已转接给.+|已将.+转接给.+|' +
+  '.{0,16}(?:长时间未回复|未回复[，,]稍后系统将自动结束|请尽快回复).*|' +
+  '客服.{0,20}(?:已接入|手动结束会话|结束了会话|退出了会话|转接给.*)|' +
+  '.{1,16}发起了会话|' +
+  '当前会话无访客消息.*|' +
+  '请对本次服务(?:进行)?评价.*|感谢您的评价.*' +
+  ')$';
 
-function isQiyuSystemNotice(text: string): boolean {
+const QIYU_SYSTEM_NOTICE_RE = new RegExp(QIYU_SYSTEM_NOTICE_PATTERN);
+
+export function isQiyuSystemNotice(text: string): boolean {
   const compact = text.replace(/\s+/g, '');
   return compact.length > 0 && QIYU_SYSTEM_NOTICE_RE.test(compact);
 }
@@ -1248,30 +1260,38 @@ export class QiyuWorkbenchRpa {
     const lastFp = this.lastVisitorFingerprint.get(sessionId);
 
     // 首次见到该会话：
-    // - 仅在刚绑定在线会话页的前 15 秒内、且从未处于空会话空闲态时，把启动前就默认打开的旧会话当作历史基线（不误回旧消息）
-    // - 工作台原本空闲无会话，或运行超过 15 秒后由七鱼自动弹出的新进线会话，直接放行进入后续防重与回复流程
+    // - 仅在刚绑定在线会话页的前 15 秒内、且该会话末尾【已有客服/AI 回复】时，才作为启动前历史基线跳过（避免误回旧消息）
+    // - 若部署重启期间正好有新客户进线且尚未被任何客服回复（聊天末尾仍是访客消息），立即放行进入防重与回复流程，避免漏检
     const isStartupHistoricalSession =
       !this.hadNoActiveChat &&
       this.attachedChatAt > 0 &&
       Date.now() - this.attachedChatAt < 15_000;
     if (lastFp === undefined && !switchedFromUnread && isStartupHistoricalSession) {
-      this.lastVisitorFingerprint.set(sessionId, fingerprint);
-      this.sessionBaselineAt.set(sessionId, Date.now());
-      this.lastStaffMessageCount.set(sessionId, staffMsgs.length);
-      this.deps.runtime.upsertSession(sessionId, {
-        title: sessionTitle,
-        lastVisitorText: latestMsg.text || (latestMsg.imageUrls.length > 0 ? '[图片截图]' : ''),
-        aiStage: 'skipped',
-        aiStageDetail: '未处理：启动前已打开的历史基线，等待客户发下一条新消息',
-        aiStageAt: Date.now(),
-      });
-      await this.syncSessionTimelineFromDom(frame, sessionId, sessionTitle);
+      const lastIsVisitorAtStartup = await this.isLastMessageFromVisitor(frame);
+      if (!lastIsVisitorAtStartup) {
+        this.lastVisitorFingerprint.set(sessionId, fingerprint);
+        this.sessionBaselineAt.set(sessionId, Date.now());
+        this.lastStaffMessageCount.set(sessionId, staffMsgs.length);
+        this.deps.runtime.upsertSession(sessionId, {
+          title: sessionTitle,
+          lastVisitorText: latestMsg.text || (latestMsg.imageUrls.length > 0 ? '[图片截图]' : ''),
+          aiStage: 'skipped',
+          aiStageDetail: '未处理：启动前已回复的历史基线，等待客户发下一条新消息',
+          aiStageAt: Date.now(),
+        });
+        await this.syncSessionTimelineFromDom(frame, sessionId, sessionTitle);
+        this.deps.runtime.addLog(
+          'info',
+          `已建立会话 [${sessionTitle} / ${sessionId}] 基线（访客 ${visitorMsgs.length} 条，客服 ${staffMsgs.length} 条）`,
+          sessionId,
+        );
+        return false;
+      }
       this.deps.runtime.addLog(
         'info',
-        `已建立会话 [${sessionTitle} / ${sessionId}] 基线（访客 ${visitorMsgs.length} 条，客服 ${staffMsgs.length} 条）`,
+        `重启后检测到未回复会话 [${sessionTitle} / ${sessionId}]（末尾为访客消息），直接进入处理流程`,
         sessionId,
       );
-      return false;
     }
 
     // 检测真人坐席是否在该会话手动发了新消息：
@@ -3262,20 +3282,22 @@ export class QiyuWorkbenchRpa {
   }
 
   private async isLastMessageFromVisitor(frame: Frame): Promise<boolean> {
-    return frame.evaluate(() => {
+    return frame.evaluate((noticePattern: string) => {
       const allMsgs = Array.from(document.querySelectorAll('.msg.msg-left, .msg.msg-right'));
       if (allMsgs.length === 0) return true;
-      // 忽略七鱼渲染在右侧的系统事件提示（如“用户进入 / 系统关闭 / 会话开始”），避免把刚进线客户的提问误判为“已被客服回复”
-      const sysNoticeRe = /^(用户进入|系统关闭|会话开始|会话已结束|转接成功|客户已进入|接入成功|客服已接入)$/;
+      // 忽略七鱼渲染在右侧的系统事件提示（如“用户进入 / 用户长时间未回复，稍后系统将自动结束会话 / 手动结束会话”等）
+      const sysNoticeRe = new RegExp(noticePattern);
       for (let i = allMsgs.length - 1; i >= 0; i -= 1) {
         const el = allMsgs[i];
         if (el.classList.contains('msg-left')) return true;
-        const txt = ((el as HTMLElement).innerText || '').trim().replace(/\s+/g, '');
-        if (sysNoticeRe.test(txt)) continue;
+        const bubble = (el.querySelector('.msg-bubble') ?? el).cloneNode(true) as HTMLElement;
+        bubble.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
+        const txt = (bubble.innerText || bubble.textContent || '').trim().replace(/\s+/g, '');
+        if (txt && sysNoticeRe.test(txt)) continue;
         return false;
       }
       return true;
-    });
+    }, QIYU_SYSTEM_NOTICE_PATTERN);
   }
 
   private async readActiveSessionId(page: Page, frame: Frame): Promise<string> {
@@ -3343,9 +3365,8 @@ export class QiyuWorkbenchRpa {
       const count = await loc.count();
       if (count === 0) continue;
 
-      const items = await loc.evaluateAll((els) => {
-        const sysNoticeRe =
-          /^(用户进入|系统关闭|会话开始|会话已结束|转接成功|客户已进入|接入成功|客服已接入|会话超时关闭|已转接给.+)$/;
+      const items = await loc.evaluateAll((els, noticePattern: string) => {
+        const sysNoticeRe = new RegExp(noticePattern);
         const lastStaff = Array.from(document.querySelectorAll('.msg-right')).reverse().find((el) => {
           const bubble = (el.querySelector('.msg-bubble') ?? el).cloneNode(true) as HTMLElement;
           bubble.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
@@ -3375,7 +3396,7 @@ export class QiyuWorkbenchRpa {
             return { text, imageUrls: imgs, afterStaff, messageId, staffAnchor };
           })
           .filter((item) => item.text.length > 0 || item.imageUrls.length > 0);
-      });
+      }, QIYU_SYSTEM_NOTICE_PATTERN);
       if (items.length > 0) return items;
     }
     return [];
