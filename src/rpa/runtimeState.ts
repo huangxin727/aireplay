@@ -23,6 +23,7 @@ import { rankCandidates } from '../kb/rerank.js';
 import { KnowledgeBaseRetriever, type KnowledgeHit } from '../kb/retriever.js';
 import { createHash } from 'node:crypto';
 import { taskTtlMs, type SessionStore, type SessionDiagnosisState } from '../store/memoryStore.js';
+import {briefText} from '../ai/taskProgress.js';
 import { SqliteSessionArchive, type ArchiveStats, type TransferRecordRow } from '../store/sqliteSessionArchive.js';
 import { customerFacts, switchesTask } from '../ai/conversation.js';
 import { AlertNotifier, isValidAlertWebhookUrl, type AlertSeverity } from './alertNotifier.js';
@@ -1410,7 +1411,7 @@ export class RpaRuntimeController {
     if (!existing) return false;
     if (existing.status === 'resolved') return true;
     this.manualProgress.delete(sessionId);
-    this.store.setHumanTakeover(sessionId, false);
+    this.store.clearSession(sessionId);
     this.upsertSession(sessionId, {
       status: 'resolved',
       pendingDraft: undefined,
@@ -1712,8 +1713,13 @@ export class RpaRuntimeController {
       page,
       pageSize,
       totalPages,
-      items,
+      items:items.map(s=>this.sessionView(s)),
     };
+  }
+
+  sessionView(session:SessionSummary){
+    const memory=session.status==='ai'?this.store.getTaskBrief?.(session.sessionId):undefined;
+    return {...session,taskBrief:memory?briefText(memory):undefined};
   }
 
   getSessionDetail(sessionId: string): SessionSummary | undefined {
@@ -2146,7 +2152,7 @@ export class RpaRuntimeController {
       qiyuSidebarTitles: [...this.qiyuSidebarTitles],
       qiyuSidebarUpdatedAt: this.qiyuSidebarUpdatedAt,
       health: this.getHealthReport(),
-      sessions,
+      sessions:sessions.map(s=>this.sessionView(s)),
       logs: this.logs.slice(0, 60),
     };
   }

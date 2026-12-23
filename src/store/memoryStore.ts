@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import {blockers, briefTtlMs, goalTerms, steps, type TaskBrief} from './taskBrief.js';
 
 export interface ChatMessage {
   role: 'user' | 'assistant';
@@ -144,7 +145,35 @@ export function mergeDiagnosis(
   return next;
 }
 
+// 长摘要和短期对话分开存储，写入与重启恢复共用白名单，禁止扩展运算符带入原话、账号标识或截图。
+function cleanBrief(b:TaskBrief):TaskBrief {
+  const f=b.facts;
+  const pick=<T extends string>(v:T|undefined,allowed:readonly string[] | Set<string>) =>
+    v && (allowed instanceof Set ? allowed.has(v) : allowed.includes(v)) ? v : undefined;
+  const actions=(list:TaskBrief['tried'])=>Array.isArray(list)?[...new Set(list.filter(s=>steps.includes(s)))].slice(-8):[];
+  return {
+    at:b.at, tried:actions(b.tried), suggested:actions(b.suggested).slice(-3),
+    directSuggestion:b.directSuggestion===true || undefined,
+    blocker:pick(b.blocker,blockers), noError:b.noError===true || undefined,
+    facts:{
+      goal:typeof f.goal==='string'?goalTerms(f.goal):undefined,
+      terminal:pick(f.terminal,['电脑','手机','网页']),
+      account:pick(f.account,['管理员','店员','医生']),
+      orderOpened:f.orderOpened===true || undefined,
+      orderStatus:pick(f.orderStatus,['已完成','已审核','未审核','已入库']),
+      editButton:pick(f.editButton,['未显示','灰色','可见']),
+      preview:pick(f.preview,['可见','未显示']),
+      docType:pick(f.docType,SAFE_DOC_TYPES), actionGoal:pick(f.actionGoal,SAFE_ACTION_GOALS),
+      billStatus:pick(f.billStatus,SAFE_BILL_STATUSES), connectionType:pick(f.connectionType,SAFE_CONNECTION_TYPES),
+      askedSlots:sanitizeAskedSlots(f.askedSlots),
+      workflowId:pick(f.workflowId,['采购入库纠错','新到货入库']),
+    },
+  };
+}
+
 export interface SessionStore {
+  getTaskBrief?(sessionId:string,now?:number):TaskBrief|undefined;
+  saveTaskBrief?(sessionId:string,brief:TaskBrief):void;
   clearTask(sessionId: string): void;
   /** 判断消息是否已处理过；若未处理则标记为已处理并返回 false */
   markMessageIfNew(dedupKey: string, ttlMs?: number): boolean;
@@ -175,6 +204,24 @@ export class InMemorySessionStore implements SessionStore {
   private readonly histories = new Map<string, ChatMessage[]>();
   private readonly clarificationCounts = new Map<string, number>();
   private readonly diagnosisStates = new Map<string, SessionDiagnosisState>();
+  protected readonly briefs = new Map<string, TaskBrief>();
+
+  getTaskBrief(sessionId:string,now=Date.now()){
+    const b=this.briefs.get(sessionId);
+    if(!b)return;
+    if(now<b.at || now-b.at>=briefTtlMs){
+      this.briefs.delete(sessionId);
+      return;
+    }
+    return structuredClone(b);
+  }
+
+  saveTaskBrief(sessionId:string,brief:TaskBrief){
+    if(this.isHumanTakeover(sessionId))return;
+    this.briefs.delete(sessionId);
+    if(this.briefs.size>=100)this.briefs.delete(this.briefs.keys().next().value!);
+    this.briefs.set(sessionId,cleanBrief(brief));
+  }
 
   markMessageIfNew(dedupKey: string, ttlMs = 5 * 60 * 1000): boolean {
     const now = Date.now();
@@ -262,6 +309,7 @@ export class InMemorySessionStore implements SessionStore {
   }
 
   clearTask(sessionId: string): void {
+    this.briefs.delete(sessionId);
     this.histories.delete(sessionId);
     this.clarificationCounts.delete(sessionId);
     this.diagnosisStates.delete(sessionId);
@@ -269,6 +317,8 @@ export class InMemorySessionStore implements SessionStore {
 
   /** 仅用于离线长对话超时评测：将指定会话已有历史与诊断时间戳整体平移。 */
   shiftSessionTimestampsForTest(sessionId: string, deltaMs: number): void {
+    const brief=this.briefs.get(sessionId);
+    if(brief)brief.at+=deltaMs;
     const list = this.histories.get(sessionId);
     if (list) {
       for (const m of list) m.timestamp += deltaMs;
@@ -294,6 +344,7 @@ export class InMemorySessionStore implements SessionStore {
 }
 
 interface PersistedSessionState {
+  briefs?:Record<string,TaskBrief>;
   version: 1 | 2;
   tasks?: Record<string, { state: SessionDiagnosisState; asked: boolean }>;
   savedAt: number;
@@ -336,6 +387,11 @@ export class FileBackedSessionStore extends InMemorySessionStore {
   override appendHistory(sessionId: string, message: ChatMessage, maxMessages: number): void {
     super.appendHistory(sessionId, message, maxMessages);
     this.persistedHistories.set(sessionId, super.getHistory(sessionId));
+    this.scheduleFlush();
+  }
+
+  override saveTaskBrief(sessionId:string,brief:TaskBrief){
+    super.saveTaskBrief(sessionId,brief);
     this.scheduleFlush();
   }
 
@@ -415,6 +471,7 @@ export class FileBackedSessionStore extends InMemorySessionStore {
       }
 
       const payload: PersistedSessionState = {
+        briefs:Object.fromEntries([...this.briefs].filter(([sid])=>this.getTaskBrief(sid,now))),
         version: 2, tasks,
         savedAt: now,
         humanTakeover,
@@ -456,6 +513,10 @@ export class FileBackedSessionStore extends InMemorySessionStore {
       }
       // 旧文件没有可靠的问题边界，只恢复接管状态。
       if (parsed.version === 2 && parsed.histories && typeof parsed.histories === 'object') {
+        for(const [sid,b] of Object.entries(parsed.briefs??{})){
+          if(b?.facts && Number.isFinite(b.at) && b.at<=now && now-b.at<briefTtlMs)
+            super.saveTaskBrief(sid,b);
+        }
         for (const [sid, msgs] of Object.entries(parsed.histories)) {
           if (!Array.isArray(msgs)) continue;
           const clean = msgs.filter(

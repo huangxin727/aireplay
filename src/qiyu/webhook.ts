@@ -141,14 +141,18 @@ export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): Se
       sessionId,
       uid,
       userText: combinedText,
+      deferState: true,
     });
 
     if (decision.action === 'silent') {
+      if (decision.resolved) store.clearTask(sessionId);
       app.log.info({ sessionId, reason: decision.reason }, '跳过 AI 回复');
       return;
     }
 
     if (decision.action === 'handoff') {
+      if (store.isHumanTakeover(sessionId)) return;
+      store.setHumanTakeover(sessionId, true);
       app.log.info({ sessionId, reason: decision.reason }, '命中转人工规则，标记人工接管并回复安抚语');
       try {
         await qiyuClient.sendStaffMessage({
@@ -176,6 +180,7 @@ export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): Se
         content: decision.replyText,
       });
 
+      if (store.isHumanTakeover(sessionId)) return;
       orchestrator.recordExchange(sessionId, combinedText, decision.replyText, undefined, false, undefined, {
         workflowIds: decision.workflowIds,
         askedSlot: decision.askedSlot,

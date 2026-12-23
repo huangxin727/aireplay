@@ -467,7 +467,7 @@ export async function startConsoleServer(
   app.get<{ Params: { sessionId: string } }>('/api/sessions/:sessionId', async (req, reply) => {
     const detail = runtime.getSessionDetail(req.params.sessionId);
     if (!detail) return reply.code(404).send({ error: '未找到对应会话' });
-    return detail;
+    return runtime.sessionView(detail);
   });
 
   app.post<{ Body: { sessionIds?: string[]; takeover?: boolean } }>(

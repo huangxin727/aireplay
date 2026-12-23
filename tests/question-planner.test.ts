@@ -15,6 +15,8 @@ import {
 import { KnowledgeBaseRetriever } from '../src/kb/retriever.js';
 import { ReplyOrchestrator } from '../src/ai/orchestrator.js';
 import { HANDOFF_MARKER } from '../src/ai/llm.js';
+import {briefText,canResume,needsDifferentQuestion,observeProgress,stuckFollowUp} from '../src/ai/taskProgress.js';
+import {RpaRuntimeController} from '../src/rpa/runtimeState.js';
 
 function createConfig() {
   const config = loadConfig();
@@ -29,6 +31,146 @@ function createConfig() {
   config.vision.enabled = true;
   return config;
 }
+
+function progressBot(store=new InMemorySessionStore()){
+  const config=createConfig();
+  config.session.maxHistoryMessages=4;
+  config.console.stateFile=config.console.metricsFile=config.console.dbFile='';
+  const bot=new ReplyOrchestrator({store,config,
+    kbRetriever:new KnowledgeBaseRetriever([{id:'test',source:'离线测试',isFaq:false,content:'小票打印与采购入库'}]),
+    replyGenerator:{async generateReply(){return HANDOFF_MARKER}},
+  });
+  const ask=(userText:string,sessionId='s')=>bot.decide({sessionId,uid:'u',userText,deferState:true});
+  return {store,bot,config,ask};
+}
+
+test('长会话跳过已尝试步骤，打印预览和报错各问一次，未发送草稿不写入记忆',async()=>{
+  const {bot,store,ask}=progressBot();
+  bot.recordExchange('s','电脑上打印不了小票','请先重启软件试试。');
+  const original=store.getTaskBrief('s')!;
+  assert.deepEqual(original.suggested,['重启软件']);
+  assert.deepEqual(original.tried,[]);
+  const question='我按你说的试了，还是不行';
+  const first=await ask(question);
+  assert.equal(first.action,'reply');
+  assert.match(first.replyText,/试过重启软件.*打印预览/);
+  assert.doesNotMatch(first.replyText,/什么单据|手机还是电脑/);
+  assert.deepEqual(store.getTaskBrief('s'),original);
+  assert.deepEqual((await ask(question)),first);
+  bot.recordExchange('s',question,first.replyText,undefined,false,undefined,{clarification:true,askedSlot:first.askedSlot});
+  const second=await ask('能看到打印预览，还是打印不了');
+  assert.equal(second.action,'reply');
+  assert.match(second.replyText,/报错/);
+  assert.doesNotMatch(second.replyText,/能看到打印预览吗/);
+  bot.recordExchange('s','能看到打印预览，还是打印不了',second.replyText,undefined,false,undefined,{clarification:true,askedSlot:second.askedSlot});
+  assert.equal(store.getHistory('s').length,4);
+  const last=await ask('没有报错，还是不行');
+  assert.equal(last.action,'handoff');
+  assert.match(last.handoffSummary!,/客户已尝试：重启软件/);
+  assert.match(last.handoffSummary!,/当前卡点：无法打印/);
+  assert.match(last.handoffSummary!,/无报错提示/);
+  assert.doesNotMatch(last.handoffSummary!,/未确认执行.*重启软件/);
+  assert.equal(store.isHumanTakeover('s'),false);
+});
+
+test('建议、否定、假设、多步歧义和真正执行分开，纠正后清理旧卡点',()=>{
+  const {bot,store}=progressBot();
+  bot.recordExchange('s','登录不了','请先清理缓存，再重新登录');
+  for(const text of ['好的','我还没清理缓存','如果我重新登录了呢','试过了，没用','不敢点','我需要重启软件吗']){
+    assert.deepEqual(observeProgress(store.getTaskBrief('s'),{updatedAt:1},text,2).tried,[],text);
+  }
+  bot.recordExchange('s','我清理过缓存了，也重新登录了，还是不行','我帮您核实');
+  const progress=store.getTaskBrief('s')!;
+  assert.deepEqual(progress.tried,['清理缓存','重新登录']);
+  assert.deepEqual(progress.suggested,[]);
+  assert.equal(needsDifferentQuestion('请先重新登录试试。',false,{updatedAt:1},progress),true);
+  assert.equal(needsDifferentQuestion('请勿重复登录。',false,{updatedAt:1},progress),false);
+  assert.equal(needsDifferentQuestion('请勿重新登录。',false,{updatedAt:1},progress),false);
+  assert.equal(stuckFollowUp('还是不行，麻烦再发一次视频',progress),false);
+  assert.equal(needsDifferentQuestion('方便说下用的手机端还是电脑端吗？',true,{terminal:'电脑',updatedAt:1},progress),true);
+  bot.recordExchange('i','我打开原单了，没有修改按钮','请核对一下页面。');
+  assert.equal(store.getTaskBrief('i')!.blocker,'未找到修改入口');
+  bot.recordExchange('i','现在看到修改按钮了','收到');
+  assert.equal(store.getTaskBrief('i')!.blocker,undefined);
+  bot.recordExchange('manual','打印不了','请先刷新页面。');
+  bot.recordExchange('manual','我看一下','麻烦告诉我打印机的品牌和型号。',undefined,false,undefined,{clarification:true});
+  bot.recordExchange('manual','试了没用','我帮您核实。');
+  assert.deepEqual(store.getTaskBrief('manual')!.tried,[]);
+});
+
+test('超过短期窗口重启后只恢复受控摘要，原单续问跳过已确认步骤，换题和跨会话隔离',async t=>{
+  const folder=await fs.mkdtemp(path.join(os.tmpdir(),'brief-restart-'));
+  t.after(()=>fs.rm(folder,{recursive:true,force:true}));
+  const file=path.join(folder,'sessions.json');
+  const disk=new FileBackedSessionStore(file);
+  const first=progressBot(disk);
+  first.bot.recordExchange('s','电脑采购入库单有效期录错了，虚构姓名甲 12345678901','请打开原单，点击修改并保存',undefined,false,undefined,{workflowIds:['采购入库纠错']});
+  first.bot.recordExchange('s','打开原单了，看不到修改按钮','请问是管理员还是店员？',undefined,false,undefined,{clarification:true});
+  disk.shiftSessionTimestampsForTest('s',-40*60_000);
+  disk.flushNow();
+  assert.doesNotMatch(await fs.readFile(file,'utf8'),/虚构姓名甲|12345678901|请问是管理员|看不到修改按钮/);
+  const reopened=new FileBackedSessionStore(file);
+  const {bot,store,ask}=progressBot(reopened);
+  assert.equal(store.getHistory('s').length,0);
+  assert.equal(store.getDiagnosisState('s'),undefined);
+  assert.equal(store.getTaskBrief('other'),undefined);
+  assert.equal(canResume(store.getTaskBrief('s'),'还是打印不了小票',Date.now()),false);
+  assert.equal(canResume(store.getTaskBrief('s'),'新到货如何入库',Date.now()),false);
+  const q='刚才那张单还是找不到修改按钮';
+  const d=await ask(q);
+  assert.equal(d.action,'reply');
+  assert.match(d.replyText,/单据当前显示什么状态/);
+  assert.doesNotMatch(d.replyText,/打开的是|管理员还是店员/);
+  bot.recordExchange('s',q,d.replyText,undefined,false,undefined,{clarification:true,askedSlot:d.askedSlot});
+  assert.match(briefText(store.getTaskBrief('s')!),/有效期/);
+  const risk=await ask('还是不行，帮我转人工');
+  assert.equal(risk.action,'handoff');
+  assert.match(risk.reason,/转人工/);
+  bot.recordExchange('s','换个问题，打印机怎么连接','请问是什么型号？');
+  assert.doesNotMatch(briefText(store.getTaskBrief('s')!),/原单|有效期|修改入口/);
+  store.shiftSessionTimestampsForTest('s',-24*60*60_000);
+  assert.equal(store.getTaskBrief('s'),undefined);
+  reopened.flushNow();
+});
+
+test('模型问法变化也拦截已知终端，检索只拿到本任务的摘要',async()=>{
+  const {store,config}=progressBot();
+  let context='';
+  const bot=new ReplyOrchestrator({config,store,
+    kbRetriever:new KnowledgeBaseRetriever([{id:'report',source:'测试',isFaq:false,content:'进入统计页面查看营业额统计报表明细。'}]),
+    replyGenerator:{
+      async planSearch(input){
+        context=input.task??'';
+        return {queries:[],question:'麻烦确认下，是电脑端还是手机端？'};
+      },
+      async generateReply(){return HANDOFF_MARKER}
+    },
+  });
+  bot.recordExchange('s','电脑营业额报表导出失败','请先刷新页面');
+  bot.recordExchange('s','已经刷新了，提示失败','我帮您确认一下。');
+  const d=await bot.decide({sessionId:'s',uid:'u',userText:'那我还是想确认一下，营业额统计报表要怎么导出明细表啊，一直找不到对应入口',deferState:true});
+  assert.match(context,/已尝试：刷新页面/);
+  assert.equal(d.action,'reply');
+  assert.doesNotMatch(d.replyText,/电脑端还是手机端/);
+  assert.match(d.replyText,/提示/);
+});
+
+test('控制台只展示已提交的会话摘要，人工接管和归档后不能再恢复',()=>{
+  const {store,config,bot}=progressBot();
+  const runtime=new RpaRuntimeController(config,store);
+  try{
+    for(const id of ['a','b']){
+      bot.recordExchange(id,'重新登录了，还是不行','请问页面有什么提示？',undefined,false,undefined,{clarification:true});
+      runtime.recordReply(id,id,'重新登录了，还是不行','请问页面有什么提示？','clarify');
+    }
+    assert.match(runtime.querySessions({}).items[0].taskBrief!,/已尝试：重新登录/);
+    runtime.markSessionResolved('a');
+    runtime.setSessionTakeover('b',true);
+    assert.equal(store.getTaskBrief('a'),undefined);
+    assert.equal(store.getTaskBrief('b'),undefined);
+    assert.ok(runtime.getSnapshot().sessions.every(s=>!s.taskBrief));
+  }finally{runtime.closeArchive()}
+});
 
 test('诊断槽位扩充、无后缀角色/型号/页面抽取与 FileBackedSessionStore 安全持久化', async (t) => {
   // 1. 无后缀角色、单据类型、业务状态、连接方式、打印机型号抽取

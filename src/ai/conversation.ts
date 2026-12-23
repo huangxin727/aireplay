@@ -48,12 +48,7 @@ export function conversationRevision(messages:ChatMessage[],state:SessionDiagnos
   return revisedOperation(last.content,state.workflowId,current);
 }
 
-// 只从业务词表提取目标，避免把人名、联系方式或指令带出滚动窗口。
-export function goalTerms(text: string) {
-  const words = text.match(/不需要|并非|不要|不想|不用|不是|别改|采购入库单?|入库单|新到货|库存|有效期|效期|数量|进价|供应商|生产日期|药品|药师帮|码上放心|追溯码|报损|盘点|零售|扫码|打印机|打印|收费单|小票|处方|医保|结算|挂号|排班|发票|密码|微诊所|退费|退药|重新收费|重收|部分|收费|报表|导出|查询|数据|修改|填错|录错|无法|不能|不显示|看不到|找不到|失败|报错|设置|退货|病历|接诊|删除|作废|绑定|审核|权限|登录/g);
-  if (!words || words.every(w=>/^(?:不需要|并非|不要|不是|别改|无法|不能|不显示|看不到|找不到|失败|报错|修改|填错|录错)$/.test(w))) return;
-  return words.slice(0, 12).join('');
-}
+export {goalTerms} from '../store/taskBrief.js';
 
 const MODEL_STOPWORDS = /^(?:IOS|MAC|WIN|PC|USB|APP|GSP|API|PDF|HTTP|HTTPS|WIFI|MB|GB|KB|24H)$/i;
 
@@ -98,7 +93,7 @@ export function customerFacts(text: string): Partial<SessionDiagnosisState> {
   for (const part of text.split(/[，,。\n；;]/)) {
     const trimmed = part.trim();
     if (!trimmed) continue;
-    const openedNow = /(?:已经|已|刚刚|我)打开.{0,8}(?:入库单|原单)|(?:入库单|原单)(?:已经|已|刚刚)打开|(?:入库单|原单).{0,4}打开了|打开的是.{0,10}那张单/.test(trimmed)
+    const openedNow = /(?:已经|已|刚刚|我)打开.{0,8}(?:入库单|原单)|打开了(?:对应的)?(?:采购)?(?:入库单|原单)|打开(?:对应的)?(?:采购)?(?:入库单|原单)了|(?:入库单|原单)(?:已经|已|刚刚)打开|(?:入库单|原单).{0,4}打开了|打开的是.{0,10}那张单/.test(trimmed)
       && !/没|未|不/.test(trimmed);
     if (!/如果|假如|并非|不是|别人的/.test(trimmed)) {
       const model = extractPrinterModel(trimmed);

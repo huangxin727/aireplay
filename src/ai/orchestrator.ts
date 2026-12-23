@@ -35,6 +35,8 @@ import {
   planNextQuestion,
 } from './questionPlanner.js';
 import { evaluateMessageGuard } from './guard.js';
+import {briefProgress,type TaskBrief} from '../store/taskBrief.js';
+import {askedDetails,briefText,canResume,needsDifferentQuestion,nextProgressQuestion,observeProgress,requestedRepeat,stuckFollowUp,suggestedSteps} from './taskProgress.js';
 import { HANDOFF_MARKER, type ReplyGenerator } from './llm.js';
 import { runReadOnlyLookups, type ReadOnlyLookupTool } from './readOnlyTools.js';
 import type { VisionAnalysis, VisionAnalyzer } from './vision.js';
@@ -150,7 +152,7 @@ function normalizeReplyForRepeatCheck(text: string): string {
 function isAnswerContinuation(current: string, previousUser: string): boolean {
   const clean = current.trim();
   if (!clean || switchesTask(clean)) return false;
-  const continuationCue = /^(?:那|那么|如果|要是|可是|但是|不过|还有就是|就是|请问|那如果)?(?:手机|电脑|网页|苹果|安卓|ipad|平板|mac|蓝牙|有线|无线|已经|没|不|还是|仍然|依然|没有|看不到|找不到|点不了|不行|没反应|不显示|然后|之后|接着|下一步|还要|还需要|需要再|直接|这样|这个|那个|会影响|会扣|可以不|行不行|能不能)/i.test(clean);
+  const continuationCue = /^(?:那|那么|如果|要是|可是|但是|不过|还有就是|就是|请问|那如果)?(?:我这边|我们|我)?(?:手机|电脑|网页|苹果|安卓|ipad|平板|mac|蓝牙|有线|无线|已经|没|不|还是|仍然|依然|没有|看不到|找不到|点不了|不行|没反应|不显示|然后|之后|接着|下一步|还要|还需要|需要再|直接|这样|这个|那个|会影响|会扣|可以不|行不行|能不能)/i.test(clean);
   if (!continuationCue && !/刚才|按您说的|按照你说的|这张单|这一步|我这边|我这里|我现在|我用的是|我已经|右侧只有|右边只有|依然|仍然|还是没有|还是不行/.test(clean)) return false;
   // 若当前句提到了上一轮未出现的明显新模块关键词，则视为新问题而非续问
   const moduleKeywords = ['药师帮', '码上放心', '医保', '挂号', '排班', '打印', '盘点', '报损', '次卡', '发票', '密码', '微诊所'];
@@ -220,7 +222,35 @@ export class ReplyOrchestrator {
       messages.at(-1)?.role === 'assistant' &&
       Date.now() - messages.at(-1)!.timestamp < 15 * 60_000 &&
       confirmsThenSwitches(input.userText);
-    const decision = await this.decideInternal(input);
+    const stored=this.deps.store.getTaskBrief?.(input.sessionId);
+    const resume=canResume(stored,input.userText,Date.now()) && !input.images?.length && !input.expectedImages;
+    const brief=!input.subCall && !input.priorSolution?.reopened && !revision && !saved?.pendingTopics?.length &&
+      (resume || (saved && !startsNewTask(messages,input.userText))) ? stored : undefined;
+    let decision = await this.decideInternal(input,brief);
+    // 统一检查规则、视觉和模型产生的问句。只读决策前的快照，不能把待发送问题当作已问。
+    if(brief && decision.action==='reply' && !decision.pendingTopics?.length &&
+      !decision.replyImages?.length && !decision.guideScope && !/https?:\/\//.test(decision.replyText) &&
+      decision.source!=='greeting' && decision.replyText!==waitingReply && !decision.vision?.conflict &&
+      decision.vision?.stepTransition!=='unrelated' && !isOperationConcern(input.userText) && !requestedRepeat.test(input.userText)){
+      const patch={...extractDiagnosisPatch(input.userText,decision.vision),...orderReplyFacts(input.userText,resume?undefined:messages.at(-1)?.content)};
+      const state=mergeDiagnosis(saved??{...brief.facts,updatedAt:brief.at},patch);
+      const progress=observeProgress(brief,state,input.userText,Date.now());
+      const normalized=normalizeReplyForRepeatCheck(decision.replyText);
+      const repeated=decision.source==='clarify' && !resume && messages.some(m=>m.role==='assistant' && m.clarification &&
+        normalizeReplyForRepeatCheck(m.content)===normalized);
+      if((!patch.module||!saved?.module||patch.module===saved.module) &&
+         (repeated||needsDifferentQuestion(decision.replyText,decision.source==='clarify',state,progress))){
+        const next=nextProgressQuestion(state,progress);
+        if(next){
+          decision={action:'reply',source:'clarify',replyText:next.question,askedSlot:next.slot,hits:[],vision:decision.vision};
+        }else{
+          const reason='已问过相关信息或客户已尝试该操作，需人工继续核实';
+          if(!input.deferState)this.deps.store.setHumanTakeover(input.sessionId,true);
+          return {action:'handoff',reason,handoffSummary:'【转人工原因】'+reason+' 【排查进度】'+briefText(progress),
+            replyText:this.deps.config.session.handoffReplyText,hits:decision.hits,vision:decision.vision};
+        }
+      }
+    }
     if (prevResolved && (decision.action === 'reply' || decision.action === 'handoff')) {
       return { ...decision, prevResolved: true };
     }
@@ -238,7 +268,7 @@ export class ReplyOrchestrator {
     deferState?: boolean;
     /** 内部复合问题拆解子调用标记，避免递归拆分 */
     subCall?: boolean;
-  }): Promise<OrchestratorDecision> {
+  },brief?:TaskBrief): Promise<OrchestratorDecision> {
     const { config, store, replyGenerator, visionAnalyzer } = this.deps;
     const kbRetriever = this.deps.getKbRetriever ? this.deps.getKbRetriever() : this.deps.kbRetriever;
     const { sessionId, uid, images } = input;
@@ -250,14 +280,18 @@ export class ReplyOrchestrator {
     const lastCustomer = topicReset ? undefined : messages.at(-2);
     const previous = history.at(-2);
     const lastStaff = history.at(-1);
+    const resumed:SessionDiagnosisState|undefined=brief && !saved ? {...brief.facts,updatedAt:brief.at} : undefined;
+    const recentSteps=lastStaff?.role==='assistant'?solutionSteps(lastStaff.content):[];
     const solution = !input.subCall && !revision && !switchesTask(input.userText) && !images?.length && !input.expectedImages
-      ? input.priorSolution ?? (lastStaff?.role === 'assistant' ? {steps:solutionSteps(lastStaff.content), reopened:false} : undefined)
+      ? input.priorSolution ?? {steps:recentSteps.length?recentSteps:brief?.suggested??[],reopened:!!resumed}
       : undefined;
-    const referencedSteps = solution?.steps.length && solutionFollowUp(input.userText) && !correctedOrder(input.userText)
+    const initialProgress=observeProgress(brief,mergeDiagnosis(resumed??(topicReset?undefined:saved),{}),input.userText,Date.now());
+    const unconfirmedSteps=solution?.steps.filter(step=>!initialProgress.tried.some(done=>step===done));
+    const referencedSteps = unconfirmedSteps?.length && solution && solutionFollowUp(input.userText) && !correctedOrder(input.userText)
       && (!topicReset || solution.reopened) && (!solution.reopened || isOperationConcern(input.userText))
-      ? solution.steps.join('、') : undefined;
-    if (topicReset && !revision && !input.deferState && !store.isHumanTakeover(sessionId)) store.clearTask(sessionId);
-    const storedDiagnosis = topicReset ? undefined : saved;
+      ? unconfirmedSteps.join('、') : undefined;
+    if (topicReset && !resumed && !revision && !input.deferState && !store.isHumanTakeover(sessionId)) store.clearTask(sessionId);
+    const storedDiagnosis = resumed ?? (topicReset ? undefined : saved);
     // 若上一轮复合多问题留下了挂起子主题，优先用当前客户追问匹配对应子主题，隔离另一道已答完的题目
     const pendingList = storedDiagnosis?.pendingTopics ?? [];
     // 新截图不能携带上一张的页面或错误提示。
@@ -281,11 +315,12 @@ export class ReplyOrchestrator {
     const diagText = revision ?? correctedOrder(input.userText) ?? input.userText;
     const facts = orderReplyFacts(diagText,followUp&&!images?.length&&!input.expectedImages?lastStaff?.content:undefined);
     const answerFollowUp = !pendingList.length && !followUp && !images?.length && !input.expectedImages
-      && (Boolean(referencedSteps) || (
+      && (Boolean(referencedSteps) || !!resumed || (
         ((previous?.role === 'user' && lastStaff?.role === 'assistant') || prevDiagnosis?.fromStaff)
         && (Object.keys(facts).length>0 || isAnswerContinuation(input.userText, [previous?.content, prevDiagnosis?.goal].join(' ')))
       ));
     let activeDiagnosis = mergeDiagnosis(prevDiagnosis, {...extractDiagnosisPatch(diagText), ...facts});
+    const progressText=()=>briefProgress(observeProgress(brief,activeDiagnosis,diagText,Date.now()));
     let matchedWorkflowSpecs: WorkflowProcessSpec[] = [];
     let matchedWorkflowEx: MatchedWorkflowException | undefined;
     const buildHandoffSummary = (reason: string, matchedHits: KnowledgeHit[] = [], v?: VisionAnalysis): string => {
@@ -308,6 +343,7 @@ export class ReplyOrchestrator {
           : '';
       const diagInfo = [
         taskSummary({...activeDiagnosis,terminal:undefined}),
+        progressText(),
         mod ? `模块:${mod}` : '',
         page ? `页面:${page}` : '',
         terminal ? `终端:${terminal}` : '',
@@ -557,6 +593,16 @@ export class ReplyOrchestrator {
       recordClarifySlot('operationImpact');
       return {action:'reply',source:'clarify',askedSlot:'operationImpact',hits:[],
         replyText:concernQuestion(input.userText, referencedSteps ? solution : undefined)};
+    }
+    if(brief && !hasImages && !input.expectedImages && !pendingList.length &&
+       !isOperationConcern(input.userText) && (!prevDiagnosis?.module || prevDiagnosis.module===activeDiagnosis.module)){
+      const progress=observeProgress(brief,activeDiagnosis,diagText,Date.now());
+      if(stuckFollowUp(input.userText,progress)){
+        const next=nextProgressQuestion(activeDiagnosis,progress);
+        if(!next)return handoff('已尝试操作后仍未解决，暂无新的排查条件，需人工核实');
+        recordClarifySlot(next.slot);
+        return {action:'reply',source:'clarify',askedSlot:next.slot,replyText:next.question,hits:[]};
+      }
     }
     let vision: VisionAnalysis | undefined;
     let visual: ReturnType<typeof interpretScreenshot> | undefined;
@@ -1260,7 +1306,7 @@ export class ReplyOrchestrator {
         ? activeDiagnosis?.terminal
         : undefined;
     const priorTask = (answerFollowUp || followUp || (hasImages && !input.userText.trim())) && prevDiagnosis
-      ? taskSummary(activeDiagnosis) : undefined;
+      ? [taskSummary(activeDiagnosis),progressText()].filter(Boolean).join('，') : undefined;
     const task = referencedSteps
       ? [priorTask, '前面客服已建议' + referencedSteps + '，仅用于识别续问，不代表客户已执行。请回应本轮疑问，不要重复询问操作目标。'].filter(Boolean).join('。')
       : priorTask;
@@ -1727,11 +1773,16 @@ export class ReplyOrchestrator {
     if (meta?.clarification && assistantText === waitingReply && isWaitingPing(userText)) return;
     const messages = store.getHistory(sessionId);
     const before = store.getDiagnosisState?.(sessionId);
+    const brief=store.getTaskBrief?.(sessionId,now);
+    const resume=!hadImage&&!vision&&canResume(brief,userText,now);
     const revision=!hadImage&&!vision ? conversationRevision(messages,before,userText,now) : undefined;
     const current = revision ?? correctedOrder(userText) ?? userText;
     const patch = {...(hadImage ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(current,vision), ...orderReplyFacts(current,!hadImage&&!vision&&!revision&&before?.workflowId==='采购入库纠错'&&!startsNewTask(messages,userText,now)?messages.at(-1)?.content:undefined)};
-    if (revision || ((messages.length || before?.fromStaff) && startsNewTask(messages,userText,now)) ||
+    if (revision || (meta?.pendingTopics?.length && !before?.pendingTopics?.length) ||
+        ((messages.length || before?.fromStaff || brief) && startsNewTask(messages,userText,now)) ||
+        (brief&&!before&&!resume) ||
         (before?.pendingTopics?.length && !meta?.pendingTopics?.length)) store.clearTask(sessionId);
+    if(resume&&brief&&!meta?.pendingTopics?.length)store.mergeDiagnosisState?.(sessionId,brief.facts,now);
     const prior = store.getDiagnosisState?.(sessionId);
     const progress = sentProgress(assistantText);
     const workflowId = meta?.workflowIds?.length === 1 ? meta.workflowIds[0] : undefined;
@@ -1760,11 +1811,11 @@ export class ReplyOrchestrator {
       };
       nextTrail = [...(nextTrail ?? []), entry].slice(-3);
     }
-    const askedSlot =
-      meta?.askedSlot ?? (meta?.clarification ? inferPrimarySlotFromQuestion(assistantText) : undefined);
-    store.mergeDiagnosisState?.(sessionId, {
+    // 复合问句只消费本轮主问题，客户只回答第一项时，可单独核对尚未回答的第二项。
+    const askedSlot=meta?.askedSlot??(meta?.clarification || /[？?]|请问/.test(assistantText)?askedDetails(assistantText)[0]:undefined);
+    const committed=store.mergeDiagnosisState?.(sessionId, {
       ...patch, progress, fromStaff:false,
-      ...(askedSlot ? { askedSlots: [askedSlot] } : {}),
+      ...(askedSlot ? { askedSlots:[askedSlot] } : {}),
       ...(prior?.pendingTopics?.length && nextPending ? {outcome:prior.outcome} : {}),
       startedAt:base?.startedAt ?? now, turn:(base?.turn ?? 0)+1,
       goal:base?.goal ?? goalTerms(current),
@@ -1774,6 +1825,14 @@ export class ReplyOrchestrator {
       ...(current.trim() ? {lastQuestion:current.trim().slice(0,120)} : {}),
       lastReply:assistantText.trim().slice(0,240),
     },now);
+    if(committed && !nextPending){
+      const previous=base && (resume||!before?.pendingTopics?.length)?brief:undefined;
+      const memory=observeProgress(previous,committed,current,now);
+      const suggestions=suggestedSteps(assistantText);
+      memory.directSuggestion=suggestions.length===1;
+      if(suggestions.length)memory.suggested=suggestions.filter(step=>!memory.tried.includes(step));
+      store.saveTaskBrief?.(sessionId,memory);
+    }
     if (meta?.clarification !== undefined || nextPending?.some((t) => t.status === 'clarifying')) {
       store.resetClarificationCount?.(sessionId);
       if (meta?.clarification || nextPending?.some((t) => t.status === 'clarifying')) {
