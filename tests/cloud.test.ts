@@ -20,6 +20,7 @@ import {
   QIYU_SYSTEM_NOTICE_PATTERN,
   isChatContentImageCandidate,
   isQiyuSystemNotice,
+  matchQiyuCloseButtonTier,
 } from '../src/rpa/qiyuWorkbenchRpa.js';
 
 test('Basic Auth 校验支持正确凭据并拒绝错误或缺失凭据', () => {
@@ -1682,4 +1683,15 @@ test('智能连发防抖延长纯发图与短开场白合并窗口，且 Session
   assert.equal(decisions.hasActive(), true);
   decisions.cancel('s-img');
   assert.equal(decisions.hasActive(), false);
+});
+
+test('结束会话按钮匹配优先命中七鱼顶栏「结束服务 / 结束会话」，不误命中其他顶栏按钮', () => {
+  assert.equal(matchQiyuCloseButtonTier('结束服务'), 1);
+  assert.equal(matchQiyuCloseButtonTier(' 结束 服务 '), 1);
+  assert.equal(matchQiyuCloseButtonTier('结束会话'), 1);
+  assert.equal(matchQiyuCloseButtonTier('清除会话'), 2);
+  assert.equal(matchQiyuCloseButtonTier('', '结束服务'), 3);
+  assert.equal(matchQiyuCloseButtonTier('会话转接'), 0);
+  assert.equal(matchQiyuCloseButtonTier('服务小记'), 0);
+  assert.equal(matchQiyuCloseButtonTier('新建工单'), 0);
 });

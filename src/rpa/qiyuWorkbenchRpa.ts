@@ -62,6 +62,16 @@ export function isQiyuSystemNotice(text: string): boolean {
   return compact.length > 0 && QIYU_SYSTEM_NOTICE_RE.test(compact);
 }
 
+/** 匹配七鱼聊天顶栏的结束服务/结束会话/清除会话按钮优先级（1=结束服务/会话，2=清除会话，3=title兜底，0=不匹配） */
+export function matchQiyuCloseButtonTier(rawText: string, title = ''): number {
+  const compact = (rawText || '').trim().replace(/\s+/g, '');
+  const t = (title || '').trim();
+  if (/^(?:结束服务|结束会话|手动结束会话|关闭会话|endservice|endsession)$/i.test(compact)) return 1;
+  if (/^(?:清除会话)$/.test(compact)) return 2;
+  if (/结束服务|结束会话|关闭会话|清除会话|end\s*(?:service|session)/i.test(t)) return 3;
+  return 0;
+}
+
 /** 判定聊天气泡内的 <img> 是否为真实客户/客服发送的图片，排除头像、企微角标、表情、SVG 图标 */
 export function isChatContentImageCandidate(info: {
   src: string;
@@ -2880,8 +2890,8 @@ export class QiyuWorkbenchRpa {
 
   /**
    * 控制台手动点击「结束会话」：
-   * 切到目标会话后点击七鱼聊天顶栏的「结束会话」（若会话已离线/已转接则点击「清除会话」），
-   * 自动确认弹窗并把该会话在控制台归档为「已结束/已处理」。
+   * 切到目标会话后点击七鱼聊天顶栏的「结束服务 / 结束会话」（若会话已离线/已转接则点击「清除会话」），
+   * 自动确认二次弹窗并把该会话在控制台归档为「已结束/已处理」。
    */
   async triggerCloseCurrentSession(
     sessionId: string,
@@ -2901,6 +2911,58 @@ export class QiyuWorkbenchRpa {
     if (this.processingLock) {
       return { ok: false, error: '工作台正忙（正在处理当前消息），请 3 秒后重试' };
     }
+
+    const clickFramePoint = async (targetFrame: Frame, x: number, y: number) => {
+      let clickX = x;
+      let clickY = y;
+      if (targetFrame !== page.mainFrame()) {
+        const frameEl = await targetFrame.frameElement().catch(() => null);
+        const frameBox = frameEl ? await frameEl.boundingBox().catch(() => null) : null;
+        if (frameBox) {
+          clickX = Math.round(frameBox.x + x);
+          clickY = Math.round(frameBox.y + y);
+        }
+      }
+      await page.mouse.click(clickX, clickY);
+    };
+
+    const clickCloseConfirmIfPresent = async (frames: Frame[]): Promise<boolean> => {
+      for (const f of frames) {
+        const confirmCoord = await f
+          .evaluate(() => {
+            const modalRoots = Array.from(
+              document.querySelectorAll(
+                '.ant-modal, .ant-popover, .ant-popconfirm, .m-modal, .u-modal, [role="dialog"], [role="tooltip"], [class*="modal"], [class*="confirm"], [class*="popover"]',
+              ),
+            ).filter((root) => {
+              const st = window.getComputedStyle(root);
+              const r = root.getBoundingClientRect();
+              return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity || '1') > 0 && r.width > 60 && r.height > 40;
+            });
+            for (const root of modalRoots) {
+              const btns = Array.from(root.querySelectorAll('button, a, span')).filter((b) => {
+                const t = ((b as HTMLElement).innerText || '').trim().replace(/\s+/g, '');
+                if (!/^(?:确定|确认|确认结束|结束|确定结束|结束服务|确认结束服务|确定结束服务|确认关闭|ok)$/i.test(t)) return false;
+                const r = b.getBoundingClientRect();
+                const st = window.getComputedStyle(b);
+                return r.width >= 20 && r.height >= 16 && st.display !== 'none' && st.visibility !== 'hidden';
+              });
+              if (btns.length > 0) {
+                const b = btns[0].getBoundingClientRect();
+                return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
+              }
+            }
+            return null;
+          })
+          .catch(() => null);
+        if (confirmCoord) {
+          await clickFramePoint(f, confirmCoord.x, confirmCoord.y);
+          await page.waitForTimeout(450);
+          return true;
+        }
+      }
+      return false;
+    };
 
     this.processingLock = true;
     try {
@@ -2947,11 +3009,11 @@ export class QiyuWorkbenchRpa {
                 ''
               ).trim();
               const tier =
-                /^(?:结束会话|手动结束会话|关闭会话|endsession)$/i.test(rawText)
+                /^(?:结束服务|结束会话|手动结束会话|关闭会话|endservice|endsession)$/i.test(rawText)
                   ? 1
                   : /^(?:清除会话)$/.test(rawText)
                     ? 2
-                    : /结束会话|关闭会话|清除会话|end\s*session/i.test(title)
+                    : /结束服务|结束会话|关闭会话|清除会话|end\s*(?:service|session)/i.test(title)
                       ? 3
                       : 0;
               if (!tier) continue;
@@ -2978,47 +3040,20 @@ export class QiyuWorkbenchRpa {
       }
 
       if (!hitBtn) {
-        this.cleanupClosedSessionCaches(sessionId, savedTitle);
-        this.deps.runtime.markSessionResolved(sessionId, '未检测到进行中的结束按钮（会话可能已结束），控制台已归档');
-        this.deps.runtime.addLog('info', `会话 [${savedTitle}] 未找到结束/清除按钮（可能已结束），控制台已归档`, sessionId);
-        return { ok: true, alreadyGone: true, message: '该会话在七鱼中可能已结束，控制台已同步归档' };
+        const err = '未在七鱼聊天顶栏找到「结束服务 / 结束会话」按钮，请通过实时画面核对';
+        this.deps.runtime.addLog('warn', `结束会话 [${savedTitle}] 失败：${err}`, sessionId);
+        return { ok: false, error: err };
       }
 
-      await page.mouse.click(hitBtn.x, hitBtn.y);
+      await clickFramePoint(hitFrame, hitBtn.x, hitBtn.y);
       await page.waitForTimeout(450);
 
-      // 若七鱼弹出二次确认对话框（如“确认结束当前会话？”），自动点击「确定 / 确认」
-      for (const f of Array.from(new Set([hitFrame, page.mainFrame()]))) {
-        const confirmCoord = await f
-          .evaluate(() => {
-            const modalRoots = Array.from(
-              document.querySelectorAll('.ant-modal, .ant-popover, .m-modal, .u-modal, [role="dialog"], [class*="modal"], [class*="confirm"]'),
-            ).filter((root) => {
-              const st = window.getComputedStyle(root);
-              const r = root.getBoundingClientRect();
-              return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 60 && r.height > 40;
-            });
-            for (const root of modalRoots) {
-              const btns = Array.from(root.querySelectorAll('button, a, span')).filter((b) => {
-                const t = ((b as HTMLElement).innerText || '').trim().replace(/\s+/g, '');
-                if (!/^(?:确定|确认|确认结束|结束|确定结束|ok)$/i.test(t)) return false;
-                const r = b.getBoundingClientRect();
-                const st = window.getComputedStyle(b);
-                return r.width >= 20 && r.height >= 16 && st.display !== 'none' && st.visibility !== 'hidden';
-              });
-              if (btns.length > 0) {
-                const b = btns[0].getBoundingClientRect();
-                return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
-              }
-            }
-            return null;
-          })
-          .catch(() => null);
-        if (confirmCoord) {
-          await page.mouse.click(confirmCoord.x, confirmCoord.y);
-          await page.waitForTimeout(450);
-          break;
-        }
+      // 若七鱼弹出二次确认对话框或气泡弹窗（如“确认结束当前服务/会话？”），自动点击「确定 / 确认」
+      const confirmFrames = Array.from(new Set([hitFrame, page.mainFrame()]));
+      const confirmed = await clickCloseConfirmIfPresent(confirmFrames);
+      if (!confirmed) {
+        await page.waitForTimeout(350);
+        await clickCloseConfirmIfPresent(confirmFrames);
       }
 
       this.cleanupClosedSessionCaches(sessionId, savedTitle);
