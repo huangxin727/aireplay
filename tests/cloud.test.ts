@@ -15,7 +15,11 @@ import { FileBackedSessionStore, InMemorySessionStore } from '../src/store/memor
 import { startConsoleServer, verifyBasicAuth } from '../src/rpa/consoleServer.js';
 import { RpaRuntimeController } from '../src/rpa/runtimeState.js';
 import { TurnDebounce, visitorTurn } from '../src/rpa/visitorTurn.js';
-import { QIYU_SYSTEM_NOTICE_PATTERN, isQiyuSystemNotice } from '../src/rpa/qiyuWorkbenchRpa.js';
+import {
+  QIYU_SYSTEM_NOTICE_PATTERN,
+  isChatContentImageCandidate,
+  isQiyuSystemNotice,
+} from '../src/rpa/qiyuWorkbenchRpa.js';
 
 test('Basic Auth 校验支持正确凭据并拒绝错误或缺失凭据', () => {
   const okHeader = 'Basic ' + Buffer.from('admin:StrongPass123!').toString('base64');
@@ -1592,4 +1596,52 @@ test('七鱼会话中(0)连续两次巡检自动归档已结束/离线待人工�
   assert.equal(closeRes.json().ok, true);
   assert.equal(closedId, 'sess-close-1');
   assert.equal(runtime.getSessionDetail('sess-close-1')?.status, 'resolved');
+});
+
+test('聊天图片过滤排除头像企微角标(高清小图)、表情与 SVG 图标，保留真实客户截图', () => {
+  // 14x14 渲染的企微头像角标（即便原图是 128x128 高清图）必须被过滤
+  assert.equal(
+    isChatContentImageCandidate({
+      src: 'https://ysb08.qiyukf.net/wecom-corner.png',
+      renderedWidth: 14,
+      renderedHeight: 14,
+      naturalWidth: 128,
+      naturalHeight: 128,
+    }),
+    false,
+  );
+  // 24x24 小表情必须被过滤
+  assert.equal(
+    isChatContentImageCandidate({
+      src: 'https://ysf.nosdn.127.net/emoji/smile.png',
+      renderedWidth: 24,
+      renderedHeight: 24,
+      naturalWidth: 96,
+      naturalHeight: 96,
+    }),
+    false,
+  );
+  // SVG 图标必须被过滤
+  assert.equal(
+    isChatContentImageCandidate({
+      src: 'https://ysb08.qiyukf.net/static/chat-badge.svg',
+      renderedWidth: 80,
+      renderedHeight: 80,
+      naturalWidth: 80,
+      naturalHeight: 80,
+    }),
+    false,
+  );
+  // 真实客户发送的截图（在气泡内渲染 160x120）正常保留
+  assert.equal(
+    isChatContentImageCandidate({
+      src: 'https://ysf.nosdn.127.net/yswx_20261223_demo.jpg',
+      insideBubble: true,
+      renderedWidth: 160,
+      renderedHeight: 120,
+      naturalWidth: 1080,
+      naturalHeight: 810,
+    }),
+    true,
+  );
 });

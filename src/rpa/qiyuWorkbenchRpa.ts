@@ -56,6 +56,30 @@ export function isQiyuSystemNotice(text: string): boolean {
   return compact.length > 0 && QIYU_SYSTEM_NOTICE_RE.test(compact);
 }
 
+/** 判定聊天气泡内的 <img> 是否为真实客户/客服发送的图片，排除头像、企微角标、表情、SVG 图标 */
+export function isChatContentImageCandidate(info: {
+  src: string;
+  className?: string;
+  inIgnoredContainer?: boolean;
+  insideBubble?: boolean;
+  renderedWidth: number;
+  renderedHeight: number;
+  naturalWidth: number;
+  naturalHeight: number;
+}): boolean {
+  const src = (info.src || '').trim();
+  if (!src) return false;
+  if (info.inIgnoredContainer) return false;
+  if (/(?:avatar|emoji|face|icon|badge|logo|channel|wecom|wxwork)/i.test(info.className || '')) return false;
+  if (/^data:image\/svg|\.(?:svg|ico)(?:$|[?#])|\/(?:emoji|face|icons?|avatar|badge)\//i.test(src)) return false;
+  const rw = info.renderedWidth || 0;
+  const rh = info.renderedHeight || 0;
+  if (rw > 0 || rh > 0) {
+    return rw >= 44 && rh >= 44 && Math.max(rw, rh) >= 60;
+  }
+  return Boolean(info.insideBubble) && (info.naturalWidth || 0) >= 80 && (info.naturalHeight || 0) >= 80;
+}
+
 /**
  * 网易七鱼网页客服工作台 Playwright 自动化控制器（支持多会话轮询 + 并发防串线锁 + 控制台联动）
  */
@@ -3394,17 +3418,31 @@ export class QiyuWorkbenchRpa {
           .slice(-30)
           .map((el) => {
             const isLeft = el.classList.contains('msg-left');
-            const bubble = (el.querySelector('.msg-bubble') as HTMLElement | null) ?? (el as HTMLElement);
+            const bubbleEl = el.querySelector('.msg-bubble') as HTMLElement | null;
+            const bubble = bubbleEl ?? (el as HTMLElement);
             const clone = bubble.cloneNode(true) as HTMLElement;
             clone.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
             const text = (clone.innerText || clone.textContent || '').trim();
             const identity = bubble.closest<HTMLElement>('[data-msg-id],[data-message-id],[data-msgid]')?.dataset;
             const messageId = identity?.msgId || identity?.messageId || identity?.msgid;
-            const imgs = Array.from(el.querySelectorAll('img'))
+            // 仅在消息气泡内部抓图，并按真实渲染尺寸过滤掉头像、企微角标(14px 高清 icon)、小表情和 SVG 图标
+            const imgs = Array.from(bubble.querySelectorAll('img'))
               .filter((img) => {
-                if (img.closest('[class*="avatar" i],[class*="emoji" i],.msg-footer,.msg-time')) return false;
+                // 仅在气泡/消息节点内部向上检查容器类名，避免误命中外层页面布局容器（如 channel/header）
+                const ignoredRe = /(?:avatar|head|portrait|emoji|face|icon|badge|logo|wecom|wxwork|msg-footer|msg-time|msg-name)/i;
+                for (let cur: Element | null = img; cur && cur !== bubble; cur = cur.parentElement) {
+                  const c = typeof cur.className === 'string' ? cur.className : '';
+                  if (c && ignoredRe.test(c)) return false;
+                }
+                const src = (img.src || img.currentSrc || '').trim();
+                if (!src || /^data:image\/svg|\.(?:svg|ico)(?:$|[?#])|\/(?:emoji|face|icons?|avatar|badge)\//i.test(src)) {
+                  return false;
+                }
                 const r = img.getBoundingClientRect();
-                return Math.max(img.naturalWidth, img.naturalHeight, r.width, r.height) >= 56;
+                if (r.width > 0 || r.height > 0) {
+                  return r.width >= 44 && r.height >= 44 && Math.max(r.width, r.height) >= 60;
+                }
+                return Boolean(bubbleEl) && (img.naturalWidth || 0) >= 80 && (img.naturalHeight || 0) >= 80;
               })
               .map((img) => img.src || img.currentSrc)
               .filter(Boolean);
@@ -3547,7 +3585,19 @@ export class QiyuWorkbenchRpa {
             }
             continue;
           }
-          if (!txt && !el.querySelector('img')) continue;
+          const staffRoot = el.querySelector('.msg-bubble') ?? el;
+          const hasBubbleImg = Array.from(staffRoot.querySelectorAll('img')).some((img) => {
+            const ignoredRe = /(?:avatar|head|portrait|emoji|face|icon|badge|logo|wecom|wxwork|msg-footer|msg-time|msg-name)/i;
+            for (let cur: Element | null = img; cur && cur !== staffRoot; cur = cur.parentElement) {
+              const c = typeof cur.className === 'string' ? cur.className : '';
+              if (c && ignoredRe.test(c)) return false;
+            }
+            const r = img.getBoundingClientRect();
+            return r.width > 0 || r.height > 0
+              ? r.width >= 44 && r.height >= 44 && Math.max(r.width, r.height) >= 60
+              : (img.naturalWidth || 0) >= 80 && (img.naturalHeight || 0) >= 80;
+          });
+          if (!txt && !hasBubbleImg) continue;
           if (!lastStaff) {
             lastStaff = el;
             lastStaffText = txt.slice(-200);
@@ -3563,14 +3613,27 @@ export class QiyuWorkbenchRpa {
         const anchor = boundary ?? lastStaff;
         const items = els
           .map((el) => {
-            const imgs = Array.from(el.querySelectorAll('img'))
+            const bubbleEl = (el.classList.contains('msg-bubble') ? el : el.querySelector('.msg-bubble')) as HTMLElement | null;
+            const imgRoot = bubbleEl ?? el;
+            const imgs = Array.from(imgRoot.querySelectorAll('img'))
               .filter((img) => {
+                const ignoredRe = /(?:avatar|head|portrait|emoji|face|icon|badge|logo|wecom|wxwork|msg-footer|msg-time|msg-name)/i;
+                for (let cur: Element | null = img; cur && cur !== imgRoot; cur = cur.parentElement) {
+                  const c = typeof cur.className === 'string' ? cur.className : '';
+                  if (c && ignoredRe.test(c)) return false;
+                }
+                const src = (img.src || img.currentSrc || '').trim();
+                if (!src || /^data:image\/svg|\.(?:svg|ico)(?:$|[?#])|\/(?:emoji|face|icons?|avatar|badge)\//i.test(src)) {
+                  return false;
+                }
                 const r = img.getBoundingClientRect();
-                const w = Math.max(img.naturalWidth || 0, r.width || 0);
-                const h = Math.max(img.naturalHeight || 0, r.height || 0);
-                return Boolean(img.src) && w >= 56 && h >= 56;
+                if (r.width > 0 || r.height > 0) {
+                  return r.width >= 44 && r.height >= 44 && Math.max(r.width, r.height) >= 60;
+                }
+                return Boolean(bubbleEl) && (img.naturalWidth || 0) >= 80 && (img.naturalHeight || 0) >= 80;
               })
-              .map((img) => img.src);
+              .map((img) => img.src || img.currentSrc)
+              .filter(Boolean);
 
             const clone = el.cloneNode(true) as HTMLElement;
             clone.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
