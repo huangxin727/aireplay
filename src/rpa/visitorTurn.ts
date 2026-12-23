@@ -1,9 +1,11 @@
 import {createHash} from 'node:crypto';
 import {correctedOrder, rejectsScreenshot, switchesTask} from '../ai/conversation.js';
+import type { SolutionHint } from '../ai/solutionFollowUp.js';
 
 export interface VisitorBubble {
   messageId?: string;
   staffAnchor?: string;
+  priorSolution?: SolutionHint;
   text: string;
   imageUrls: string[];
   afterStaff: boolean;
@@ -24,7 +26,15 @@ export function visitorTurn(messages: VisitorBubble[]) {
   if (!latest) return { text: '', imageUrls: [], fingerprint: '' };
   const current = messages.filter(m => m.afterStaff);
   const recent = current.length ? current : [latest];
-  const text = recent.map(m => m.text).filter(Boolean).join('\n');
+  const parts: string[] = [];
+  for (const bubble of recent) {
+    const text = bubble.text.trim();
+    if (!text) continue;
+    // 七鱼有时把上一气泡的末行单独再渲染一次。保留原始消息指纹用于发前校验。
+    if (text.length >= 4 && parts.at(-1)?.split('\n').at(-1)?.trim() === text) continue;
+    parts.push(text);
+  }
+  const text = parts.join('\n');
   const imageUrls = recent.flatMap(m => m.imageUrls);
   const fingerprint = createHash('sha256').update(JSON.stringify([
     current.length > 0, latest.staffAnchor,

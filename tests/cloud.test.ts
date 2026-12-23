@@ -649,6 +649,34 @@ test('七鱼页面混排普通气泡和无包装消息时连续收齐文字与�
     assert.equal(turn.text,'外治处方保存后病历里看不到\n麻烦给看一下怎么回事');
     assert.equal(turn.imageUrls.length,1);
     assert.equal(messages.at(-1)?.staffAnchor,'staff');
+
+    // 旧方案在同一可见窗口，但不把前段访客数据、客服整段话或结束事件当成新问题。
+    await page.setContent(`
+      <div class="msg msg-left">前一个话题</div>
+      <div class="msg msg-right">先去打印设置</div>
+      <div class="msg msg-left">系统有点卡</div>
+      <div class="msg msg-right">请点击【清理缓存】，编号 12345678</div>
+      <div class="msg msg-right">完成后再试一下</div>
+      <div class="msg msg-right">系统关闭</div>
+      <div class="msg msg-right">用户进入</div>
+      <div class="msg msg-left">老师，请问一个点一次会不会影响数据\n搞的不敢点了</div>
+      <div class="msg msg-left">搞的不敢点了</div>`);
+    const resumed=await rpa['readVisitorMessages'](page.mainFrame());
+    assert.deepEqual(resumed.at(-1)?.priorSolution,{steps:['清理缓存'],reopened:true});
+    for(const [previous,steps] of [['以后盘存上传要不要点',['盘存上传']],['不是盘存上传，是别的操作',[]],['库存情况',[]]]){
+      await page.setContent(`
+        <div class="msg msg-left">${previous}</div>
+        <div class="msg msg-right">一个月点一次就可以了</div>
+        <div class="msg msg-right">系统关闭</div>
+        <div class="msg msg-right">用户进入</div>
+        <div class="msg msg-left">再点会影响数据吗</div>`);
+      const turn=await rpa['readVisitorMessages'](page.mainFrame());
+      assert.deepEqual(turn.at(-1)?.priorSolution,{steps,reopened:true});
+      assert.equal(visitorTurn(turn).text,'再点会影响数据吗');
+    }
+    assert.equal(visitorTurn(resumed).text,'老师，请问一个点一次会不会影响数据\n搞的不敢点了');
+    await page.setContent('<div class="msg msg-left">上次未回复的问题</div><div class="msg msg-right">系统关闭</div><div class="msg msg-right">用户进入</div>');
+    assert.deepEqual(await rpa['readVisitorMessages'](page.mainFrame()),[]);
   }finally{await browser.close()}
 });
 

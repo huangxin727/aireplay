@@ -870,6 +870,66 @@ test('截图和口语短问按客户原意追问，不能仅凭模型猜测直�
   assert.ok(r4.replyText.includes('分开'));
 });
 
+test('顾虑追问承接已发方案，重新进入只确认操作，缺失线索不猜按钮或周期',async()=>{
+  const config=loadConfig(), store=new InMemorySessionStore();
+  Object.assign(config.kb,{enabled:true,strictMode:true,vectorEnabled:false});
+  const kbRetriever=new KnowledgeBaseRetriever([{id:'other',source:'test',content:'无关主题',isFaq:false}]);
+  const calls:string[]=[];
+  kbRetriever.searchAsync=async q=>{calls.push(q);return []};
+  const bot=new ReplyOrchestrator({config,store,kbRetriever,replyGenerator:{
+    async generateReply(){throw Error('不能臆测数据安全')},
+    async generateClarification(){return {action:'clarify',question:'一个月点一次呢？'}},
+  }});
+  const current='老师，请问一个点一次会不会影响数据\n搞的不敢点了';
+  const decide=(sessionId:string,userText=current,priorSolution?:{steps:string[];reopened:boolean})=>
+    bot.decide({uid:'test',sessionId,userText,priorSolution,deferState:true});
+  bot.recordExchange('answered','页面加载慢怎么办','可以先清理缓存。');
+  const result=await decide('answered');
+  assert.ok(result.action==='reply'&&result.source==='clarify');
+  assert.match(result.replyText,/清理缓存.*影响已有数据/);
+  assert.doesNotMatch(result.replyText,/一个月|不会影响数据|放心点|咨询什么|哪个按钮/);
+  assert.ok(calls.some(q=>q.includes('清理缓存')&&q.includes('影响数据')));
+  assert.equal(store.getHistory('answered').length,2);
+  const fresh=await decide('reopen',current,{steps:['同步数据'],reopened:true});
+  assert.ok(fresh.action==='reply'&&fresh.source==='clarify');
+  assert.match(fresh.replyText,/前面提到的【同步数据】/);
+  assert.equal(store.getHistory('reopen').length,0);
+  assert.equal(store.getClarificationCount('reopen'),0);
+  bot.recordExchange('reopen',current,fresh.replyText,undefined,false,undefined,{clarification:true,askedSlot:fresh.askedSlot});
+  const confirmed=await decide('reopen','对的');
+  assert.ok(confirmed.action==='handoff');
+  assert.match(confirmed.handoffSummary!,/同步数据/);
+  assert.match(confirmed.handoffSummary!,/影响数据/);
+  const unknown=await decide('different');
+  assert.ok(unknown.action==='reply');
+  assert.match(unknown.replyText,/影响已有数据.*哪个按钮/);
+  assert.doesNotMatch(unknown.replyText,/一个月|缓存|同步数据|采购入库/);
+  const expired=Date.now()-16*60_000;
+  store.appendHistory('old',{role:'user',content:'怎么处理',timestamp:expired},10);
+  store.appendHistory('old',{role:'assistant',content:'请清理缓存',timestamp:expired},10);
+  assert.deepEqual(await decide('old'),unknown);
+  const risk=await decide('answered','不敢点了，帮我转人工');
+  assert.equal(risk.action,'handoff');
+  const changed=await decide('answered','另外问一下，打印机怎么设置？',{steps:['清理缓存'],reopened:false});
+  assert.doesNotMatch(JSON.stringify(changed),/清理缓存/);
+});
+
+test('客户确认操作后有完整匹配的正式答案时，直接回答数据影响，不重发步骤',async()=>{
+  const config=loadConfig(),store=new InMemorySessionStore();
+  Object.assign(config.kb,{enabled:true,strictMode:true,vectorEnabled:false});
+  const question='清理缓存会不会影响数据',answer='请先核实是否有尚未保存的记录。';
+  const item={id:'impact',source:'test',isFaq:true,question,answer,content:question+'\n'+answer};
+  const kbRetriever=new KnowledgeBaseRetriever([item]);
+  kbRetriever.searchAsync=async()=>[{item,score:1}];
+  const bot=new ReplyOrchestrator({config,store,kbRetriever,replyGenerator:{async generateReply(){throw Error('无需生成')}}});
+  bot.recordExchange('case','页面加载慢','建议清理缓存。');
+  const matched=await bot.decide({uid:'t',sessionId:'case',userText:'这样会不会影响数据？',deferState:true});
+  assert.ok(matched.action==='reply'&&matched.source==='kb_faq_direct');
+  assert.equal(matched.replyText,answer);
+  const frequency=await bot.decide({uid:'t',sessionId:'case',userText:'每个月点一次会不会影响数据？',deferState:true});
+  assert.ok(frequency.action==='reply'&&frequency.source==='clarify');
+});
+
 test('七鱼人工编辑追问后，催问不算回答，补充后按选择检索并携带上下文交接',async()=>{
   const config=loadConfig();
   config.ai.mode='echo';

@@ -11,7 +11,7 @@ export interface SidebarRow {
 
 // Both polling and manual actions must use the same live group. Re-resolve and
 // click the element in one DOM task, even when the list or its iframe moves.
-export async function readQiyuSidebar(frame: Frame, clickKey?: string) {
+async function scanVisible(frame: Frame, clickKey?: string) {
   return frame.evaluate((wanted) => {
     const w = innerWidth, h = innerHeight;
     const section = /^(?:[>v▼▶\s]*)(会话中|已离线|已结束|排队中)\s*[（(]\s*(\d+)\s*[)）]/;
@@ -46,7 +46,10 @@ export async function readQiyuSidebar(frame: Frame, clickKey?: string) {
     const leaves = candidates.filter(el => !candidates.some(other => el !== other && el.contains(other)));
     const elements = leaves.map(leaf => {
       // A badge is often a sibling of the preview, on the outer clickable row.
-      return candidates.find(el => el.contains(leaf) && !leaves.some(other => other !== leaf && el.contains(other))) ?? leaf;
+      const identified = leaf.closest<HTMLElement>(idSelector);
+      if (identified && candidates.includes(identified)) return identified;
+      return candidates.find(el => el.contains(leaf)
+        && el.scrollHeight <= el.clientHeight + 1 && !leaves.some(other => other !== leaf && el.contains(other))) ?? leaf;
     });
     const rows: SidebarRow[] = elements.map(el => {
       const text = el.innerText.trim();
@@ -91,4 +94,63 @@ export async function readQiyuSidebar(frame: Frame, clickKey?: string) {
     if (clicked) elements[index].click();
     return {activeHeaderCount, rows, clicked};
   }, clickKey);
+}
+
+/** 只在「会话中」数量未读全时检查其滚动区。支持滚动后复用 DOM 的列表。 */
+export async function readQiyuSidebar(frame: Frame, clickKey?: string) {
+  const first = await scanVisible(frame, clickKey);
+  const total = first.activeHeaderCount;
+  if (first.clicked || !total || total <= first.rows.length) return first;
+  const scrollBox = await frame.evaluateHandle(() => {
+    for (const el of document.querySelectorAll<HTMLElement>('div,ul,section,aside')) {
+      const r = el.getBoundingClientRect();
+      if (r.left < innerWidth * .025 || r.right > innerWidth * .42 || r.width < 110 ||
+          r.height < 40 || r.top >= innerHeight || r.bottom < 40 ||
+          el.closest('.msg,[class*="msg-list"],[class*="message-list"]') ||
+          el.scrollHeight <= el.clientHeight + 2 || !/auto|scroll/.test(getComputedStyle(el).overflowY)) continue;
+      const group = el.closest('aside') ?? el.parentElement;
+      if (group && /会话中\s*[(（]\s*\d+/.test(group.innerText) &&
+          !/^(已离线|已结束|排队中)/.test(el.innerText.trim())) return el;
+    }
+    return null;
+  });
+  try {
+    const dimensions = await scrollBox.evaluate(el => el && ({
+      saved:el.scrollTop, step:Math.max(40, el.clientHeight - 90), end:el.scrollHeight - el.clientHeight,
+    }));
+    if (!dimensions) return first;
+    const move = async (top:number) => scrollBox.evaluate(async (el,y) => {
+      if (!el?.isConnected) return;
+      el.scrollTop = y;
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 100);
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          clearTimeout(timer);
+          resolve();
+        }));
+      });
+    },top);
+    const rows = new Map(first.rows.map(row => [row.key,row]));
+    try {
+      // 限制单次滚动，避免列表不断变化时长期占用工作台。
+      for (let i=0; i<24; i++) {
+        const y = Math.min(i * dimensions.step, dimensions.end);
+        if (y !== dimensions.saved) {
+          await move(y);
+          const part = await scanVisible(frame);
+          if (part.activeHeaderCount !== total) break;
+          if (clickKey && part.rows.some(row => row.key === clickKey)) {
+            return await scanVisible(frame, clickKey);
+          }
+          for (const row of part.rows) rows.set(row.key,row);
+        }
+        if (y === dimensions.end || rows.size >= total) break;
+      }
+    } finally {
+      await move(dimensions.saved).catch(() => {});
+    }
+    return {...first, rows:[...rows.values()]};
+  } finally {
+    await scrollBox.dispose().catch(()=>{});
+  }
 }

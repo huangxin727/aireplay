@@ -74,6 +74,42 @@ pre{background:#f5f8f9;max-height:360px;overflow:auto}button:hover{filter:bright
 .statusNote{margin:10px 0 0;padding:8px 12px;border-radius:7px;font-size:13px;line-height:1.55}.statusNote:empty{display:none}.statusNote.info{background:#e7f4ef;color:#0b5d56;border:1px solid #b9dfd4}.statusNote.error{background:#fdece8;color:#9c2f1b;border:1px solid #efb8ac;font-weight:600}.statusNote.muted{background:#f2f5f6;color:#556b70;border:1px solid #d9e3e5}
 .confirmBar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;padding:10px 12px;border-radius:8px;background:#fff6e6;border:1px solid #e9c48b;color:#7d470e;font-size:13px}.confirmBar button{padding:5px 11px;font-size:13px}
 #toast{position:fixed;right:20px;bottom:20px;z-index:20;max-width:420px;padding:12px 16px;border-radius:10px;background:#103c40;color:white;box-shadow:0 8px 24px #103c4040;font-size:13px;line-height:1.55;display:none}#toast.error{background:#9c2f1b}#toast.show{display:block}
+#dailyTools,#queues{width:min(1420px,94%);margin:0 auto 14px}
+#dailyTools{display:flex;flex-wrap:wrap;gap:9px;align-items:center}
+#queues{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
+#queues:empty{display:none}
+#queues button{display:flex;align-items:center;justify-content:space-between;text-align:left;gap:6px;background:white;color:#2f5457;border:1px solid var(--line);padding:9px 14px}
+#queues b{font-size:20px;font-variant-numeric:tabular-nums}
+#queues button[aria-pressed=true]{background:#08675f;color:white;border-color:#08675f}
+#queues button:disabled{opacity:.68}
+.trace .detail{border-top:1px solid #ccdeda;padding-top:8px;margin-top:9px}
+.trace .detail summary,.reviewFields summary{cursor:pointer;color:#08675f;font-weight:600}
+.reviewFields{margin:16px 0}
+#dailyTools:empty{display:none}
+#dailyTools select,#dailyTools input{max-width:100%;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:white;font:inherit;color:inherit}
+#dailyTools input{width:245px}
+.trace{background:#edf8f6;border-left:3px solid #168578;padding:12px 15px;margin-bottom:14px;border-radius:6px;overflow-wrap:anywhere}
+.trace.attention{background:#fff7e8;border-color:#da8c33}
+.trace p{margin:4px 0}
+.practice{background:#f5f8fc;border:1px solid #d7e3ed;padding:14px 16px;border-radius:10px;margin-bottom:12px;overflow-wrap:anywhere}
+.practice strong,.practice summary{color:#215675;font-weight:650}
+.practice summary{cursor:pointer}
+.practice details{border-top:1px solid #dce5ed;padding-top:9px;margin-top:10px}
+.practice p{margin:5px 0;line-height:1.65}
+.practice .example{background:white;padding:8px 10px;border-left:3px solid #5481a5}
+.practice img{width:100%;height:auto;border-radius:6px;border:1px solid #cedde6;cursor:zoom-in}
+.practice a{display:block;margin:7px 0;color:#145b76}
+.practice textarea{margin:8px 0}
+.practice .testResult:not(:empty){border-top:1px dashed #a1b6c6;padding-top:10px;margin-top:10px}
+#contextBench{width:min(1420px,94%);margin:0 auto 14px;background:#fff;border:1px solid var(--line);border-radius:12px;padding:13px 16px;box-sizing:border-box}
+#contextBench summary{font-weight:650;cursor:pointer;color:#105d58}
+#contextBench p{margin:5px 0;overflow-wrap:anywhere}
+.benchRow{padding:14px 0;border-top:1px solid var(--line);margin-top:10px}
+.benchAnswers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px}
+.benchAnswers>div{background:#f5f8fc;border-radius:8px;padding:10px}
+.benchAnswers>div+div{background:#edf8f5}
+.benchAnswers small{color:#964314}
+@media(max-width:700px){.benchAnswers{grid-template-columns:minmax(0,1fr)}}
 </style>
 <header><div class="topbar">
 <a class="back" id="consoleLink" href="http://127.0.0.1:3000/console"><span aria-hidden="true">←</span> 返回控制台</a>
@@ -82,6 +118,9 @@ pre{background:#f5f8f9;max-height:360px;overflow:auto}button:hover{filter:bright
 <button id="jumpTop" type="button">回到顶部 ↑</button>
 </div></header>
 <div id="overview"><div id="summary"></div></div>
+<div id="dailyTools"></div>
+<div id="queues" aria-label="按复核任务筛选"></div>
+<details id="contextBench" hidden></details>
 <div class="workspace"><nav aria-label="案例筛选">
 <div class="filtersTitle"><strong>筛选案例</strong><button type="button" id="resetFilters">重置</button></div><select id="businessFilter"><option value="">全部学习建议</option></select><select id="gap"><option value="">全部补核建议</option></select><select id="coverage"><option value="">全部资料匹配</option></select><select id="filter"><option value="">全部模块</option></select><select id="pics"><option value="">全部证据</option><option value="no">纯文字</option><option value="yes">涉及图片</option></select><select id="stage"><option value="">全部状态</option><option value="audit">未确认抽查</option><option value="confirmed">客户已确认</option></select><select id="priority"><option value="">全部优先级</option><option value="0">优先核对</option><option value="1">需补资料</option><option value="2">需核对原图</option><option value="3">抽查</option></select><select hidden id="progress"><option value="pending">待审核</option><option value="approved">已发布</option><option value="reject">不采用</option><option value="disabled">已停用</option><option value="">全部进度</option></select><select id="risk" hidden><option value="">全部核对结果</option><option>疑似冲突</option><option>待核对</option><option>有资料佐证</option><option>未整理</option><option>回放需关注</option></select><span id="counter" aria-live="polite"></span><div class="pager" id="pageTop"></div><button id="save">保存进度</button><button id="load">恢复进度</button><input hidden type="file" id="file" accept=".json"><button id="export">导出通过项</button></nav>
 <main><div id="deskInfo"></div><p id="intro">历史反馈只代表当时的对话。请核对现行手册、适用终端和操作前提，剔除个人信息。涉及图片的案例需补核原图。关页前请保存进度，导出包含所有筛选范围内外的通过项。</p><details id="report" hidden><summary>学习效果与回放 <small id="reportCount"></small></summary><div id="learning"></div></details>
@@ -114,14 +153,81 @@ el('resetFilters').onclick=el('showAll').onclick=()=>{
 };
 if(location.protocol==='http:'&&location.port!=='3015'&&location.port!=='3000'&&!data.token)el('qualityLink').href='/quality';
 const make=(tag,parent,text)=>{const n=document.createElement(tag);parent.append(n);n.textContent=text||'';return n};
+if(data.benchmark){
+ const report=data.benchmark,root=el('contextBench');root.hidden=false;
+ make('summary',root,'云端模型对照 · 虚构样本　仅看末句命中 '+report.single+'/'+report.paired+'　带上文命中 '+report.context+'/'+report.paired);
+ make('small',root,report.model+'　'+new Date(report.at).toLocaleString()+'　固定测试提示 · 每组只变化上文，失败组不计分。关键词仅检查预设要点，不代表线上解决率。');
+ for(const row of report.rows){
+  const group=make('div',root);group.className='benchRow';
+  make('strong',group,row.name+' · '+row.question);
+  make('p',group,'上文　客户「'+row.history[0]+'」　客服「'+row.history[1]+'」');
+  make('small',group,'核对要点　'+row.goal);
+  const answers=make('div',group);answers.className='benchAnswers';
+  for(const [name,reply,risk] of [['仅看末句',row.single,row.singleRisk],['带上文',row.context,row.contextRisk]]){
+   const cell=make('div',answers);
+   make('strong',cell,name+' · '+(reply.pass===null?'未计分':reply.pass?'命中要点':'未命中要点')+' · '+reply.ms+' ms');
+   make('p',cell,reply.text||reply.error);
+   if(risk)make('small',cell,'需核实　'+risk);
+  }
+ }
+}
 el('summary').textContent=data.summary.sessions+' 个历史会话'+(data.summary.groups?'（归并为 '+data.summary.groups+' 个群聊）':'')+'　·　'+data.summary.candidates+' 个已确认候选　·　'+data.summary.audit+' 个未确认抽查　·　'+data.summary.multi+' 个多轮案例　·　'+data.summary.withImages+' 个涉及图片';
 el('summary').textContent+='　·　'+data.cases.filter(c=>c.priority===0&&(!c.stage||c.stage==='pending')).length+' 条优先核对';
-for(const m of Object.keys(data.summary.modules))el('filter').add(new Option(m,m));
+let outcome,signal,search,task='';
+const taskButtons=new Map();
+if(data.days?.length===0){
+ make('strong',el('dailyTools'),'每日复盘');
+ make('span',el('dailyTools'),'当前环境暂无复盘清单。管理员生成清单后，请稍等一分钟再刷新页面。');
+}
+if(data.days?.length){
+ const tools=el('dailyTools');
+ make('strong',tools,'每日复盘');
+ const dates=make('select',tools);
+ dates.setAttribute('aria-label','复盘日期');
+ if(data.summary.candidates||data.summary.audit)dates.add(new Option('历史案例',''));
+ for(const d of data.days)dates.add(new Option(d.date+' · '+d.count+' 条',d.date));
+ dates.value=data.day?.date||'';
+ dates.onchange=()=>{
+  const url=new URL(location.href);
+  if(dates.value)url.searchParams.set('day',dates.value);else url.searchParams.delete('day');
+  dates.value=data.day?.date||'';
+  location.assign(url);
+ };
+ if(data.day){
+  document.querySelector('h1').textContent='每日会话复盘';
+  const found=data.cases.filter(c=>c.daily.archive?.some(a=>a.found)).length;
+  const archive=data.cases.some(c=>c.daily.archive)?'已匹配工作台归档 '+found+' 组，未匹配项需人工核对。':'未接入工作台归档，暂无法核实 RPA 抓取和发送情况。';
+  el('summary').textContent=data.day.date+'　·　'+data.day.scope+' '+data.day.selected+' 条记录　·　'+data.cases.length+' 组对话　·　'+archive;
+  for(const label of ['',...data.queues]){
+   const b=make('button',el('queues'),label||'全部任务');
+   taskButtons.set(label,{b,count:make('b',b)});
+   b.onclick=()=>{task=task===label?'':label;page=1;update()};
+  }
+  el('progress').add(new Option('已复核（未发布）','reviewed'));
+  function picker(label,values){
+   const select=make('select',tools);select.setAttribute('aria-label',label);
+   select.add(new Option(label,''));
+   for(const t of new Set(values))select.add(new Option(t+' · '+values.filter(s=>s===t).length,t));
+   select.onchange=()=>{page=1;update()};
+   return select;
+  }
+  outcome=picker('全部处理结果',data.cases.map(c=>c.daily.outcome));
+  signal=picker('全部线索',data.cases.flatMap(c=>c.daily.signals));
+  search=make('input',tools);search.type='search';search.placeholder='搜客户原话、回复或会话尾号';
+  search.setAttribute('aria-label',search.placeholder);search.oninput=()=>{page=1;update()};
+  const reset=el('resetFilters').onclick;
+  el('resetFilters').onclick=el('showAll').onclick=()=>{task=search.value=outcome.value=signal.value='';reset()};
+  el('stage').options[1].textContent='仅供复核';
+  el('stage').options[2].textContent='可审核入库';
+ }
+}
+for(const m of new Set(data.cases.map(c=>c.module)))el('filter').add(new Option(m,m));
 if(data.token){
 
  for(const id of ['save','load','export'])el(id).hidden=true;
  el('progress').hidden=false;
  el('intro').textContent='请按现行资料核对适用条件和操作步骤，移除个人信息。保存草稿和不采用会写入本机。审核发布后仅作辅助排查，不能代替正式资料。';
+ if(data.day)el('intro').textContent='每组按最优先的任务归类。点击数字筛选，其他线索可在下拉框中查看。复核完成只记录进度，客户是否解决仍以原始反馈为准。';
  el('deskInfo').textContent=data.warning||'每分钟检查本机导出文件 · 最近提取 '+new Date(data.generated).toLocaleString()+' · 新增资料不会自动发布';
  setInterval(async()=>{try{
   const latest=await (await fetch('/version')).json();
@@ -404,7 +510,26 @@ function showResources(parent,c,inputs){
 const fields={issue:'规范问题',scope:'适用条件与终端',steps:'核实后的通用排查步骤',evidence:'核对依据（文档章节或版本）'};
 for(const c of data.cases){
 const box=make('section',el('list')),title=make('h2',box,c.module+'　·　'+c.turns+' 轮发言　');
-make(c.images||c.unconfirmed?'em':'strong',title,c.unconfirmed?'未确认 · 不可发布':c.images?'需核对截图':'纯文字');make('small',title,'　#'+c.id);
+make(c.images||c.unconfirmed?'em':'strong',title,c.unconfirmed?(c.daily?'仅复盘 · 不可发布':'未确认 · 不可发布'):c.images?'需核对截图':'纯文字');make('small',title,'　#'+c.id);
+if(c.daily){
+ const d=c.daily,trace=make('div',box);
+ trace.className='trace'+(d.rank<2?' attention':'');
+ make('strong',trace,[d.queue,d.outcome,...d.signals].join('　·　'));
+ make('p',trace,d.reason);
+ if(c.prior)make('p',trace,'核实是否同一人、同一业务后再追问　'+c.prior.question);
+ else if(d.followUp&&!c.practice?.reply)make('p',trace,'追问参考（需核实上下文）　'+d.followUp);
+ make('small',trace,'关联记录（时间 · 尾号）　'+d.refs.join(' → '));
+ if(d.clues.length)make('p',trace,'同标识另开会话，仅作线索，可能来自不同成员　'+d.clues.join('　/　'));
+ const detail=make('details',trace);detail.className='detail';
+ make('summary',detail,'复核建议与工作台记录');
+ make('p',detail,d.advice);
+ if(!d.archive?.length)make('small',detail,'无工作台归档。转接记录或本地资料匹配结果不足以判定线上漏答原因。');
+ for(const a of d.archive||[]){
+  const compare=a.comparable?'客户消息编号对应 '+a.matched+'/'+a.comparable:'无可对照的客户消息编号';
+  make('p',detail,a.ref+'　'+(a.found?[compare,'有发送记录的 AI 回复 '+a.ai+' 条',...a.signals].join(' · '):'未找到会话归档'));
+ }
+ if(d.archive?.length)make('small',detail,'归档只保留最近部分消息，可能被截断。消息编号无法对应时，请回七鱼核对。');
+}
 box.addEventListener('input',()=>dirty.add(c.id));
 const grid=make('article',box),left=make('div',grid),right=make('div',grid);
 if(c.learning){
@@ -412,7 +537,7 @@ if(c.learning){
  make('strong',left,[info.domain,info.id,info.stage].filter(Boolean).join(' · '));
  if(info.distinguish)make('p',left,info.distinguish);
 }
-make('strong',left,['优先核对 · 纯文字草稿完整','需补资料 · 纯文字','需核对原图','未确认抽查'][c.priority]);
+make('strong',left,c.daily?'客户问题摘录　'+c.issue:['优先核对 · 纯文字草稿完整','需补资料 · 纯文字','需核对原图','未确认抽查'][c.priority]);
 if(c.reference)make('p',left,'相关资料（待核对）　'+c.reference+' · '+c.referenceSource);
 if(c.trial&&!c.saved)make('small',right,c.trial);
 make('strong',left,'对话摘录');make('pre',left,c.conversation);
@@ -420,10 +545,100 @@ make('small',left,'候选操作');make('p',left,c.solution);make('small',left,'�
 if(c.hint){make('strong',right,'复核提示 · 预填内容待确认');make('p',right,c.hint.note)}
 const proof=c.images?make('input',right):null;if(proof){proof.type='checkbox';make('small',right,'已核对脱敏原图与资料，操作步骤不依赖缺失画面');proof.onchange=()=>{status.value='pending';update()}}
 const status=make('select',right);for(const [v,t] of [['pending','待审核'],['reject','不采用'],['approved','已核实并通过']])if(!c.unconfirmed||v!=='approved')status.add(new Option(t,v));
-const inputs={};for(const [k,t] of Object.entries(fields)){const label=make('label',right,t);const a=make('textarea',label);a.value=c.saved?.[k]??c.hint?.[k]??'';a.maxLength=400;a.rows=k==='steps'?3:2;a.oninput=()=>{status.value='pending';update()};inputs[k]=a}
+let reviewNote,form=right;
+if(c.daily){
+ reviewNote=make('textarea',make('label',right,'跟进备注 · 仅内部复核'));
+ reviewNote.maxLength=200;reviewNote.rows=3;reviewNote.value=c.saved?.reviewNote||'';
+ reviewNote.placeholder='记录已核实的步骤和待办，请勿填写个人信息。';
+ if(c.unconfirmed){
+  form=make('details',right);form.className='reviewFields';
+  make('summary',form,'整理经验草稿（仅保存）');
+ }
+}
+const inputs={};for(const [k,t] of Object.entries(fields)){const label=make('label',form,t);const a=make('textarea',label);a.value=c.saved?.[k]??c.hint?.[k]??'';a.maxLength=400;a.rows=k==='steps'?3:2;a.oninput=()=>{status.value='pending';update()};inputs[k]=a}
 status.onchange=()=>{if(status.value==='approved'&&proof&&!proof.checked){status.value='pending';alert('请先核对原图，缺图请保留待审核')}update()};rows.push({box,c,status,inputs,proof});
 if(data.token){
- const saveResources=data.catalog?.manual&&c.related?showResources(left,c,inputs):null;
+ let retainPhrase;
+ if(c.practice){
+  const card=make('div',right);card.className='practice';right.prepend(card);
+  function displayPractice(parent,item,heading){
+   make('strong',parent,[heading,item.route,item.workflow].filter(Boolean).join(' · '));
+   make('p',parent,item.reason);
+   if(item.reply)make('p',parent,item.reply).className='example';
+   if(item.evidence)make('small',parent,'需核对的章节　'+item.evidence);
+   if(item.media?.length)make('p',parent,'首答随附　'+item.media.join('、')+'。请核对实际匹配资料。');
+   if(item.video){
+    const link=make('a',parent,'查看匹配的操作视频 ↗');
+    link.href=item.video;link.target='_blank';link.rel='noopener noreferrer';
+   }
+   if(item.screenshots?.length){
+    const preview=make('details',parent);
+    make('summary',preview,'查看首答截图 · '+item.screenshots.length+' 张');
+    preview.ontoggle=()=>{
+     if(!preview.open||preview.children.length>1)return;
+     item.screenshots.forEach((src,i)=>{
+      const link=make('a',preview);link.target='_blank';link.rel='noopener noreferrer';
+      link.href=(location.pathname.startsWith('/desk/')?'/desk':'')+src;
+      const image=make('img',link);image.src=link.href;image.alt=item.workflow+' · 第 '+(i+1)+' 张，点击查看原图';
+     });
+    };
+   }
+  }
+  displayPractice(card,c.practice,'原问回测');
+  function showPhrase(parent,phrase){
+   const panel=make('details',parent);
+   make('summary',panel,'口语候选 · '+phrase.name+'（仅模拟）');
+   make('p',panel,'标准问法　'+phrase.canonical);
+   displayPractice(panel,phrase.preview,'按标准问法回测');
+   return panel;
+  }
+  if(c.phrase){
+   const panel=showPhrase(card,c.phrase);
+   const label=make('label',panel);
+   retainPhrase=make('input',label);retainPhrase.type='checkbox';retainPhrase.checked=!!c.saved?.retainPhrase;
+   label.append(' 保留为本地口语候选，保存草稿或标记已复核后记录，不启用线上规则。');
+  }
+  if(c.lesson&&!['approved','disabled'].includes(c.stage)){
+   const use=make('button',card,'填入经验草稿');use.className='secondary';
+   const feedback=make('small',card,'仅填空白项，仍需核对正式资料。');
+   use.onclick=()=>{
+    if(['approved','disabled'].includes(c.stage))return;
+    let n=0;
+    for(const [key,field] of Object.entries(inputs)){
+     if(!field.value.trim()&&c.lesson[key]){field.value=c.lesson[key];n++}
+    }
+    if(n)dirty.add(c.id);
+    feedback.textContent=n?'已填入 '+n+' 项，核对后请保存。':'已有内容全部保留。';
+   };
+  }
+  const practice=make('details',card);
+  make('summary',practice,'换个问法再测');
+  make('small',practice,'仅用本地规则与正式资料对比单句，不调用模型，不保存试问，也不改变审核状态。');
+  const question=make('textarea',practice);question.maxLength=240;question.rows=2;
+  question.setAttribute('aria-label','脱敏试问');
+  question.placeholder='补全已核实的操作和现象，请勿填写个人信息';
+  question.value=c.saved?.issue||'';
+  const run=make('button',practice,'对比问法');
+  const result=make('div',practice);result.className='testResult';result.setAttribute('role','status');
+  question.oninput=e=>{e.stopPropagation();result.replaceChildren()};
+  run.onclick=async()=>{
+   const query=question.value.trim();
+   if(!query){result.textContent='请输入要对比的问法。';return}
+   run.disabled=true;question.disabled=true;result.textContent='正在核对本地资料…';
+   try{
+    const check=await post('/daily-practice',{id:c.id,revision:c.revision,question:query});
+    result.replaceChildren();
+    displayPractice(result,check.trial,'试问结果');
+    if(check.phrase)showPhrase(result,check.phrase);
+    make('small',result,check.changed?'处理方向或匹配流程有变化，请检查是否改变了原意。':'处理方向与匹配流程一致，仍需核对操作条件。');
+   }catch(e){result.textContent=e.message}
+   finally{run.disabled=false;question.disabled=false}
+  };
+ }
+ let saveResources;
+ rows.at(-1).loadResources=()=>{
+  if(!saveResources&&data.catalog?.manual&&c.related)saveResources=showResources(left,c,inputs);
+ };
  status.hidden=true;
  if(proof)proof.checked=c.saved?.imageVerified===true;
  const actions=make('div',right);actions.className='actions';
@@ -466,11 +681,23 @@ if(data.token){
  display();
  function controls(){
   actions.replaceChildren();
-  badge.textContent='　'+({pending:'待审核',approved:'已发布',reject:'不采用',disabled:'已停用'})[c.stage];
+  badge.textContent='　'+({pending:'待审核',approved:'已发布',reject:'不采用',disabled:'已停用',reviewed:'已复核'})[c.stage];
   const locked=['approved','disabled'].includes(c.stage);
+  if(reviewNote)reviewNote.disabled=locked;
+  if(retainPhrase)retainPhrase.disabled=locked;
   for(const a of Object.values(inputs))a.disabled=locked;
   if(proof)proof.disabled=locked;
   if(!locked){
+   if(c.daily&&!c.unconfirmed){
+    const test=make('button',actions,'本地复测原问');test.className='secondary';
+    test.onclick=async()=>{
+     test.disabled=true;
+     try{
+      const result=await post('/daily-replay',{id:c.id,revision:c.revision,...Object.fromEntries(Object.entries(inputs).map(([k,a])=>[k,a.value.trim()]))});
+      setNote('模拟加入草稿前原问'+(result.prior?'有相似案例':'未匹配案例')+'。加入后原问'+(result.original?'命中':'未命中')+'本条，规范问题'+(result.standard?'命中':'未命中')+'本条。仅检查本地检索，未发布。');
+     }catch(e){setNote(e.message,'error')}finally{test.disabled=false}
+    };
+   }
    if(!c.unconfirmed&&!c.study){
     const b=make('button',actions,'AI 整理与核对');b.className='secondary';
     b.onclick=async()=>{
@@ -479,16 +706,19 @@ if(data.token){
      catch(e){note.textContent=e.message}finally{b.disabled=false}
     };
    }
-   action('save',c.stage==='reject'?'恢复待审核':'保存草稿');
+   if(c.daily&&c.stage==='pending')action('reviewed','标记已复核');
+   action('save',['reject','reviewed'].includes(c.stage)?'恢复待审核':'保存草稿');
    if(c.stage!=='reject')action('reject','不采用');
    if(!c.unconfirmed&&c.stage!=='reject')action('publish','核准并发布');
   }else if(batch&&c.stage==='approved')action('disable','停用本批次');
  }
  function action(key,label){
-  const b=make('button',actions,label);if(key!=='publish')b.className='secondary';
+  const b=make('button',actions,label);if(!['publish','reviewed'].includes(key))b.className='secondary';
   async function execute(){
    confirmSlot.replaceChildren();
-   const body={action:key,id:c.id,revision:c.revision,version,imageVerified:!!proof?.checked,...Object.fromEntries(Object.entries(inputs).map(([k,a])=>[k,a.value.trim()]))};
+   const body={action:key,id:c.id,revision:c.revision,version,reviewNote:reviewNote?.value.trim(),imageVerified:!!proof?.checked,...Object.fromEntries(Object.entries(inputs).map(([k,a])=>[k,a.value.trim()]))};
+   if(reviewNote)reviewNote.disabled=true;
+   if(retainPhrase){body.retainPhrase=retainPhrase.checked;retainPhrase.disabled=true}
    for(const a of [...actions.children,...Object.values(inputs)])a.disabled=true;
    if(proof)proof.disabled=true;
    b.textContent=key==='publish'?'正在发布复测…':key==='disable'?'正在停用…':'正在保存…';
@@ -499,6 +729,16 @@ if(data.token){
     const raw=await res.text();
     let result;try{result=JSON.parse(raw)}catch{result={error:raw||'服务端返回异常响应'}}
     if(!res.ok)throw Error(result.error||(res.status===403?'审核台会话已过期，请刷新页面后重试':'请求失败（HTTP '+res.status+'）'));
+    if(reviewNote)c.saved={...c.saved,reviewNote:body.reviewNote};
+    if(retainPhrase){
+     if(key==='reject')retainPhrase.checked=false;
+     c.daily.signals=c.daily.signals.filter(s=>!['口语待复核','已保留口语候选'].includes(s));
+     c.daily.signals.push(retainPhrase.checked?'已保留口语候选':'口语待复核');
+     const value=signal.value;signal.length=1;
+     const tags=data.cases.flatMap(x=>x.daily.signals);
+     for(const t of new Set(tags))signal.add(new Option(t+' · '+tags.filter(s=>s===t).length,t));
+     signal.value=value;
+    }
     dirty.delete(c.id);c.stage=result.stage;display();version=result.version;batch=result.batch;
     setNote(result.message,'info');el('deskInfo').textContent=result.message+(batch?'　批次 '+batch:'');
    }catch(e){
@@ -565,11 +805,22 @@ function update(){
   countCoverage(eligible.filter(matchesGap).map(r=>r.c));
   countGaps(eligible.filter(matchesCoverage).map(r=>r.c));
  }
- const matched=eligible.filter(r=>matchesGap(r)&&matchesCoverage(r));
+ const query=search?.value.trim().toLowerCase();
+ const selected=eligible.filter(({c})=>{
+  if(outcome?.value&&outcome.value!==c.daily.outcome||signal?.value&&!c.daily.signals.includes(signal.value))return false;
+  if(query&&![c.module,c.conversation,c.saved?.reviewNote,...c.daily.refs,...c.daily.clues].join(' ').toLowerCase().includes(query))return false;
+  return matchesGap({c})&&matchesCoverage({c});
+ });
+ for(const [label,{b,count}] of taskButtons){
+  const total=label?selected.filter(r=>r.c.daily.queue===label).length:selected.length;
+  count.textContent=total;b.disabled=!!label&&!total&&task!==label;
+  b.setAttribute('aria-pressed',String(label===task));
+ }
+ const matched=task?selected.filter(r=>r.c.daily.queue===task):selected;
  const n=matched.length,pages=Math.max(1,Math.ceil(n/pageSize));
  page=Math.min(Math.max(1,page),pages);
  const start=(page-1)*pageSize,visible=new Set(matched.slice(start,start+pageSize));
- for(const r of rows)r.box.hidden=!visible.has(r);
+ for(const r of rows){r.box.hidden=!visible.has(r);if(!r.box.hidden)r.loadResources?.()}
  for(const {root,prev,next,select} of pagers){
   root.hidden=pages===1;prev.disabled=page===1;next.disabled=page===pages;
   if(select.options.length!==pages){

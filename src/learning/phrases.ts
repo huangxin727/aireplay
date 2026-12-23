@@ -43,6 +43,18 @@ const templates=[
     required:/厂家/,blocked:/重装驱动/},
 ];
 export type PhraseGroup=typeof templates[number] & {id:string;origin:string;original:string};
+
+// 每日复盘的建议只做本地对照，不加入线上路由或已发布的口语组。
+export function phraseSuggestion(question:string){
+  const q=question.trim().replace(/^(?:老师|你好|您好|请问|[，,。\s])+/u,'').replace(/[。！!？?~～\s]+$/u,'');
+  if(q.length<5||q.length>45)return;
+  const plan=planWorkflow(q);
+  if(plan.rules.length||plan.handoff||plan.question)return;
+  const exact=templates.find(t=>t.aliases.includes(q));
+  const field=q.match(/^(?:这张|这笔)?(?:采购)?入库(?:单|时|的时候)(?:上|里|的)?(?:我)?(?:把)?(?:药品)?(?:的)?(到期日|效期|有效期|数量)(?:手滑)?(?:填串|打串|敲岔|填岔|打岔|填偏|多敲了一位|少敲了一位|多打了一位|少打了一位)(?:了)?(?:咋整|咋改|咋办|怎么办|咋弄|怎么弄|怎么改)?$/u)?.[1];
+  const template=exact??(field?templates.find(t=>t.name===(field==='数量'?'数量':'有效期')):undefined);
+  return template?{name:template.name,canonical:template.canonical,workflow:template.workflow}:undefined;
+}
 // 保留审核原话中的单据和字段，只改写有明确业务等价关系的短语。
 function fromCorrection(row:Correction|undefined,template:typeof templates[number]){
   if(!row||row.question.length>45||/不是|并非|没有|不让|无法|失败|已经|手机|已售|删除|退货|批次|报错|权限|同时|另外|以及|还是|能不能/.test(row.question))return [];

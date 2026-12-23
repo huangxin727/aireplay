@@ -14,6 +14,7 @@ import { ambiguousOperation, focusedQuestion, hasUnmentionedDomainGuess, isWaiti
 import { exactQuestion, rankCandidates } from '../kb/rerank.js';
 import {afterTargetedQuestion,linkedPrompts,confirmsOldPrescription,prescriptionSaveQuestion,targetedQuestion} from './targetedQuestions.js';
 import {confirmedVisitRemoval,missingDetail,wasDetailQuestion} from './operationFollowUp.js';
+import { concernQuestion, confirmsStep, impactQuery, isOperationConcern, solutionFollowUp, solutionSteps, type SolutionHint } from './solutionFollowUp.js';
 import {checkOperationContext} from './clinicIntent.js';
 import {reviewKey} from '../kb/corrections.js';
 import {matchedManual,stepIndex} from '../kb/manual.js';
@@ -193,6 +194,7 @@ export class ReplyOrchestrator {
   constructor(private readonly deps: OrchestratorDeps) {}
 
   async decide(input: {
+    priorSolution?: SolutionHint;
     sessionId: string;
     uid: string;
     userText: string;
@@ -210,6 +212,7 @@ export class ReplyOrchestrator {
         ? conversationRevision(messages, saved, input.userText)
         : undefined;
     const prevResolved =
+      !input.priorSolution?.reopened &&
       !input.images?.length &&
       !input.expectedImages &&
       !revision &&
@@ -225,6 +228,7 @@ export class ReplyOrchestrator {
   }
 
   private async decideInternal(input: {
+    priorSolution?: SolutionHint;
     sessionId: string;
     uid: string;
     userText: string;
@@ -240,12 +244,18 @@ export class ReplyOrchestrator {
     const { sessionId, uid, images } = input;
     const messages=store.getHistory(sessionId);
     const saved=store.getDiagnosisState?.(sessionId);
-    const revision=!images?.length&&!input.expectedImages ? conversationRevision(messages,saved,input.userText) : undefined;
-    const topicReset = !!revision || startsNewTask(messages, input.userText);
+    const revision=!input.priorSolution?.reopened&&!images?.length&&!input.expectedImages ? conversationRevision(messages,saved,input.userText) : undefined;
+    const topicReset = !!input.priorSolution?.reopened || !!revision || startsNewTask(messages, input.userText);
     const history = topicReset ? [] : messages.map(({role, content, timestamp})=>({role, content, timestamp}));
     const lastCustomer = topicReset ? undefined : messages.at(-2);
     const previous = history.at(-2);
     const lastStaff = history.at(-1);
+    const solution = !input.subCall && !revision && !switchesTask(input.userText) && !images?.length && !input.expectedImages
+      ? input.priorSolution ?? (lastStaff?.role === 'assistant' ? {steps:solutionSteps(lastStaff.content), reopened:false} : undefined)
+      : undefined;
+    const referencedSteps = solution?.steps.length && solutionFollowUp(input.userText) && !correctedOrder(input.userText)
+      && (!topicReset || solution.reopened) && (!solution.reopened || isOperationConcern(input.userText))
+      ? solution.steps.join('、') : undefined;
     if (topicReset && !revision && !input.deferState && !store.isHumanTakeover(sessionId)) store.clearTask(sessionId);
     const storedDiagnosis = topicReset ? undefined : saved;
     // 若上一轮复合多问题留下了挂起子主题，优先用当前客户追问匹配对应子主题，隔离另一道已答完的题目
@@ -271,13 +281,16 @@ export class ReplyOrchestrator {
     const diagText = revision ?? correctedOrder(input.userText) ?? input.userText;
     const facts = orderReplyFacts(diagText,followUp&&!images?.length&&!input.expectedImages?lastStaff?.content:undefined);
     const answerFollowUp = !pendingList.length && !followUp && !images?.length && !input.expectedImages
-      && ((previous?.role === 'user' && lastStaff?.role === 'assistant') || prevDiagnosis?.fromStaff)
-      && (Object.keys(facts).length>0 || isAnswerContinuation(input.userText, [previous?.content, prevDiagnosis?.goal].join(' ')));
+      && (Boolean(referencedSteps) || (
+        ((previous?.role === 'user' && lastStaff?.role === 'assistant') || prevDiagnosis?.fromStaff)
+        && (Object.keys(facts).length>0 || isAnswerContinuation(input.userText, [previous?.content, prevDiagnosis?.goal].join(' ')))
+      ));
     let activeDiagnosis = mergeDiagnosis(prevDiagnosis, {...extractDiagnosisPatch(diagText), ...facts});
     let matchedWorkflowSpecs: WorkflowProcessSpec[] = [];
     let matchedWorkflowEx: MatchedWorkflowException | undefined;
     const buildHandoffSummary = (reason: string, matchedHits: KnowledgeHit[] = [], v?: VisionAnalysis): string => {
       const parts: string[] = [`【转人工原因】${reason}`];
+      if (referencedSteps) parts.push('【前面建议的操作，未确认执行】' + referencedSteps);
       const mod = v?.module && v.module !== '未知' ? v.module : activeDiagnosis?.module;
       const page = v?.page && v.page !== '未知' ? v.page : activeDiagnosis?.page;
       const terminal = v?.terminal && v.terminal !== '未知' ? v.terminal : activeDiagnosis?.terminal;
@@ -512,6 +525,39 @@ export class ReplyOrchestrator {
     }
 
     const hasImages = Boolean(images?.length);
+    // A follow-up about consequences is not another request for the original steps.
+    // Never infer a schedule or a data-safety guarantee from a previous suggestion.
+    const impactFollowUp = textFollowUp && prevDiagnosis?.askedSlots?.includes('operationImpact') && isOperationConcern(followUpBase);
+    if (!hasImages && !input.expectedImages && !input.subCall && !pendingList.length && !revision &&
+        (impactFollowUp || (isOperationConcern(input.userText) &&
+          (referencedSteps || /点|按钮|不敢|这样|操作|按一下/.test(input.userText))))) {
+      const named = solutionSteps(input.userText);
+      const scope = named.length ? named : impactFollowUp ? solutionSteps(lastStaff?.content ?? '') :
+        referencedSteps ? solution!.steps : [];
+      const confirmed = impactFollowUp ? confirmsStep(input.userText,lastStaff?.content ?? '',named)
+        : named.length > 0 || !solution?.reopened;
+      if (/提示.{0,12}(覆盖|删除|清空|不可恢复)|(?:数据|记录)(?:已经|全都|都)?(?:没了|丢了|被删了)/.test(input.userText)) {
+        return handoff('客户反馈数据异常或不可逆操作提示，请先核实');
+      }
+      const query = scope.length === 1 && confirmed && impactQuery(impactFollowUp ? followUpBase : input.userText, scope[0]);
+      if (query && config.kb.enabled && kbRetriever?.size) {
+        const exact = kbRetriever.correctionFor(query);
+        const hits = exact ? [{item:exact,score:1}] :
+          (await kbRetriever.searchAsync(query, config.kb.topK, config.kb.minScore))
+            .filter(h => h.item.isFaq && h.score >= config.kb.directFaqThreshold && exactQuestion(query,h));
+        const answer = hits[0]?.item.answer;
+        if (answer && hits.every(h => h.item.answer === answer) && !checkAnswer(answer,[sourceText(hits[0])],[])) {
+          if (!input.deferState) store.resetClarificationCount?.(sessionId);
+          return {action:'reply',source:'kb_faq_direct',replyText:answer,hits};
+        }
+      }
+      if (impactFollowUp || asked) {
+        return handoff('需核实操作对已有数据的影响' + (scope.length ? '（' + scope.join('、') + '）' : ''));
+      }
+      recordClarifySlot('operationImpact');
+      return {action:'reply',source:'clarify',askedSlot:'operationImpact',hits:[],
+        replyText:concernQuestion(input.userText, referencedSteps ? solution : undefined)};
+    }
     let vision: VisionAnalysis | undefined;
     let visual: ReturnType<typeof interpretScreenshot> | undefined;
     const prevVisual = !topicReset ? storedDiagnosis?.visualTrail?.at(-1) : undefined;
@@ -565,6 +611,7 @@ export class ReplyOrchestrator {
                 .filter(Boolean)
             : [];
         const knownParts = [
+          referencedSteps ? '前面建议过的操作（未确认执行）=' + referencedSteps : '',
           intent?.action ? `操作=${intent.action}` : '',
           intent?.object ? `操作对象=${intent.object}，只需确认预期效果` : '',
           activeDiagnosis?.terminal ? `终端=${activeDiagnosis.terminal}` : '',
@@ -1212,13 +1259,17 @@ export class ReplyOrchestrator {
       history.length > 0
         ? activeDiagnosis?.terminal
         : undefined;
-    const task = (answerFollowUp || followUp || (hasImages && !input.userText.trim())) && prevDiagnosis
+    const priorTask = (answerFollowUp || followUp || (hasImages && !input.userText.trim())) && prevDiagnosis
       ? taskSummary(activeDiagnosis) : undefined;
+    const task = referencedSteps
+      ? [priorTask, '前面客服已建议' + referencedSteps + '，仅用于识别续问，不代表客户已执行。请回应本轮疑问，不要重复询问操作目标。'].filter(Boolean).join('。')
+      : priorTask;
     const previousQuery = diagPatch.terminal && prevDiagnosis?.terminal !== diagPatch.terminal
       ? previous?.content.replace(/电脑端?|手机端?|客户端|移动端|安卓|苹果|网页端?|iphone|app端|mac|pc端/ig,'')
       : previous?.content;
     const continuationContext = (task || answerFollowUp)
       ? [...new Set([
+          referencedSteps,
           answerFollowUp && previousQuery?.slice(0, 80),
           prevDiagnosis?.goal,
           activeDiagnosis.workflowId,

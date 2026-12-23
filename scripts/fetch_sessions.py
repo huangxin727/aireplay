@@ -11,6 +11,7 @@
 import argparse
 import datetime
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -71,7 +72,7 @@ def api_post(path, data=None):
         return {"code": -1, "message": str(e)}
 
 
-def export_range(start_ms, end_ms, raw_dir):
+def export_range(start_ms, end_ms, raw_dir=None):
     data = {"start": start_ms, "end": end_ms}
     resp = api_post("/export/session", data)
     if resp.get("code") != 200:
@@ -98,6 +99,12 @@ def export_range(start_ms, end_ms, raw_dir):
     print("  下载中…")
     with urllib.request.urlopen(url, timeout=120) as resp:
         zip_bytes = resp.read()
+
+    if raw_dir is None:
+        # 每日复盘只在内存中读取两份导出，避免落盘原始聊天与附件地址。
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            return {os.path.basename(n): zf.read(n, pwd=APP_KEY[:12].encode()).decode("utf-8-sig")
+                    for n in zf.namelist() if os.path.basename(n) in ("session.txt", "message.txt")}
 
     tmp_zip = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
     tmp_zip.write(zip_bytes)

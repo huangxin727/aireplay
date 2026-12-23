@@ -5,6 +5,7 @@
 > **详细文档导航**
 > - **[产品设计文档与使用说明](docs/产品设计与使用说明.md)**（架构、核心机制、控制台使用指引与排查 FAQ）
 > - **[云端部署与 GitHub Actions CI/CD 指南](DEPLOY_CLOUD.md)**（2C2G ECS Docker 部署、自动部署与数据保护）
+> - **[会话质量日报推送与更新规范](docs/光谱云诊会话质量日报推送与更新规范.md)**（企微送达核对、入口更新、隔离试跑、补发与回滚）
 > - **[控制台 UI 设计说明](光语云客_AI客服控制台_UI设计说明.md)**
 
 ---
@@ -71,6 +72,7 @@ npm run build            # 编译至 dist/
 - `npm run eval:long` / `npm run eval:long:offline`：运行 15 组多轮长对话（多问题、跨轮截图、改口换题）在线/离线评测。
 - `npm run clinic:audit` / `npm run workflow:audit` / `npm run rank:audit`：校验业务分流、流程规则来源与检索精排效果。
 - `npm run replay` / `npm run replay:compare` / `npm run replay:report`：基于已核对历史样本生成回放对比报告。
+- [七鱼每日会话复盘](docs/七鱼每日会话复盘.md) 支持按坐席或全组补拉、追踪转接续聊、筛选未解决对话和复测原问。
 - `npm run cases:desk` / `npm run cases:study` / `npm run cases:compare`：启动历史会话案例审核台（云端已适配 `config.ai` 模型，不再硬编码本机 Ollama）。
 
 ---

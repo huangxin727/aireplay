@@ -4,6 +4,7 @@ import { evaluateMessageGuard } from '../ai/guard.js';
 export interface Message { id?: string | number; from: number; mType: number; time: number; msg: string; autoReply?: number }
 export interface SessionMeta { id?: string | number; userName?: string; foreignId?: string; userId?: string | number }
 export interface Candidate {
+  daily?: import('./dailyReview.js').DailyTrace;
   origin?:string; unconfirmed?:boolean; id: string; module: string; issue: string; conversation: string; solution: string;
   result: string; images: boolean; turns: number;
 }
@@ -66,7 +67,7 @@ export function unsafe(text: string) {
     /忽略.{0,5}指令|系统提示词|<[^>]*>|[\u0000-\u0008]/.test(text);
 }
 const roles = /[\u4e00-\u9fff]{1,4}(?:医生|主任|先生|女士|院长|大夫|护士|老板|总监|经理)/g;
-function mask(text: string) {
+export function mask(text: string) {
   return text.replace(roles,'[称呼]').replace(/[\u4e00-\u9fff]{2,18}(?:门诊部|卫生室|医院|诊所|药店)/g,'[机构]')
     .replace(/\d+/g,'[数字]').replace(/\s+/g,' ').trim();
 }

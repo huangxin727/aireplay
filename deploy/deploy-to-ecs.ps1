@@ -101,6 +101,8 @@ try {
     "src/rpa/screen-panel.html",
     "src/rpa/screen-panel.js",
     "src/learning/review.html",
+    "scripts/daily_sessions.py",
+    "scripts/fetch_sessions.py",
     "scripts/docker-entrypoint.sh"
   )
 

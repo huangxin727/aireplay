@@ -20,10 +20,11 @@ export async function atomicWrite(file:string,data:string){
  await fs.writeFile(tmp,data,{flag:'wx'});
  await fs.rename(tmp,file);
 }
-export async function extract(kbDir:string,folder='drafts',input='sessions_data'){
+export async function extract(kbDir:string,folder='drafts',input='sessions_data',allowEmpty=false,dailyOnly=false){
 const sessions = new Map<string, Message[]>();
 const metas = new Map<string, SessionMeta>();
-for (const name of (await fs.readdir(input)).sort()) {
+const names=dailyOnly?[]:await fs.readdir(input).catch(e=>{if(allowEmpty&&e.code==='ENOENT')return [];throw e});
+for (const name of names.sort()) {
   if (/^session_\d+\.json$/.test(name)) {
     const data: Record<string, SessionMeta> = JSON.parse((await fs.readFile(path.join(input,name), 'utf8')).replace(/^\uFEFF/, ''));
     for (const [id, meta] of Object.entries(data)) metas.set(id, meta);
@@ -33,7 +34,7 @@ for (const name of (await fs.readdir(input)).sort()) {
     for (const [id, messages] of Object.entries(data)) sessions.set(id, [...(sessions.get(id)??[]),...messages]);
   }
 }
-if (!sessions.size) throw Error('未找到七鱼历史消息');
+if (!sessions.size&&!allowEmpty) throw Error('未找到七鱼历史消息');
 const grouped = mergeMessagesByGroup(sessions, metas);
 const unique = new Map<string, Candidate>();
 const pending=new Map<string,Candidate>();
@@ -61,11 +62,13 @@ const summary = {
   modules: Object.fromEntries([...new Set(cases.map(c => c.module))].map(m => [m, cases.filter(c => c.module === m).length])),
 };
 console.log(summary);
-if (!cases.length) throw Error('未提取到候选案例，保留原清单');
+if (!cases.length&&!allowEmpty) throw Error('未提取到候选案例，保留原清单');
+if(cases.length){
 await fs.mkdir(folder, { recursive: true });
 await atomicWrite(path.join(folder,'case-candidates.json'), JSON.stringify({ summary, cases }, null, 2));
 
 await atomicWrite(path.join(folder,'case-audit.json'),JSON.stringify(audit,null,2));
+}
 
  const items=await loadKnowledgeDirectory(kbDir);
  const reviewed=items.filter(i=>i.reviewedCase);
@@ -73,7 +76,7 @@ await atomicWrite(path.join(folder,'case-audit.json'),JSON.stringify(audit,null,
  const kb=new KnowledgeBaseRetriever(docs);
  const canonical=(t:string)=>t.replace(/[\s，。？?!！]/g,'').toLowerCase();
  const queue=[...cases,...audit].map(c=>{
-  const hint=hints[c.id];
+  const hint=Object.hasOwn(hints,c.id)?hints[c.id]:undefined;
   const title=hint?.evidence?.match(/“([^”]+)”/)?.[1];
   const exact=title?docs.find(t=>t.question&&canonical(t.question)===canonical(title)):undefined;
   const suggested=kb.search(hint?.issue||c.issue,1,0.7)[0]?.item;
@@ -97,7 +100,7 @@ await atomicWrite(path.join(folder,'case-audit.json'),JSON.stringify(audit,null,
  }).sort((a,b)=>a.priority-b.priority||Number(b.learning?.stage==='核对章节')-Number(a.learning?.stage==='核对章节')||b.turns-a.turns);
  const data={summary,cases:queue,generated:Date.now()};
  const template=await fs.readFile('src/learning/review.html','utf8');
- await atomicWrite(path.join(folder,'光谱云诊案例复核.html'),renderReview(template,data));
+ if(cases.length)await atomicWrite(path.join(folder,'光谱云诊案例复核.html'),renderReview(template,data));
  return data;
 }
 export function renderReview(template:string,data:unknown){

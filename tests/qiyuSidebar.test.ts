@@ -271,3 +271,226 @@ test('图片在历史记录之后、人工回复之前显示，反复巡检不�
   assert.equal(await page.locator('.ctx-visitor a').last().evaluate(el=>el===document.activeElement),true);
   assert.equal(await page.locator('.ctx-visitor img').last().evaluate((el:HTMLImageElement)=>el.naturalWidth),1);
 });
+
+test('滚动列表八位同名客户依次入站，慢模型不影响其余客户抓取和确认发送', async t => {
+  const browser = await chromium.launch({headless:true, ...(process.platform === 'win32' ? {channel:'chrome'} : {})})
+    .catch(error => {
+      if (!/Executable doesn't exist|not found at/.test(String(error))) throw error;
+    });
+  if (!browser) return t.skip('未安装本地浏览器');
+  t.after(() => browser.close());
+  const page = await browser.newPage({offline:true});
+  await page.route('**/*', route => route.fulfill({contentType:'text/html;charset=utf-8', body:`
+    <style>
+    body {margin:50px 0 0 120px;width:280px}
+    header{height:28px}
+    #list{height:148px;overflow-y:auto}
+    #track{height:544px;position:relative}
+    .row{height:68px;width:100%;position:absolute}
+    main{position:absolute;left:500px;top:80px}
+    </style>
+    <aside><header>会话中(8)</header><div id="list"><div id="track"></div></div>
+    <header>已离线(1)</header><div class="row" data-session-id="99">历史<br>离线</div></aside>
+    <main><div class="chat-header"><div class="title">同名诊所</div></div>
+      <div class="msg-list"></div><textarea></textarea><button>发送</button>
+    </main>
+    <script>
+      window.order=[1,2,3,4,5,6,7,8];
+      window.sent=[];
+      window.threads=Object.fromEntries(order.map(id=>[id,['客户问题'+id]]));
+      function renderList(){
+        const top=Math.floor(list.scrollTop/68);
+        track.innerHTML=order.slice(top,top+3).map((id,i)=>
+          '<div class="row" style="top:'+68*(top+i)+'px" data-session-id="'+id+'">同名诊所<br>'+threads[id].at(-1)+'</div>').join('');
+      }
+      let active;
+      function openChat(id){
+        active=Number(id);
+        history.replaceState(null,'','/chat/?id='+id);
+        document.querySelector('.msg-list').innerHTML=threads[id].map((text,i)=>
+          '<div data-msg-id="m'+id+'-'+i+'" class="msg msg-'+(text.startsWith('客服')?'right':'left')+'"><div class="msg-bubble">'+text+'</div></div>').join('');
+        document.querySelector('textarea').value='';
+      }
+      list.onscroll=renderList;
+      track.onclick=e=>openChat(e.target.closest('.row').dataset.sessionId);
+      document.querySelector('button').onclick=()=>{
+        const text=document.querySelector('textarea').value;
+        sent.push([active,text]);
+        threads[active].push(text);
+        openChat(active);
+      };
+      renderList();
+      openChat(1);
+    </script>`}));
+  await page.goto('https://example.invalid/chat/?id=1');
+  const cfg=loadConfig();
+  Object.assign(cfg.console,{stateFile:'',metricsFile:'',alertWebhookUrl:''});
+  cfg.session.debounceMs=0;
+  const store=new InMemorySessionStore();
+  const runtime=new RpaRuntimeController(cfg,store);
+  runtime.setMode('dry_run');
+  let release!:()=>void;
+  const blocked=new Promise<void>(r=>{release=r});
+  t.after(()=>release());
+  const calls:string[]=[];
+  const rpa=new QiyuWorkbenchRpa({config:cfg,store,runtime,orchestrator:{
+    decide:async ({userText}: {userText:string})=>{
+      calls.push(userText);
+      if(userText==='客户问题1') await blocked;
+      return {action:'reply',source:'clarify',hits:[],replyText:'客服回复'+userText};
+    },recordExchange(){},
+  }} as any);
+  const api=rpa as any;
+  api.resolveWorkbenchPage=()=>page;
+  api.ensureOnlineStatus=async()=>{};
+  const poll=async()=>{
+    api.processingLock=true;
+    try{await api.scanOnce(page)}finally{api.processingLock=false}
+  };
+  const rows=await readQiyuSidebar(page.mainFrame());
+  assert.deepEqual(rows.rows.map(x=>x.sessionId).sort(),Array.from({length:8},(_,i)=>'session-'+(i+1)));
+  assert.equal(await page.locator('#list').evaluate(el=>el.scrollTop),0);
+  const fill = api.fillAndOptionallySend.bind(rpa);
+  api.fillAndOptionallySend=(...args:any[])=>{
+    if(args[2]==='session-7' && !args[5])throw Error('模拟第七个会话的输入框还未挂载');
+    return fill(...args);
+  };
+  const detail=(id:number)=>runtime.getSessionDetail('session-'+id);
+  const safety=setTimeout(release,25000);
+  t.after(()=>clearTimeout(safety));
+  for(let i=0;i<9&&!detail(8)?.pendingDraft;i++) await poll();
+  assert.equal(detail(1)?.aiStage,'thinking');
+  assert.equal(calls.filter(x=>x==='客户问题1').length,1);
+  for(let i=2;i<=8;i++) assert.equal(detail(i)?.pendingDraft?.visitorText,'客户问题'+i);
+  assert.equal(detail(99),undefined);
+  await page.evaluate(()=>{
+    const w=window as any;
+    w.order=[2,3,8,6,5,4,1,7];
+    w.threads[1].push('补充说明');
+    w.renderList();
+  });
+  const draft=detail(7)!.pendingDraft!;
+  assert.match(draft.sendError!,/草稿已保留/);
+  const res=await rpa.sendPendingDraft('session-7','客服确认回复7',draft.createdAt);
+  assert.equal(res.ok,true,res.error);
+  assert.equal((await rpa.sendPendingDraft('session-7','客服确认回复7',draft.createdAt)).ok,false);
+  await page.evaluate(()=>{
+    const w=window as any;
+    w.threads[7].push('发完马上追问');
+    w.threads[3].push('后台补充');
+    w.openChat(7);
+    w.renderList();
+  });
+  release();
+  for(let i=0;i<7;i++){
+    await poll();
+    if(detail(1)?.pendingDraft && detail(3)?.lastVisitorText?.includes('后台补充') && detail(7)?.pendingDraft)break;
+  }
+  assert.equal(detail(1)?.pendingDraft?.visitorText,'客户问题1\n补充说明');
+  assert.equal(detail(3)?.pendingDraft?.visitorText,'客户问题3\n后台补充');
+  assert.equal(detail(7)?.pendingDraft?.visitorText,'发完马上追问');
+  assert.deepEqual(await page.evaluate(()=>(window as any).sent),[[7,'客服确认回复7']]);
+});
+
+test('双会话无滚动时，慢图片分析不阻塞后台文字；切换后主动接管不提交旧结果',async t=>{
+  const browser = await chromium.launch({headless:true, ...(process.platform === 'win32' ? {channel:'chrome'} : {})})
+    .catch(error => {
+      if (!/Executable doesn't exist|not found at/.test(String(error))) throw error;
+    });
+  if (!browser) return t.skip('未安装本地浏览器');
+  t.after(()=>browser.close());
+  const page=await browser.newPage({offline:true});
+  await page.route('**/*',route=>route.fulfill({contentType:'text/html;charset=utf-8',body:`
+    <style>body{margin:50px 0 0 120px;width:280px}header{height:28px}.row{height:65px}main{position:absolute;left:500px;top:80px}</style>
+    <aside><header>会话中(2)</header>
+      <div class="row active">甲诊所<br>[图片]</div>
+      <div class="row">乙诊所<br>怎么处理</div>
+    </aside>
+    <main><div class="chat-header"><div class="title"></div></div>
+      <div class="msg-list"></div><textarea></textarea><button>发送</button>
+    </main>
+    <script>
+      window.sent=[];
+      function enter(i){
+        history.replaceState(null,'','/chat/?id='+i);
+        const rows=document.querySelectorAll('.row');
+        rows.forEach((row,j)=>row.classList.toggle('active',i===j+1));
+        document.querySelector('.title').textContent=i===1?'甲诊所':'乙诊所';
+        document.querySelector('.msg-list').innerHTML='<div class="msg msg-left">'+
+          (i===1?'<img width="120" height="100" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">':'怎么处理')+'</div>';
+        document.querySelector('textarea').value='';
+      }
+      enter(1);
+      document.querySelectorAll('.row').forEach((el,i)=>el.onclick=()=>enter(i+1));
+      document.querySelector('button').onclick=()=>{
+        const text=document.querySelector('textarea').value;
+        sent.push([location.search,text]);
+        document.querySelector('.msg-list').insertAdjacentHTML('beforeend','<div class="msg msg-right"><div class="msg-bubble">'+text+'</div></div>');
+      };
+    </script>`}));
+  await page.goto('https://example.invalid/chat/?id=1');
+  const cfg=loadConfig();
+  Object.assign(cfg.console,{stateFile:'',metricsFile:'',alertWebhookUrl:''});
+  cfg.session.debounceMs=0;
+  cfg.vision.enabled=true;
+  const store=new InMemorySessionStore(),runtime=new RpaRuntimeController(cfg,store);
+  runtime.setMode('auto');
+  let release!:()=>void;
+  const vision = new Promise<void>(r=>{release=r});
+  t.after(()=>release());
+  const rpa=new QiyuWorkbenchRpa({config:cfg,store,runtime,orchestrator:{
+    decide: async ({sessionId,images}: any)=>{
+      if(sessionId==='session-1') {
+        assert.equal(images.length,1);
+        await vision;
+      }
+      return {action:'reply',source:'clarify',hits:[],replyText:'对应回复'+sessionId};
+    },recordExchange(){},
+  }} as any);
+  const api=rpa as any;
+  api.ensureOnlineStatus=async()=>{};
+  api.resolveWorkbenchPage=()=>page;
+  const watchdog=setTimeout(release,4000);
+  t.after(()=>clearTimeout(watchdog));
+  await api.scanOnce(page);
+  assert.equal(runtime.getSessionDetail('session-2')?.lastVisitorText,'怎么处理');
+  assert.equal(runtime.getSessionDetail('session-1')?.aiStage,'vision');
+  assert.equal(runtime.getSessionDetail('session-1')?.messages[0]?.images?.length,1);
+  runtime.setSessionTakeover('session-1',true,'人工接管');
+  release();
+  await page.evaluate(()=> (window as any).enter(1));
+  await api.scanOnce(page);
+  assert.equal(runtime.getSessionDetail('session-1')?.status,'human');
+  assert.deepEqual(await page.evaluate(()=>(window as any).sent),[['?id=2','对应回复session-2']]);
+});
+
+test('模型请求有并发上限，撤销后丢弃旧结果，失败只重试一次',async()=>{
+  const {SessionDecisions}=await import('../src/rpa/sessionDecisions.js');
+  const jobs=new SessionDecisions(1);
+  let release!:()=>void;
+  const slow=new Promise<void>(r=>{release=r});
+  const silent={action:'silent' as const,reason:'测试'};
+  await jobs.prepare('a','turn1',async()=>{await slow;return silent});
+  const waiting = await jobs.prepare('b','turn2',async()=>silent);
+  assert.equal(waiting?.state,'queued');
+  jobs.cancel('a');
+  release();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(jobs.get('a'),undefined);
+  assert.equal(jobs.needsVisit('b'),true);
+  let attempts=0;
+  const fail=async()=>{attempts++;throw Error('模拟超时')};
+  const first=await jobs.prepare('c','turn3',fail);
+  assert.equal(first?.state,'failed');
+  first!.failureShown=true;
+  assert.equal(jobs.needsVisit('c'),false);
+  first!.retryAt=Date.now()-1;
+  assert.equal(jobs.needsVisit('c'),true);
+  const second=await jobs.prepare('c','turn3',fail);
+  assert.equal(second?.retryAt,undefined);
+  await jobs.prepare('c','turn3',fail);
+  assert.equal(attempts,2);
+  assert.equal((await jobs.prepare('c','turn4',async()=>silent))?.state,'ready');
+  jobs.clear();
+  assert.equal(jobs.get('b'),undefined);
+});

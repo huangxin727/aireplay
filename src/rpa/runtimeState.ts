@@ -1352,12 +1352,18 @@ export class RpaRuntimeController {
   private lastPollAt = 0;
   private pollCount = 0;
   private qiyuSidebarCount = 0;
+  private qiyuSidebarDetected = 0;
   private qiyuSidebarTitles: string[] = [];
   private qiyuSidebarUpdatedAt = 0;
   private consecutiveZeroActivePolls = 0;
 
   updateQiyuSidebarState(count: number, titles: string[]): void {
+    const previousGap = this.qiyuSidebarCount - this.qiyuSidebarDetected;
     this.qiyuSidebarCount = Math.max(0, count);
+    this.qiyuSidebarDetected = titles.length;
+    if (count > titles.length && count - titles.length !== previousGap) {
+      this.addLog('warn', `七鱼会话中 ${count} 条，侧栏仅识别 ${titles.length} 条，将继续巡检`);
+    }
     this.qiyuSidebarTitles = titles.slice(0, 30);
     this.qiyuSidebarUpdatedAt = Date.now();
   }
@@ -2136,6 +2142,7 @@ export class RpaRuntimeController {
       pollCount: this.pollCount,
       pollIntervalMs: this.config.rpa.pollIntervalMs,
       qiyuSidebarCount: this.qiyuSidebarCount,
+      qiyuSidebarDetected: this.qiyuSidebarDetected,
       qiyuSidebarTitles: [...this.qiyuSidebarTitles],
       qiyuSidebarUpdatedAt: this.qiyuSidebarUpdatedAt,
       health: this.getHealthReport(),

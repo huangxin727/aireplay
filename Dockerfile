@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     x11vnc \
     novnc \
     websockify \
+    python3 \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -22,6 +23,7 @@ COPY dist ./dist
 COPY src/rpa/console.html src/rpa/quality.html src/rpa/screen-panel.html src/rpa/screen-panel.js ./src/rpa/
 COPY src/learning/review.html ./src/learning/
 COPY scripts/docker-entrypoint.sh ./scripts/docker-entrypoint.sh
+COPY scripts/daily_sessions.py scripts/fetch_sessions.py ./scripts/
 
 RUN sed -i 's/\r$//' /app/scripts/docker-entrypoint.sh \
     && chmod +x /app/scripts/docker-entrypoint.sh \

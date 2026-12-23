@@ -1,5 +1,7 @@
 import {startsNewTask} from '../ai/conversation.js';
 import { readQiyuSidebar, type SidebarRow } from './qiyuSidebar.js';
+import { SessionDecisions } from './sessionDecisions.js';
+import { solutionSteps } from '../ai/solutionFollowUp.js';
 import {fieldUpload} from '../learning/fieldGuides.js';
 import { resolveTurnImages, TurnDebounce, visitorTurn, type VisitorBubble } from './visitorTurn.js';
 import { spawn } from 'node:child_process';
@@ -61,6 +63,8 @@ export class QiyuWorkbenchRpa {
   private context?: BrowserContext;
   private running = false;
   private processingLock = false;
+  private waitingForDraft = 0;
+  private hasBacklog = false;
   private readonly selectors: QiyuWorkbenchSelectors;
   private attachedChatUrl?: string;
   private attachedChatAt = 0;
@@ -70,6 +74,7 @@ export class QiyuWorkbenchRpa {
 
   /** 记录每个会话最后一次由 AI 看到的访客消息指纹，防止重复回复 */
   private readonly debounce = new TurnDebounce();
+  private readonly decisions = new SessionDecisions();
   private readonly lastVisitorFingerprint = new Map<string, string>();
   /** 记录每个会话建立基线的时间戳（用于过滤刚进会话前 5 秒七鱼分批加载的历史消息） */
   private readonly sessionBaselineAt = new Map<string, number>();
@@ -90,6 +95,7 @@ export class QiyuWorkbenchRpa {
     {
       vision?: VisionAnalysis;
       fingerprint: string;
+      reopened?: boolean;
       submitted?: boolean;
       carry: boolean;
       rawImageUrls: string[];
@@ -300,6 +306,7 @@ export class QiyuWorkbenchRpa {
   }
 
   async stop(): Promise<void> {
+    this.decisions.clear();
     this.running = false;
     this.vncManualSessionActive = false;
     this.deps.runtime.updateBrowserStatus(false, '服务正常停止/重启中', { graceful: true });
@@ -444,7 +451,9 @@ export class QiyuWorkbenchRpa {
         await this.pollAgentStatusReadOnly(page).catch(() => {});
       }
 
-      if (this.deps.runtime.getMode() !== 'paused' && !this.processingLock) {
+      if (this.deps.runtime.getMode() === 'paused') this.decisions.clear();
+      this.hasBacklog = false;
+      if (this.deps.runtime.getMode() !== 'paused' && !this.processingLock && !this.waitingForDraft) {
         if (page) {
           this.processingLock = true;
           try {
@@ -461,7 +470,7 @@ export class QiyuWorkbenchRpa {
         }
       }
 
-      await new Promise((r) => setTimeout(r, interval));
+      await new Promise((r) => setTimeout(r, this.hasBacklog ? Math.min(interval, 250) : interval));
     }
   }
 
@@ -1157,6 +1166,7 @@ export class QiyuWorkbenchRpa {
     const isChatPage = !isLoginPage && pathname.includes('/chat');
 
     if (!isChatPage) {
+      this.decisions.clear();
       // 离开 /chat（如退出登录）时立即重置在线状态与绑定标记，重新登录后无需等待冷却直接切在线
       this.attachedChatUrl = undefined;
       this.onlineConfirmed = false;
@@ -1187,6 +1197,7 @@ export class QiyuWorkbenchRpa {
     }
 
     if (this.attachedChatUrl !== chatPageBase) {
+      this.decisions.clear();
       this.attachedChatUrl = chatPageBase;
       this.attachedChatAt = Date.now();
       this.hadNoActiveChat = false;
@@ -1202,26 +1213,33 @@ export class QiyuWorkbenchRpa {
     }
 
     const chat = await this.resolveChatFrame(page);
-
+    // 以读取气泡之前的侧栏为准，避免把读取期间刚到的预览也标成已处理。
+    const sidebarFrame = chat?.frame ?? page.mainFrame();
+    const sidebar = await this.scanSidebar(page, sidebarFrame);
+    this.deps.runtime.reconcileActiveQiyuSessions(sidebar.activeHeaderCount, sidebar.rows.map(row => row.title));
+    let inspected = false;
     if (chat) {
       const { frame, input: inputLocator } = chat;
       await this.runDomDiagnostic(page, frame);
 
       // 防抖按会话独立计时。客户连发期间仍可读取其他会话，到期后再回到原会话。
       const handledCurrent = await this.processActiveSession(page, frame, inputLocator, false);
+      inspected = handledCurrent !== undefined;
       if (handledCurrent) {
         const activeId = await this.readActiveSessionId(page, frame);
-        if (this.deps.runtime.getSessionDetail(activeId)?.aiStage !== 'debouncing') return;
+        if (this.deps.runtime.getSessionDetail(activeId)?.aiStage !== 'debouncing') {
+          this.hasBacklog = sidebar.rows.length > 1;
+          return;
+        }
       }
     }
 
     // 2. 当前无打开会话（例如刚转接完右侧聊天区为空）或当前会话无事可做时，巡检左侧会话列表
-    const sidebarFrame = chat?.frame ?? page.mainFrame();
     const noActiveChat = !chat;
     if (noActiveChat) {
       this.hadNoActiveChat = true;
     }
-    const switchedFromUnread = await this.clickNextUnreadSession(page, sidebarFrame, noActiveChat);
+    const switchedFromUnread = await this.clickNextUnreadSession(page, sidebarFrame, noActiveChat, sidebar, inspected);
     if (switchedFromUnread) {
       // 点击左侧新会话后，重新等待右侧聊天输入框渲染出来（空窗期切入时尤为关键）
       let freshChat = await this.resolveChatFrame(page);
@@ -1231,36 +1249,36 @@ export class QiyuWorkbenchRpa {
       }
       if (freshChat && await this.readActiveSessionId(page, freshChat.frame) === switchedFromUnread.opened) {
         await this.runDomDiagnostic(page, freshChat.frame);
-        await this.processActiveSession(page, freshChat.frame, freshChat.input, true);
+        const handled = await this.processActiveSession(page, freshChat.frame, freshChat.input, true);
         const {row, opened} = switchedFromUnread;
-        if (this.lastVisitorFingerprint.has(opened) && await this.readActiveSessionId(page, freshChat.frame) === opened) {
+        if (handled !== undefined && await this.readActiveSessionId(page, freshChat.frame) === opened) {
           this.sidebarRowSnapshots.set(row.key, {snapshot:row.snapshot, checkedAt:Date.now(), sessionId:opened});
         }
       }
     }
   }
 
+  /** undefined 表示尚未读到本轮气泡，不能消费未读预览。 */
   private async processActiveSession(
     page: Page,
     frame: Frame,
     inputLocator: Locator,
     switchedFromUnread: boolean,
-  ): Promise<boolean> {
+  ): Promise<boolean | undefined> {
     const sessionId = await this.readActiveSessionId(page, frame);
-    if (!sessionId) return false;
+    if (!sessionId || sessionId === 'active-session') return;
     const sessionTitle = await this.readActiveSessionTitle(frame, sessionId);
 
     if (await this.hasTransferNotice(frame, sessionId)) {
       this.archiveExternalTransferredSession(sessionId, sessionTitle);
-      return false;
+      return;
     }
 
     // 读取当前会话的访客消息（含文本和图片截图）与真实客服消息（自动过滤七鱼系统提示）
     const visitorMsgs = await this.readVisitorMessages(frame);
     // 会话记录按页面气泡顺序同步；AI 合并的本轮文本和借用的上一轮截图只用于推理。
     const synced = await this.syncSessionTimelineFromDom(frame, sessionId, sessionTitle);
-    if (synced === 'switched') return false;
-    if (visitorMsgs.length === 0) return false;
+    if (synced === 'switched' || visitorMsgs.length === 0) return;
 
     const staffMsgs = (await this.readMessageTexts(frame, this.selectors.staffMessages)).filter(
       (txt) => !isQiyuSystemNotice(txt),
@@ -1269,6 +1287,11 @@ export class QiyuWorkbenchRpa {
     const turn = visitorTurn(visitorMsgs);
     const { fingerprint } = turn;
     const lastFp = this.lastVisitorFingerprint.get(sessionId);
+    const decisionKey = this.deps.runtime.getMode() + ':' + fingerprint;
+    const previousDecision = this.decisions.get(sessionId);
+    if (previousDecision && (previousDecision.turn !== decisionKey || this.deps.store.isHumanTakeover(sessionId))) {
+      this.decisions.cancel(sessionId);
+    }
 
     // 首次见到该会话：
     // - 仅在刚绑定在线会话页的前 15 秒内、且该会话末尾【已有客服/AI 回复】时，才作为启动前历史基线跳过（避免误回旧消息）
@@ -1338,7 +1361,7 @@ export class QiyuWorkbenchRpa {
       // 复用同一版本，避免一直停在“防抖合并中”或覆盖客服已编辑的文字。
       const meta = this.pendingDraftMeta.get(sessionId);
       if (meta && !meta.submitted && meta.fingerprint === fingerprint
-        && this.deps.runtime.getSessionDetail(sessionId)?.aiStage === 'debouncing'
+        && ['debouncing','vision','thinking'].includes(this.deps.runtime.getSessionDetail(sessionId)?.aiStage ?? '')
         && await this.isLastMessageFromVisitor(frame)
         && await this.readActiveSessionId(page, frame) === sessionId) {
         const session = this.deps.runtime.getSessionDetail(sessionId);
@@ -1356,6 +1379,7 @@ export class QiyuWorkbenchRpa {
     // 仅同步最新指纹，绝不重复回复！
     const lastBubbleIsVisitor = await this.isLastMessageFromVisitor(frame);
     if (!lastBubbleIsVisitor) {
+      this.decisions.cancel(sessionId);
       const latestStaffPreview = (staffMsgs[staffMsgs.length - 1] ?? '').replace(/\s+/g, ' ').slice(0, 24);
       this.lastVisitorFingerprint.set(sessionId, fingerprint);
       this.deps.runtime.upsertSession(sessionId, {
@@ -1393,7 +1417,10 @@ export class QiyuWorkbenchRpa {
       return false;
     }
 
-    if (!this.debounce.ready(sessionId, fingerprint, this.deps.config.session.debounceMs)) {
+    const work = this.decisions.get(sessionId);
+    if (work && (work.state === 'running' || work.state === 'queued')) return false;
+    if (work?.state === 'failed' && !this.decisions.needsVisit(sessionId)) return false;
+    if (!work && !this.debounce.ready(sessionId, fingerprint, this.deps.config.session.debounceMs)) {
       // 保留已处理的指纹，合并完成前不把新消息记成已回复。
       this.lastVisitorFingerprint.set(sessionId, lastFp ?? '');
       this.deps.runtime.upsertSession(sessionId, {
@@ -1409,15 +1436,13 @@ export class QiyuWorkbenchRpa {
       );
       return true;
     }
-    this.lastVisitorFingerprint.set(sessionId, fingerprint);
-
     const combinedText = turn.text;
     const cleanText = stripLeadingMention(combinedText);
     const history = this.deps.store.getHistory(sessionId);
     const diagnosis = this.deps.store.getDiagnosisState?.(sessionId);
     const evidence = diagnosis?.visualTrail?.at(-1);
     // 已识别页面的旧图不能作为本轮新截图再次判断“连续两次报错”。
-    const pending = Boolean(this.deps.store.getClarificationCount?.(sessionId)) &&
+    const pending = !latestMsg.priorSolution?.reopened && Boolean(this.deps.store.getClarificationCount?.(sessionId)) &&
       !startsNewTask(history, cleanText) && !diagnosis?.pendingTopics?.length &&
       !evidence?.page && !evidence?.errorText;
     const rawImageUrls = resolveTurnImages(turn, history.at(-2), pending);
@@ -1430,18 +1455,19 @@ export class QiyuWorkbenchRpa {
       title: sessionTitle,
       lastVisitorText: displayVisitorText,
     });
-    if (!synced?.visitor) this.deps.runtime.appendSessionMessage(sessionId, sessionTitle, {
+    if (!work && !synced?.visitor) this.deps.runtime.appendSessionMessage(sessionId, sessionTitle, {
       role: 'visitor',
       text: cleanText || `[发送了 ${turn.imageUrls.length} 张图片]`,
       images: turn.imageUrls.length > 0 ? turn.imageUrls : undefined,
     });
-    this.deps.runtime.addLog(
+    if (!work) this.deps.runtime.addLog(
       'info',
       `收到新访客消息 | 会话=${sessionTitle}(${sessionId}) | 内容="${displayVisitorText}"`,
       sessionId,
     );
 
     if (!cleanText && rawImageUrls.length === 0) {
+      this.lastVisitorFingerprint.set(sessionId, fingerprint);
       this.deps.runtime.setSessionAiStage(
         sessionId,
         sessionTitle,
@@ -1452,48 +1478,38 @@ export class QiyuWorkbenchRpa {
       return false;
     }
 
-    // 抓取图片转 Base64（在浏览器页面上下文内抓取，自动携带七鱼登录态 Cookie）
-    let imageDataUrls: string[] | undefined;
-    if (rawImageUrls.length > 0 && rawImageUrls.length <= 2 && this.deps.config.vision.enabled) {
-      this.deps.runtime.setSessionAiStage(
-        sessionId,
-        sessionTitle,
-        'vision',
-        `正在抓取并分析客户截图 (${rawImageUrls.length} 张 · ${this.deps.config.vision.model})...`,
-        true,
-      );
-      this.deps.runtime.addLog('info', `正在抓取客户截图 (${rawImageUrls.length} 张) 并交由视觉模型分析...`, sessionId);
-      imageDataUrls = await this.fetchImagesAsDataUrls(frame, rawImageUrls.slice(0, 2));
+    const needsVision = rawImageUrls.length > 0 && rawImageUrls.length <= 2 && this.deps.config.vision.enabled;
+    if (!work || work.state === 'failed') {
+      this.deps.runtime.setSessionAiStage(sessionId, sessionTitle, needsVision ? 'vision' : 'thinking',
+        needsVision ? `正在分析 ${rawImageUrls.length} 张客户截图` : '正在检索知识库并核验回复');
     }
-
-    // 统一编排器决策（敏感词 -> 视觉截图诊断 -> 本地知识库 -> 大模型 RAG -> 转人工）
-    this.deps.runtime.setSessionAiStage(
-      sessionId,
-      sessionTitle,
-      'thinking',
-      `正在检索知识库并调用 ${this.deps.config.ai.model} 生成与核验回复...`,
-      true,
-    );
-    const decisionStart=Date.now();
-    let decision;
-    try {
-      decision = await this.deps.orchestrator.decide({
+    const job = await this.decisions.prepare(sessionId, decisionKey, async () => {
+      const imageDataUrls = needsVision ? await this.fetchImagesAsDataUrls(frame, rawImageUrls.slice(0, 2)) : undefined;
+      return this.deps.orchestrator.decide({
         sessionId,
         uid: sessionId,
         userText: cleanText,
+        priorSolution: latestMsg.priorSolution,
         images: imageDataUrls,
         expectedImages:rawImageUrls.length,
         deferState: true,
       });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.deps.runtime.setSessionAiStage(sessionId, sessionTitle, 'error', `AI 决策异常：${msg}`, true);
-      throw err;
+    });
+    if (!job?.result) {
+      if (job?.state === 'failed') {
+        job.failureShown = true;
+        this.deps.runtime.setSessionAiStage(sessionId, sessionTitle, 'error',
+          job.retryAt ? '模型请求失败，等待重试' : '模型重试失败，请人工核对消息');
+      }
+      return false;
     }
+    const decision = job.result;
+    this.decisions.cancel(sessionId);
 
     const hasUniqueUrlId = /^session-\d+$/.test(sessionId);
     const latestTurnAfterDecide = visitorTurn(await this.readVisitorMessages(frame));
     const stillCurrent = this.deps.runtime.getMode() !== 'paused'
+      && decisionKey === this.deps.runtime.getMode() + ':' + fingerprint
       && !this.deps.store.isHumanTakeover(sessionId)
       && await this.readActiveSessionId(page, frame) === sessionId
       && (hasUniqueUrlId || await this.readActiveSessionTitle(frame, sessionId) === sessionTitle)
@@ -1516,6 +1532,7 @@ export class QiyuWorkbenchRpa {
       return true;
     }
 
+    this.lastVisitorFingerprint.set(sessionId, fingerprint);
     if (decision.action === 'silent') {
       if(decision.resolved){
         const silentMeta = decision as { resolved?: boolean; feedbackKind?: string };
@@ -1549,7 +1566,7 @@ export class QiyuWorkbenchRpa {
 
     this.deps.runtime.recordDecision(
       decision.action === 'handoff' ? 'handoff' : decision.source === 'clarify' ? 'clarify' : 'answer',
-      Date.now() - decisionStart,
+      job.elapsed ?? 0,
       decision.action === 'handoff' ? decision.reason : undefined,
     );
     const diagnosisText = decision.vision
@@ -1592,11 +1609,29 @@ export class QiyuWorkbenchRpa {
     );
     const carry = decision.source==='clarify' && decision.vision?.issueType==='user_operation'
       && !decision.vision.conflict && rawImageUrls.length>0;
-    const sent=await this.fillAndOptionallySend(frame, inputLocator, sessionId, decision.replyText,false,false,fingerprint);
+    let submitted = false;
+    let sent = false;
+    let draftWarning: string | undefined;
+    const draftMode = this.deps.runtime.getMode() === 'dry_run';
+    try {
+      sent = await this.fillAndOptionallySend(frame, inputLocator, sessionId, decision.replyText,
+        false, false, fingerprint, undefined, () => {submitted = true;});
+    } catch (err) {
+      if (!submitted && draftMode && this.deps.runtime.getMode() === 'dry_run'
+        && !this.deps.store.isHumanTakeover(sessionId)) {
+        // 七鱼输入框渲染失败时仍保留控制台草稿，人工确认时重新定位并校验。
+        draftWarning = '七鱼输入框未能填入，草稿已保留。确认时将重新核对客户和消息';
+      } else {
+        this.deps.runtime.setSessionAiStage(sessionId, sessionTitle, 'error', submitted
+          ? '已尝试发送但结果未确认，请在七鱼核对，未自动重发' : '未提交，请核对会话和最新消息');
+        throw err;
+      }
+    }
     if(!sent){
-      if (this.deps.runtime.getMode() === 'dry_run') {
+      if (!submitted && draftMode && this.deps.runtime.getMode() === 'dry_run') {
         this.deps.runtime.recordPendingDraft(sessionId, sessionTitle, {
           text: decision.replyText,
+          sendError: draftWarning,
           source: decision.source,
           visitorText: displayVisitorText,
           rawVisitorText: cleanText,
@@ -1606,6 +1641,7 @@ export class QiyuWorkbenchRpa {
         });
         this.pendingDraftMeta.set(sessionId, {
           fingerprint,
+          reopened: latestMsg.priorSolution?.reopened,
           vision: decision.vision,
           carry,
           rawImageUrls,
@@ -1614,10 +1650,13 @@ export class QiyuWorkbenchRpa {
           askedSlot: decision.askedSlot,
           pendingTopics: decision.pendingTopics,
         });
+      } else if (submitted) {
+        this.deps.runtime.setSessionAiStage(sessionId, sessionTitle, 'error', '七鱼未确认发送结果，请人工核对，未自动重发');
       }
       return true;
     }
     this.pendingDraftMeta.delete(sessionId);
+    if (latestMsg.priorSolution?.reopened) this.deps.store.clearTask(sessionId);
     this.deps.orchestrator.recordExchange(
       sessionId,
       cleanText,
@@ -1660,13 +1699,15 @@ export class QiyuWorkbenchRpa {
     onSubmit?: () => void,
   ): Promise<boolean> {
     // 七鱼富文本编辑器需要浏览器真实的输入事件，仅修改 textContent 会出现有字却无法发送。
+    const preparingDraft = !forceSend && this.deps.runtime.getMode() === 'dry_run';
     if (expectedTurn && await this.readActiveSessionId(frame.page(), frame) !== sessionId) {
       throw Error('七鱼当前会话已切换，未填入草稿，请重新核对');
     }
     await inputLocator.click({timeout:3000});
+    if (await this.readActiveSessionId(frame.page(), frame) !== sessionId) throw Error('填写时会话已切换，未提交');
     await inputLocator.fill(text,{timeout:3000});
 
-    if (!forceSend && this.deps.runtime.getMode() === 'dry_run') {
+    if (preparingDraft || (!forceSend && this.deps.runtime.getMode() === 'dry_run')) {
       this.deps.runtime.addLog('info', `[演练模式] 已填入输入框并推送至控制台待确认发送`, sessionId);
       return false;
     }
@@ -2979,6 +3020,7 @@ export class QiyuWorkbenchRpa {
   }
 
   private forgetSidebarSession(sessionId: string) {
+    this.decisions.cancel(sessionId);
     for (const [key, entry] of this.sidebarRowSnapshots) {
       if (entry.sessionId === sessionId) {
         this.sidebarRowSnapshots.delete(key);
@@ -3014,6 +3056,8 @@ export class QiyuWorkbenchRpa {
           active === before && !row.isActive && active !== row.title)) continue;
         if (active !== before && await tail.evaluate(old => !!old && old.el.isConnected
           && old.el.getClientRects().length > 0 && old.el.innerHTML === old.html).catch(() => false)) continue;
+        if (active !== before && !chat.isDetached() && i < 10 &&
+            !await chat.locator('.msg-left,.msg-right').count()) continue;
         await page.waitForTimeout(300);
         if (await this.readActiveSessionId(page, chat) === active) return active;
       }
@@ -3078,8 +3122,13 @@ export class QiyuWorkbenchRpa {
       return { ok: false, error: '未找到对应会话记录' };
     }
 
-    for (let i = 0; i < 30 && this.processingLock; i += 1) {
-      await new Promise((r) => setTimeout(r, 200));
+    this.waitingForDraft++;
+    try {
+      for (let i = 0; i < 30 && this.processingLock; i += 1) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    } finally {
+      this.waitingForDraft--;
     }
     if (this.processingLock) {
       return { ok: false, error: '工作台正忙（正在处理当前消息），请 3 秒后重试' };
@@ -3089,8 +3138,11 @@ export class QiyuWorkbenchRpa {
     let textConfirmed=false;
     let imageCount=0;
     try {
-      const currentDraft = () => this.pendingDraftMeta.get(sessionId) === meta
-        && this.deps.runtime.getSessionDetail(sessionId)?.pendingDraft?.createdAt === createdAt;
+      const currentDraft = () => {
+        const current = this.deps.runtime.getSessionDetail(sessionId);
+        return this.pendingDraftMeta.get(sessionId) === meta && current?.pendingDraft?.createdAt === createdAt
+          && !['debouncing','vision','thinking'].includes(current?.aiStage ?? '');
+      };
       if (meta.submitted) return uncertain;
       const page = this.resolveWorkbenchPage();
       if (!page || isQiyuLoginUrl(page.url?.() ?? '')) return offline;
@@ -3159,6 +3211,7 @@ export class QiyuWorkbenchRpa {
         ? await this.sendImageFiles(chat.frame, sessionId, draft.replyImages, true)
         : 0;
 
+      if (meta.reopened) this.deps.store.clearTask(sessionId);
       this.deps.orchestrator.recordExchange(
         sessionId,
         draft.rawVisitorText ?? session.lastVisitorText ?? '',
@@ -3243,13 +3296,18 @@ export class QiyuWorkbenchRpa {
   }
 
   /** 只消费实际打开的行，保留这一轮中其他客户的未读和预览变化。 */
-  private async clickNextUnreadSession(page: Page, frame: Frame, noActiveChat = false) {
-    const scan = await this.scanSidebar(page, frame);
+  private async clickNextUnreadSession(page: Page, frame: Frame, noActiveChat = false,
+    initial?: Awaited<ReturnType<QiyuWorkbenchRpa['scanSidebar']>>, inspected = true) {
+    const scan = initial ?? await this.scanSidebar(page, frame);
     const {rows, activeHeaderCount} = scan;
-    this.deps.runtime.reconcileActiveQiyuSessions(activeHeaderCount, rows.map(row => row.title));
+    if (!initial) this.deps.runtime.reconcileActiveQiyuSessions(activeHeaderCount, rows.map(row => row.title));
     if (activeHeaderCount === rows.length) {
       const live = new Set(rows.map(row => row.key));
-      for (const key of this.sidebarRowSnapshots.keys()) if (!live.has(key)) this.sidebarRowSnapshots.delete(key);
+      for (const [key, previous] of this.sidebarRowSnapshots) {
+        if (live.has(key)) continue;
+        if (/^session-\d+$/.test(key)) this.decisions.cancel(previous.sessionId);
+        this.sidebarRowSnapshots.delete(key);
+      }
       for (const key of this.sidebarAttempts.keys()) if (!live.has(key)) this.sidebarAttempts.delete(key);
     }
     if (!rows.length) return false;
@@ -3267,7 +3325,12 @@ export class QiyuWorkbenchRpa {
     const pending = [];
     for (const row of rows) {
       if (row === current) {
-        this.sidebarRowSnapshots.set(row.key, {snapshot:row.snapshot, checkedAt:now, sessionId:activeId});
+        if (inspected) {
+          this.sidebarRowSnapshots.set(row.key, {snapshot:row.snapshot, checkedAt:now, sessionId:activeId});
+        } else {
+          this.sidebarRowSnapshots.delete(row.key);
+          this.sidebarAttempts.set(row.key, now);
+        }
         continue;
       }
       const prev = this.sidebarRowSnapshots.get(row.key);
@@ -3277,18 +3340,21 @@ export class QiyuWorkbenchRpa {
       const attempt = this.sidebarAttempts.get(row.key) ?? 0;
       if (attempt && now - attempt < 3000) continue;
       const changed = !prev || prev.snapshot !== row.snapshot;
-      const due = id && sessions.some(s => s.sessionId === id && s.aiStage === 'debouncing')
-        && this.debounce.isDue(id, this.deps.config.session.debounceMs, now);
+      const due = id && (this.decisions.needsVisit(id, now) ||
+        (sessions.some(s => s.sessionId === id && s.aiStage === 'debouncing')
+          && this.debounce.isDue(id, this.deps.config.session.debounceMs, now)));
       // 同文、同秒的连续图片也要兜底复查。常驻角标不能一直挤掉后面的客户。
       if (noActiveChat || changed || due || now - prev.checkedAt >= (row.hasUnread ? 8000 : 30000)) {
-        pending.push({row, attempt, priority:due ? 3 : row.hasUnread ? 2 : changed ? 1 : 0,
+        pending.push({row, attempt, priority:!prev || changed && row.hasUnread ? 3 : due ? 2 : changed ? 1 : 0,
           checkedAt:prev?.checkedAt ?? 0});
       }
     }
     pending.sort((a,b) => Number(!!a.attempt) - Number(!!b.attempt)
-      || b.priority - a.priority || a.checkedAt - b.checkedAt || a.attempt - b.attempt);
+      || b.priority - a.priority || a.checkedAt - b.checkedAt
+      || Number(b.row.hasUnread) - Number(a.row.hasUnread) || a.attempt - b.attempt);
     const target = pending[0]?.row;
-    if (!target) return false;
+    this.hasBacklog = pending.length > 1;
+    if (!target || this.waitingForDraft) return false;
     this.sidebarAttempts.set(target.key, now);
     const opened = await this.openSidebarRow(page, scan.frame, frame, target, target.sessionId);
     if (!opened) return false;
@@ -3460,21 +3526,42 @@ export class QiyuWorkbenchRpa {
       const count = await loc.count();
       if (count === 0) continue;
 
-      const items = await loc.evaluateAll((els, noticePattern: string) => {
+      const {items, prior, reopened, priorUpload} = await loc.evaluateAll((els, noticePattern: string) => {
         const sysNoticeRe = new RegExp(noticePattern);
+        const right = Array.from(document.querySelectorAll('.msg-right')).reverse();
+        // Read the staff block in the same snapshot as the visitor turn. A system
+        // notice can separate sessions, but is never an answer or a proposed step.
+        let lastStaff: Element | undefined;
         let lastStaffText: string | undefined;
-        const lastStaff = Array.from(document.querySelectorAll('.msg-right')).reverse().find((el) => {
+        let boundary: Element | undefined;
+        let precedingVisitor: Element | undefined;
+        const prior: string[] = [];
+        for (const el of right) {
           const bubble = (el.querySelector('.msg-bubble') ?? el).cloneNode(true) as HTMLElement;
           bubble.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
           const txt = (bubble.textContent || '').replace(/\s+/g, '');
-          if (txt ? sysNoticeRe.test(txt) : !bubble.querySelector('img')) return false;
-          lastStaffText = txt.slice(-200);
-          return true;
-        });
+          if (sysNoticeRe.test(txt)) {
+            if (/^(?:系统.*关闭|系统已自动结束会话|会话已结束|会话超时关闭|客服.*结束会话)/.test(txt)) {
+              if (lastStaff || boundary) break;
+              boundary ??= el;
+            }
+            continue;
+          }
+          if (!txt && !el.querySelector('img')) continue;
+          if (!lastStaff) {
+            lastStaff = el;
+            lastStaffText = txt.slice(-200);
+            precedingVisitor = [...els].reverse().find(v => v.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+          }
+          if (precedingVisitor && (el.compareDocumentPosition(precedingVisitor) & Node.DOCUMENT_POSITION_FOLLOWING)) break;
+          if (txt) prior.unshift(txt.slice(0, 400));
+          if (prior.length === 4) break;
+        }
         const selector = '[data-msg-id],[data-message-id],[data-msgid]';
         const staff = lastStaff?.closest<HTMLElement>(selector)?.dataset;
         const staffAnchor = staff?.msgId || staff?.messageId || staff?.msgid || lastStaffText;
-        return els
+        const anchor = boundary ?? lastStaff;
+        const items = els
           .map((el) => {
             const imgs = Array.from(el.querySelectorAll('img'))
               .filter((img) => {
@@ -3488,14 +3575,28 @@ export class QiyuWorkbenchRpa {
             const clone = el.cloneNode(true) as HTMLElement;
             clone.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
             const text = (clone.innerText || clone.textContent || '').trim();
-            const afterStaff = !lastStaff || Boolean(lastStaff.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+            const afterStaff = !anchor || Boolean(anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
             const item = el.closest<HTMLElement>(selector)?.dataset;
             const messageId = item?.msgId || item?.messageId || item?.msgid;
             return { text, imageUrls: imgs, afterStaff, messageId, staffAnchor };
           })
           .filter((item) => item.text.length > 0 || item.imageUrls.length > 0);
+        // 重新进入时，上一轮如果只回答频率，仅提取紧邻问题中的业务名用于确认。
+        // 不把上一会话的客户原文、身份或操作频率交给模型。
+        const priorUpload=!!boundary && !!precedingVisitor && !!lastStaff &&
+          /^(?:是的|好的|老师|[，,。])*(?:每|一)个?月(?:点|传|操作|上传)?一次(?:就可以了?|即可|就好|呢|哦|啦|[，,。！!~])*$/u.test(prior.join('')) &&
+          /盘存上传/.test(precedingVisitor.textContent??'') &&
+          !/不是|别的|另外|换个|不是说/.test(precedingVisitor.textContent??'');
+        return {items:boundary ? items.filter(item => item.afterStaff) : items, prior, reopened: Boolean(boundary), priorUpload};
       }, QIYU_SYSTEM_NOTICE_PATTERN);
-      if (items.length > 0) return items;
+      if (items.length > 0) {
+        const latest: VisitorBubble = items[items.length - 1];
+        if (latest.afterStaff && (prior.length || reopened)) {
+          const steps=solutionSteps(prior.join('\n'));
+          latest.priorSolution = {steps:!steps.length&&priorUpload?['盘存上传']:steps, reopened};
+        }
+        return items;
+      }
     }
     return [];
   }

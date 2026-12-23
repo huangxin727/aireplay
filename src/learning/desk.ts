@@ -1,7 +1,8 @@
 import {reviewResources,type ResourceSelection} from './resources.js';
 import {manualRoutes} from '../kb/manualRoutes.js';
 import {studyIndex} from './study.js';
-import {loadKnowledgeDirectory} from '../kb/loader.js';
+import {loadKnowledgeDirectory,loadReviewedCases,reviewedItem} from '../kb/loader.js';
+import {KnowledgeBaseRetriever} from '../kb/retriever.js';
 import {impact,fingerprint} from './impact.js';
 import Fastify from 'fastify';
 import {accepts,guideScope,readRules,resolveRule,ruleFile,signature as guideDigest} from './guideRules.js';
@@ -9,14 +10,18 @@ import {createHash,randomUUID} from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {atomicWrite,extract,renderReview,type Queue} from './queue.js';
-import {unsafe} from './cases.js';
+import {unsafe,validCase} from './cases.js';
+import {displaySolution,type dailyReview} from './dailyReview.js';
+import {canSearchIssue,dailyTriage,queues} from './dailyTriage.js';
+import {dailyLesson,practiceQuestion,safePracticeQuestion,practiceAlias,priorUploadCheck} from './dailyPractice.js';
+import {contextReview,type ContextReport} from '../evaluation/contextPairs.js';
 import {checkedPublish} from './checkedPublish.js';
 import {disabledCases,toggleBatch} from './caseBatches.js';
 
-type Form={issue:string;scope:string;steps:string;evidence:string;imageVerified:boolean};
-type Saved=Form&{status:'pending'|'reject'|'approved';revision:string;version:string;batch?:string};
-type Request=Form&{action:'save'|'reject'|'publish'|'disable';id:string;revision:string;version:string};
-export async function createDesk(kbDir:string,folder='drafts',input='sessions_data',autoStudy=false){
+type Form={issue:string;scope:string;steps:string;evidence:string;imageVerified:boolean;reviewNote?:string;retainPhrase?:boolean};
+type Saved=Form&{status:'pending'|'reject'|'approved'|'reviewed';revision:string;version:string;batch?:string};
+type Request=Form&{action:'save'|'reject'|'publish'|'disable'|'reviewed';id:string;revision:string;version:string};
+export async function createDesk(kbDir:string,folder='drafts',input='sessions_data',autoStudy=false,dailyOnly=false){
  const app=Fastify({bodyLimit:16000});
  const token=randomUUID(),dir=path.join(kbDir,'.reviewed-cases');
  const states=path.join(folder,'case-progress');
@@ -37,13 +42,21 @@ export async function createDesk(kbDir:string,folder='drafts',input='sessions_da
  };
  let index:ReturnType<typeof studyIndex>,docsVersion='',working='',completed=0,errors=0;
  let resources=reviewResources([]);
+ let formal:KnowledgeBaseRetriever|undefined;
  let queue:Queue,busy=false,signature='',warning='';
+ const dailyDir=path.join(folder,'daily-review');
+ let days:{date:string;scope:string;selected:number;count:number;stamp:string}[]=[];
+ const listFiles=(dir:string)=>fs.readdir(dir).catch(e=>{if(e.code==='ENOENT')return [] as string[];throw e});
+ async function stamp(date:string){
+  const stat=await fs.stat(path.join(dailyDir,date+'.json'));
+  return stat.size+'-'+stat.mtimeMs;
+ }
  async function organize(snapshot:Queue){
   working='正在整理纯文字会话';
   errors=0;
   try{
    for(const c of snapshot.cases){
-    if(c.images||c.unconfirmed)continue;
+    if(c.daily||c.images||c.unconfirmed)continue;
     try{
      if(await index.read(c))continue;
      await index.run(c);completed++;
@@ -55,19 +68,39 @@ export async function createDesk(kbDir:string,folder='drafts',input='sessions_da
   if(busy||working)return;
   busy=true;
   try{
-   const files=(await fs.readdir(input)).filter(n=>/^(message|session)_\d+\.json$/.test(n)).sort();
+   const files=dailyOnly?[]:(await listFiles(input)).filter(n=>/^(message|session)_\d+\.json$/.test(n)).sort();
+   const dates=(await listFiles(dailyDir)).filter(n=>/^\d{4}-\d\d-\d\d\.json$/.test(n))
+    .sort().reverse().slice(0,7).map(n=>n.slice(0,10));
+   const dailyStamps=await Promise.all(dates.map(async date=>({date,stamp:await stamp(date)})));
    const docs=(await fs.readdir(kbDir)).filter(f=>/\.(xlsx|docx)$/i.test(f)).sort();
    const kbStamp=await Promise.all(docs.map(async f=>[f,(await fs.stat(path.join(kbDir,f))).mtimeMs]));
-   const version=JSON.stringify(kbStamp)+JSON.stringify(await Promise.all(files.map(async name=>{
+   const version=JSON.stringify([kbStamp,dailyStamps])+JSON.stringify(await Promise.all(files.map(async name=>{
     const s=await fs.stat(path.join(input,name));return [name,s.size,s.mtimeMs];
    })));
    if(version!==signature){
-    const next=await extract(kbDir,folder,input);
+    if(dailyOnly&&!dates.length)throw Error('请先运行 npm run cases:daily 生成复盘清单');
+    const next=await extract(kbDir,folder,input,dates.length>0||!files.length,dailyOnly);
+    const reports=[];
+    for(const snapshot of dailyStamps){
+     const file=path.join(dailyDir,snapshot.date+'.json');
+     const batch:ReturnType<typeof dailyReview>&{scope:string}=JSON.parse(await fs.readFile(file,'utf8'));
+     if(batch.date!==snapshot.date||!batch.cases.length)throw Error('每日复盘数据无效');
+     reports.push({...snapshot,scope:batch.scope,selected:batch.selected,count:batch.cases.length});
+     for(const c of batch.cases){
+      if(c.daily?.date!==snapshot.date||!/^[0-9a-f]{16}$/.test(c.id)||typeof c.unconfirmed!=='boolean')
+       throw Error('每日复盘来源无效');
+      // 补入只读归档不应使之前的人工草稿失效。
+      const revision=createHash('sha256').update(JSON.stringify({...c,daily:{...c.daily,archive:undefined}})).digest('hex');
+      next.cases.push({...c,revision,priority:c.unconfirmed?3:c.images?2:1,trial:'',
+       hint:undefined,learning:undefined,reference:undefined,referenceSource:undefined});
+     }
+    }
     const items=await loadKnowledgeDirectory(kbDir);
+    formal=dates.length?new KnowledgeBaseRetriever(items.filter(i=>!i.correction&&!i.reviewedCase)):undefined;
     docsVersion=fingerprint(items);
     index=studyIndex(items,folder);
     resources=reviewResources(items);
-    queue=next;signature=version;
+    days=reports;queue=next;signature=version;
     if(autoStudy)void organize(next);
    }
    warning='';
@@ -89,12 +122,17 @@ export async function createDesk(kbDir:string,folder='drafts',input='sessions_da
  });
  manualRoutes(app,()=>resources.sections);
  app.get('/',async(_,reply)=>reply.redirect('/quality/cases'));
- app.get('/quality/cases',async(_,reply)=>{
+ app.get<{Querystring:{day?:string}}>('/quality/cases',async(req,reply)=>{
   const disabled=await disabledCases(dir);
   const published=new Set(await fs.readdir(dir).catch(e=>{if(e.code==='ENOENT')return [];throw e}));
   const snapshot=queue,media=resources;
+  const available=days;
+  const day=available.find(d=>d.date===req.query.day)??(snapshot.cases.some(c=>!c.daily)?undefined:available[0]);
+  const visible=snapshot.cases.filter(c=>c.daily?.date===day?.date);
+  const localIndex=formal;
   const rules=await readRules(kbDir);
-  const cases=await Promise.all(snapshot.cases.map(async c=>{
+  const cases=await Promise.all(visible.map(async source=>{
+   const c=source.daily?{...source,solution:displaySolution(source)}:source;
    const saved=await read(c.id);
    const locked=published.has(c.id+'.json');
    const study=c.unconfirmed?undefined:await index.read(c);
@@ -103,9 +141,31 @@ export async function createDesk(kbDir:string,folder='drafts',input='sessions_da
    const applied=resolveRule(media,rules,issue);
    const related=applied?{manual:applied.manual,videos:applied.videos,scope:applied.rule.scope}:media.match(issue,c.solution);
    const triage=applied?undefined:media.triage(issue,related,c.unconfirmed);
-   return {...c,study,related,triage,scope:c.unconfirmed?undefined:guideScope(issue),selection:await selection(c.id,c.revision),saved:current,
-    stage:locked?(disabled.has(c.id)?'disabled':'approved'):saved?.revision===c.revision&&saved.status==='reject'?'reject':'pending'};
+   const hit=c.daily&&canSearchIssue(c.issue)?localIndex?.search(c.issue,1,0.7)[0]?.item:undefined;
+   const practice=c.daily&&localIndex?practiceQuestion(c.issue,localIndex,media):undefined;
+   const lesson=practice?dailyLesson(c,practice):undefined;
+   const phrase=c.daily&&localIndex?practiceAlias(c.issue,localIndex,media):undefined;
+   const prior=priorUploadCheck(c);
+   const daily=c.daily?dailyTriage(c,!!hit||!!practice?.evidence):undefined;
+   if(daily&&practice){
+    daily.signals.push('原问回测 · '+practice.route);
+    if(lesson)daily.signals.push('有经验草稿');
+    if(prior)daily.signals.push('跨会话待确认');
+    if(phrase)daily.signals.push(current?.retainPhrase?'已保留口语候选':'口语待复核');
+   }
+   return {...c,daily,practice,lesson,phrase,prior,reference:hit?.question||c.reference,referenceSource:hit?.source||c.referenceSource,
+    study,related,triage,scope:c.unconfirmed?undefined:guideScope(issue),selection:await selection(c.id,c.revision),saved:current,
+    stage:locked?(disabled.has(c.id)?'disabled':'approved'):current?.status==='reject'?'reject':
+      c.daily&&current?.status==='reviewed'?'reviewed':'pending'};
   }));
+  if(day)cases.sort((a,b)=>a.daily!.rank-b.daily!.rank);
+  let benchmark;
+  if(day){
+   try{
+    const result:ContextReport=JSON.parse(await fs.readFile(path.join(folder,'context-pairs.json'),'utf8'));
+    if(result.rows?.length===4)benchmark=contextReview(result);
+   }catch{/* 可选报告缺失或损坏不阻塞复核 */}
+  }
   const reports=[];
   for(const name of ['impact-live','impact-preview']){
    try{
@@ -113,7 +173,7 @@ export async function createDesk(kbDir:string,folder='drafts',input='sessions_da
     reports.push({...r,stale:r.version!==docsVersion});
    }catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e}
   }
-  return reply.type('text/html; charset=utf-8').send(renderReview(await template(),{...snapshot,cases,guideRules:rules.filter(r=>r.enabled).map(r=>({...r,stale:r.digest!==guideDigest(media,r.keys)})),catalog:media.catalog,token,warning,reports,working,completed,errors}));
+  return reply.type('text/html; charset=utf-8').send(renderReview(await template(),{...snapshot,cases,days:available,day,queues,benchmark,guideRules:rules.filter(r=>r.enabled).map(r=>({...r,stale:r.digest!==guideDigest(media,r.keys)})),catalog:media.catalog,token,warning,reports,working,completed,errors}));
  });
  app.post<{Body:{action:string;id:string;revision:string;version:string;keys:string[];exclude:string;counter:string;preview:string;confirmed:boolean}}>('/guide-rules',async(req,reply)=>{
   if(busy)return reply.code(409).send({error:'正在更新，请稍后重试'});
@@ -198,13 +258,39 @@ export async function createDesk(kbDir:string,folder='drafts',input='sessions_da
   }catch{return reply.code(422).send({error:'对比失败，请检查本机模型、冻结样本及可用案例。'})}
   finally{working=''}
  });
+ app.post<{Body:{id:string;revision:string;question:string}}>('/daily-practice',async(req,reply)=>{
+  const v=req.body;
+  const c=queue.cases.find(x=>x.daily&&x.id===v?.id&&x.revision===v.revision);
+  if(!c||!formal||warning||busy)return reply.code(409).send({error:'复盘来源或资料已更新，请刷新重试'});
+  if(!safePracticeQuestion(v.question))return reply.code(400).send({error:'请使用 240 字以内的脱敏业务问题，移除隐私和占位符'});
+  const original=practiceQuestion(c.issue,formal,resources);
+  const trial=practiceQuestion(v.question,formal,resources);
+  const changed=original.route!==trial.route||original.workflow!==trial.workflow;
+  return {original,trial,changed,phrase:practiceAlias(v.question,formal,resources)};
+ });
+ // 仅在本机对比检索，原始客户措辞不发给模型，也不写入正式库。
+ app.post<{Body:Request}>('/daily-replay',async(req,reply)=>{
+  const v=req.body;
+  const c=queue.cases.find(x=>x.daily&&x.id===v?.id&&x.revision===v.revision);
+  if(!c||c.unconfirmed)return reply.code(409).send({error:'来源已变化或仅供复盘'});
+  const row={id:c.id,status:'approved',issue:v.issue,scope:v.scope,steps:v.steps,evidence:v.evidence};
+  if(!validCase(row))return reply.code(400).send({error:'请填写完整且无敏感信息的四项草稿'});
+  const items=await loadReviewedCases(kbDir);
+  const item=reviewedItem(row);
+  const before=new KnowledgeBaseRetriever(items.filter(i=>i.id!==item.id));
+  const after=new KnowledgeBaseRetriever([...items.filter(i=>i.id!==item.id),item]);
+  return {prior:!!before.searchCases(c.issue,0.7).length,
+    original:after.searchCases(c.issue,0.7)[0]?.item.id===item.id,
+    standard:after.searchCases(row.issue,0.7)[0]?.item.id===item.id};
+ });
  app.post<{Body:Request}>('/review',async(req,reply)=>{
   if(busy)return reply.code(409).send({error:'正在更新，请稍后重试'});
   busy=true;
   try{
    const v=req.body;
    const c=queue.cases.find(x=>x.id===v?.id);
-   if(!c||c.revision!==v.revision||!['save','reject','publish','disable'].includes(v.action))
+   if(!c||c.revision!==v.revision||!['save','reject','publish','disable','reviewed'].includes(v.action)||
+      (v.action==='reviewed'&&!c.daily))
     return reply.code(409).send({error:'来源已变化，请刷新后重新核对'});
    const saved=await read(c.id);
    if((saved?.revision===c.revision?saved.version:'')!==v.version)
@@ -219,10 +305,18 @@ export async function createDesk(kbDir:string,folder='drafts',input='sessions_da
    if(await fs.stat(file).then(()=>true,e=>{if(e.code==='ENOENT')return false;throw e}))
     throw Error('该案例已发布，请刷新查看最新状态');
    const {issue,scope,steps,evidence}=v;
+   if(c.daily&&v.reviewNote!==undefined&&(typeof v.reviewNote!=='string'||v.reviewNote.length>200||unsafe(v.reviewNote)))
+    throw Error('请移除跟进备注中的敏感信息，并控制在 200 字内');
+   if(c.daily&&['reviewed','publish'].includes(v.action)&&days.find(d=>d.date===c.daily?.date)?.stamp!==await stamp(c.daily.date))
+    throw Error('每日复盘已更新，请刷新后重新核对');
    if([issue,scope,steps,evidence].some(t=>typeof t!=='string'||t.length>400||unsafe(t)))throw Error('请检查敏感内容和字数');
+   if(v.retainPhrase&&(!c.daily||!formal||!practiceAlias(c.issue,formal)))
+    throw Error('当前问题没有可保留的口语候选，请重新核实');
    const row:Saved={issue,scope,steps,evidence,imageVerified:v.imageVerified===true,
-    revision:c.revision,version:randomUUID(),status:v.action==='reject'?'reject':'pending'};
-   let message='进度已保存';
+    retainPhrase:v.retainPhrase===true&&v.action!=='reject',
+    reviewNote:c.daily?v.reviewNote?.trim():undefined,
+    revision:c.revision,version:randomUUID(),status:v.action==='reviewed'?'reviewed':v.action==='reject'?'reject':'pending'};
+   let message=v.action==='reviewed'?'已移至「已复核」，未发布知识，未更改客户解决状态。':'进度已保存';
    if(v.action==='publish'){
     if(warning)throw Error(warning);
 

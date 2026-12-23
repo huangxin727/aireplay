@@ -3540,6 +3540,13 @@
         if (listEl) listEl.textContent = '';
         return;
       }
+      const detected = Number(statusData.qiyuSidebarDetected ?? sbTitles.length);
+      if (detected < sbCount) {
+        badge.className = 'tag warn';
+        badge.textContent = `七鱼会话中 ${sbCount} 条 · 侧栏仅识别 ${detected} 条，请核对未读消息`;
+        if (listEl) listEl.textContent = sbTitles.length ? '已识别：' + sbTitles.join('、') : '尚未识别会话行';
+        return;
+      }
       const hasGap = sbCount !== consoleActive;
       badge.className = hasGap ? 'tag warn' : 'tag green';
       badge.textContent = hasGap
