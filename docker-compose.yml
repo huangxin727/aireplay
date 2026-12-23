@@ -7,6 +7,9 @@ services:
     restart: unless-stopped
     env_file:
       - .env.cloud
+    # 历史审核台关闭时，仅按需启动每日清单视图，不加载原始历史会话。
+    environment:
+      ENABLE_DAILY_REVIEW: "${ENABLE_DAILY_REVIEW:-true}"
     # 针对 2核 2GiB（已占用约 46% 内存）的 ECS 做好资源硬隔离，避免拖垮宿主机原有服务
     shm_size: '256m'
     mem_limit: 950m

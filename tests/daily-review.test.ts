@@ -239,6 +239,8 @@ test('每日清单单独启动审核台，禁止未解决发布，复测原问�
  const data=JSON.parse(page.body.split('const data=')[1].split(', el=id=>')[0]);
  const [failed,ok]=data.cases;
  assert.equal(data.day.count,2);
+ const latest=await app.inject({url:'/quality/cases?day=latest',headers});
+ assert.equal(JSON.parse(latest.body.split('const data=')[1].split(', el=id=>')[0]).day.date,date);
  const post=(url:string,c:typeof ok,action='publish',extra={})=>app.inject({url,method:'POST',headers:{...headers,'x-review-token':data.token},
    payload:{id:c.id,version:'',revision:c.revision,action,issue,scope:'电脑端已找到对应的采购入库单',steps:'在采购入库单点击修改核对有效期保存',evidence:'采购入库操作手册修改章节',...extra}});
  assert.equal((await post('/review',failed)).statusCode,400);

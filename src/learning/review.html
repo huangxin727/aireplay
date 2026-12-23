@@ -176,6 +176,10 @@ el('summary').textContent+='　·　'+data.cases.filter(c=>c.priority===0&&(!c.s
 let outcome,signal,search,task='';
 const taskButtons=new Map();
 if(data.days?.length===0){
+ if(new URL(location.href).searchParams.get('day')==='latest'){
+  document.querySelector('h1').textContent='每日会话复盘';
+  el('summary').textContent='尚无每日复盘数据';
+ }
  make('strong',el('dailyTools'),'每日复盘');
  make('span',el('dailyTools'),'当前环境暂无复盘清单。管理员生成清单后，请稍等一分钟再刷新页面。');
 }
@@ -198,6 +202,7 @@ if(data.days?.length){
   const found=data.cases.filter(c=>c.daily.archive?.some(a=>a.found)).length;
   const archive=data.cases.some(c=>c.daily.archive)?'已匹配工作台归档 '+found+' 组，未匹配项需人工核对。':'未接入工作台归档，暂无法核实 RPA 抓取和发送情况。';
   el('summary').textContent=data.day.date+'　·　'+data.day.scope+' '+data.day.selected+' 条记录　·　'+data.cases.length+' 组对话　·　'+archive;
+  if(data.day.at)make('span',tools,'拉取时间（北京时间）'+new Date(data.day.at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}));
   for(const label of ['',...data.queues]){
    const b=make('button',el('queues'),label||'全部任务');
    taskButtons.set(label,{b,count:make('b',b)});

@@ -1,7 +1,7 @@
 import {fork,type ChildProcess} from 'node:child_process';
 
 // 审核台只监听本机，独立进程提取历史数据，不阻塞七鱼消息处理。
-export function caseDeskService(kbDir:string,port=Number(process.env.CASE_DESK_PORT||3015)){
+export function caseDeskService(kbDir:string,port=Number(process.env.CASE_DESK_PORT||3015),dailyOnly=false){
  const origin='http://127.0.0.1:'+port;
  const url=origin+'/quality/cases';
  let owned:ChildProcess|undefined,opening:Promise<string>|undefined,closed=false;
@@ -18,7 +18,7 @@ export function caseDeskService(kbDir:string,port=Number(process.env.CASE_DESK_P
   if(await ready())return url;
   if(closed||owned)throw Error('审核台暂时无响应');
   const source=import.meta.url.endsWith('.ts');
-  const child=fork(new URL(source?'./startDesk.ts':'./startDesk.js',import.meta.url),[],{
+  const child=fork(new URL(source?'./startDesk.ts':'./startDesk.js',import.meta.url),dailyOnly?['--daily-only']:[],{
    execArgv:source?['--import','tsx']:[],env:{...process.env,KB_DIR:kbDir,CASE_DESK_PORT:String(port)}
   });
   owned=child;

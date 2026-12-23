@@ -136,28 +136,29 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     reply.header('Cache-Control','no-store');
   });
   if(opts.localScreens)screenRoutes(app,runtime,opts.screenReviewDir);
-  const desk=caseDeskService(config.kb.dir);
+  const dailyOnly=!enableCaseDesk && process.env.ENABLE_DAILY_REVIEW==='true';
+  const desk=caseDeskService(config.kb.dir,undefined,dailyOnly);
   app.addHook('onClose',async()=>desk.close());
   if(opts.startDesk && enableCaseDesk)app.addHook('onListen',async()=>{
     void desk.ensure().then(url=>console.log('案例审核台已就绪',url))
       .catch(e=>console.warn('案例审核台未启动，点击入口可重试',e.message));
   });
-  app.get('/quality/desk',async(_,reply)=>{
-    if(!enableCaseDesk){
+  for(const route of ['/quality/desk','/quality/daily'])app.get(route,async(_,reply)=>{
+    const daily=route==='/quality/daily';
+    if(!enableCaseDesk && !(dailyOnly && daily)){
       return reply.code(503).type('text/html; charset=utf-8').send(
         '<h2>案例审核台未在此节点启用</h2><p>当前云端实例已通过 <code>ENABLE_CASE_DESK=false</code> 关闭独立审核台进程以节省内存。历史案例复核建议在本地执行，或将环境变量改为 <code>ENABLE_CASE_DESK=true</code> 后重启。</p><a href="/quality">返回质量与学习</a>');
     }
     try{
       const targetUrl = await desk.ensure();
-      if(allowRemote) return reply.redirect('/desk/quality/cases');
-      return reply.redirect(targetUrl);
+      return reply.redirect((allowRemote?'/desk/quality/cases':targetUrl)+(daily?'?day=latest':''));
     }catch{
       return reply.code(503).type('text/html; charset=utf-8').send(
-        '<h2>案例审核台暂时无法启动</h2><p>请检查审核台端口、七鱼历史导出和知识库。控制台其他功能可继续使用。</p><a href="/quality/desk">重新启动审核台</a>　<a href="/quality">返回质量与学习</a>');
+        '<h2>案例审核台暂时无法启动</h2><p>请检查审核台端口、七鱼历史导出和知识库。控制台其他功能可继续使用。</p><a href="'+route+'">重新启动审核台</a>　<a href="/quality">返回质量与学习</a>');
     }
   });
   app.all('/desk/*',async(req,reply)=>{
-    if(!enableCaseDesk){
+    if(!enableCaseDesk && !dailyOnly){
       return reply.code(503).send({error:'案例审核台未在此节点启用'});
     }
     let deskOrigin: string;

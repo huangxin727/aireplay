@@ -45,7 +45,7 @@ export async function createDesk(kbDir:string,folder='drafts',input='sessions_da
  let formal:KnowledgeBaseRetriever|undefined;
  let queue:Queue,busy=false,signature='',warning='';
  const dailyDir=path.join(folder,'daily-review');
- let days:{date:string;scope:string;selected:number;count:number;stamp:string}[]=[];
+ let days:{date:string;scope:string;selected:number;count:number;stamp:string;at?:number}[]=[];
  const listFiles=(dir:string)=>fs.readdir(dir).catch(e=>{if(e.code==='ENOENT')return [] as string[];throw e});
  async function stamp(date:string){
   const stat=await fs.stat(path.join(dailyDir,date+'.json'));
@@ -78,14 +78,13 @@ export async function createDesk(kbDir:string,folder='drafts',input='sessions_da
     const s=await fs.stat(path.join(input,name));return [name,s.size,s.mtimeMs];
    })));
    if(version!==signature){
-    if(dailyOnly&&!dates.length)throw Error('请先运行 npm run cases:daily 生成复盘清单');
     const next=await extract(kbDir,folder,input,dates.length>0||!files.length,dailyOnly);
     const reports=[];
     for(const snapshot of dailyStamps){
      const file=path.join(dailyDir,snapshot.date+'.json');
-     const batch:ReturnType<typeof dailyReview>&{scope:string}=JSON.parse(await fs.readFile(file,'utf8'));
+     const batch:ReturnType<typeof dailyReview>&{scope:string;at?:number}=JSON.parse(await fs.readFile(file,'utf8'));
      if(batch.date!==snapshot.date||!batch.cases.length)throw Error('每日复盘数据无效');
-     reports.push({...snapshot,scope:batch.scope,selected:batch.selected,count:batch.cases.length});
+     reports.push({...snapshot,scope:batch.scope,at:batch.at,selected:batch.selected,count:batch.cases.length});
      for(const c of batch.cases){
       if(c.daily?.date!==snapshot.date||!/^[0-9a-f]{16}$/.test(c.id)||typeof c.unconfirmed!=='boolean')
        throw Error('每日复盘来源无效');
@@ -127,8 +126,9 @@ export async function createDesk(kbDir:string,folder='drafts',input='sessions_da
   const published=new Set(await fs.readdir(dir).catch(e=>{if(e.code==='ENOENT')return [];throw e}));
   const snapshot=queue,media=resources;
   const available=days;
-  const day=available.find(d=>d.date===req.query.day)??(snapshot.cases.some(c=>!c.daily)?undefined:available[0]);
-  const visible=snapshot.cases.filter(c=>c.daily?.date===day?.date);
+  const latest=req.query.day==='latest';
+  const day=latest?available[0]:available.find(d=>d.date===req.query.day)??(snapshot.cases.some(c=>!c.daily)?undefined:available[0]);
+  const visible=latest&&!day?[]:snapshot.cases.filter(c=>c.daily?.date===day?.date);
   const localIndex=formal;
   const rules=await readRules(kbDir);
   const cases=await Promise.all(visible.map(async source=>{

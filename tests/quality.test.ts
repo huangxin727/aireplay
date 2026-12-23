@@ -53,6 +53,7 @@ test('案例审核台入口拒绝跳转到占用端口的其他服务，恢复�
   const response=await get('/quality/desk');
   assert.equal(response.statusCode,302);
   assert.equal(response.headers.location,origin+'/quality/cases');
+  assert.equal((await get('/quality/daily')).headers.location,origin+'/quality/cases?day=latest');
 });
 
 test('回放复核隐藏已启用的同题纠正，停用后恢复，保留其他问法和会话记录',()=>{

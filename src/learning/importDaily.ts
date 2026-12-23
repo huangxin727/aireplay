@@ -12,7 +12,7 @@ async function run(){
   const {values:v}=parseArgs({options:{
     date:{type:'string'},today:{type:'boolean'},staff:{type:'string'},all:{type:'boolean'},watch:{type:'boolean'},
     input:{type:'string'},out:{type:'string'},'dry-run':{type:'boolean'},'from-session':{type:'string'},
-    archive:{type:'string'},
+    archive:{type:'string'},'optional-archive':{type:'boolean'},
   }});
   if(v.date&&v.today||[v.all,v.staff,v['from-session']].filter(Boolean).length>1)throw Error('日期或坐席选项重复');
   let staff=v.all?undefined:(v.staff??process.env.QIYU_AI_STAFF_ID)?.trim();
@@ -54,7 +54,10 @@ async function run(){
     let archive;
     if(archiveFile){
       try{archive=readArchive(archiveFile,data,start,Math.min(now+1,start+dayMs),staff)}
-      catch{throw Error('无法只读核对 RPA 归档，请检查数据库路径、格式和 Node 版本。原清单未修改')}
+      catch{
+        if(!v['optional-archive'])throw Error('无法只读核对 RPA 归档，请检查数据库路径、格式和 Node 版本。原清单未修改');
+        console.warn('工作台归档暂不可读，本次仅使用七鱼导出');
+      }
     }
     const report=dailyReview(data,date,staff,archive);
     if(!report.cases.length)throw Error('没有可复盘的记录，保留原清单');

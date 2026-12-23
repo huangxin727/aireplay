@@ -1,0 +1,62 @@
+name: Qiyu daily review on ECS
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: '全组每日复盘。install 安装定时器并补拉今天，status 只核验'
+        type: choice
+        required: true
+        default: status
+        options: [status, install, today, yesterday]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-ecs-production
+  cancel-in-progress: false
+
+jobs:
+  review:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test daily review deployment
+        run: python3 -B -m unittest discover -s tests -p 'test_daily_review.py' -v
+      - name: Manage daily review without sending a WeCom report
+        env:
+          ACTION: ${{ inputs.action }}
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_USER: ${{ secrets.ECS_USER || 'root' }}
+          ECS_PORT: ${{ secrets.ECS_PORT || '22' }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          ECS_PASSWORD: ${{ secrets.ECS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${ECS_HOST:?Missing ECS_HOST}"
+          # Pin the public host key already trusted by the deployment machine.
+          printf '%s\n' 'report-ecs ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC25c3x+YG7C3vW/1x3iKEHi+8WW23vCOFjNSxM3FGG4' > "$RUNNER_TEMP/report_hosts"
+          cmd=(ssh -o HostKeyAlias=report-ecs -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/report_hosts" -p "$ECS_PORT" -o ConnectTimeout=15)
+          if [[ -n "$ECS_SSH_KEY" ]]; then
+            printf '%s\n' "$ECS_SSH_KEY" > "$RUNNER_TEMP/report_key"
+            cmd+=(-o BatchMode=yes -o IdentitiesOnly=yes -i "$RUNNER_TEMP/report_key")
+          else
+            : "${ECS_PASSWORD:?Missing ECS credentials}"
+            command -v sshpass >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq sshpass)
+            export SSHPASS="$ECS_PASSWORD"
+            cmd=(sshpass -e "${cmd[@]}")
+          fi
+          unset ECS_SSH_KEY ECS_PASSWORD
+          case "$ACTION" in install|today|yesterday|status) ;; *) exit 2 ;; esac
+          "${cmd[@]}" "$ECS_USER@$ECS_HOST" "action=$ACTION;"'set -eu
+            umask 077
+            script=$(mktemp)
+            trap "rm -f -- $script" EXIT
+            cat > "$script"
+            python3 -I -B "$script" "$action"' < deploy/daily_review.py
