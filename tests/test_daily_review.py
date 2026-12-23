@@ -27,6 +27,10 @@ class ReviewTest(unittest.TestCase):
         p.write_text('QIYU_APP_KEY=fake-key\n')
         with self.assertRaises(RuntimeError):
             review.credentials([p])
+        config = lambda: dict(appKey='fake-key', appSecret='fake-secret', webhook='excluded')
+        self.assertEqual(review.credentials([p], config), self.keys)
+        p.write_text('QIYU_APP_KEY=env-key\nQIYU_APP_SECRET=env-secret\n')
+        self.assertEqual(review.credentials([p], lambda: self.fail('must prefer env'))['QIYU_APP_KEY'], 'env-key')
 
     def test_install_is_idempotent_and_isolated(self):
         with patch.object(review, 'ENTRY', self.root/'script.py'), patch.object(review, 'UNITS', self.root), \

@@ -3,12 +3,14 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BEIJING = timezone(timedelta(hours=8))
 ROOT = Path('/opt/crm-aireqlay')
+REPORT = Path('/opt/spectrum-daily-report')
 ENTRY = ROOT / 'deploy/daily_review.py'
 UNITS = Path('/etc/systemd/system')
 NAME = 'guangpu-daily-review'
@@ -39,7 +41,7 @@ WantedBy=timers.target
 """
 
 
-def credentials(paths):
+def credentials(paths, report_config=None):
     for path in paths:
         if not path.is_file():
             continue
@@ -50,7 +52,29 @@ def credentials(paths):
                 values[key.strip()] = val.strip().strip("'\"")
         if all(values.get(k) for k in KEYS):
             return values
+    if report_config:
+        config = report_config()
+        values = {key: str(config.get(name) or '').strip()
+                  for key, name in zip(KEYS, ('appKey', 'appSecret'))}
+        if all(values.values()):
+            return values
     raise RuntimeError('Missing Qiyu export credentials on ECS')
+
+
+def installed_config():
+    # 与云端日报的导出客户端共用配置，不运行日报入口，不读取或复制企微 Webhook。
+    venv = REPORT / '.venv'
+    if Path(sys.prefix).resolve() != venv.resolve():
+        python = str(venv / 'bin/python')
+        if Path(sys.executable) == Path(python):
+            raise RuntimeError('Report virtual environment is unavailable')
+        os.execv(python, [python, '-I', '-B', str(Path(__file__).resolve()), *sys.argv[1:]])
+    sys.path.insert(0, str(REPORT))
+    try:
+        from auto_refund_risk import CONFIG
+    except Exception:
+        raise RuntimeError('Could not load the installed Qiyu client configuration') from None
+    return CONFIG
 
 
 def replace(path, content, mode):
@@ -163,9 +187,9 @@ def main():
         schedule_status()
         verify()
         return
+    keys = credentials([REPORT / '.env', ROOT / '.env.cloud'], installed_config)
     with (ROOT / 'drafts/.daily-review.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        keys = credentials([Path('/opt/spectrum-daily-report/.env'), ROOT / '.env.cloud'])
         if action == 'install':
             install()
             schedule_status()
