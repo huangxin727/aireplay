@@ -1320,3 +1320,79 @@ test('新客户开通对接服务直接发送七鱼常用语「新群1」，排�
     assert.equal(isNewCustomerOnboardingServiceRequest(excluded),false,`不应误触新群1: ${excluded}`);
   }
 });
+
+test('客户直接只发图片无文字且无报错时，自然追问遇到什么问题，不再突兀索要文字和截图', async () => {
+  const config = loadConfig();
+  config.ai.mode = 'echo';
+  config.kb.enabled = false;
+  config.vision.enabled = true;
+
+  let currentVision: VisionAnalysis = {
+    module: '库存信息',
+    page: '库存信息',
+    terminal: '电脑',
+    issueType: 'need_more_info',
+    errorText: '',
+    summary: '客户从采购订单列表切换至库存信息页面查看药品详情，界面显示正常无报错',
+    reason: '未说明具体疑问',
+  };
+
+  const bot = new ReplyOrchestrator({
+    config,
+    store: new InMemorySessionStore(),
+    replyGenerator: { async generateReply() { return '[NEED_HANDOFF]'; } },
+    visionAnalyzer: { async analyze() { return currentVision; } },
+  });
+
+  // 1. 识别到【库存信息】且 issueType=need_more_info，无文字无报错
+  const r1 = await bot.decide({
+    sessionId: 'img-only-1',
+    uid: 'u',
+    userText: '',
+    images: ['data:image/png;base64,AAAA'],
+  });
+  assert.equal(r1.action, 'reply');
+  assert.equal(r1.source, 'clarify');
+  assert.match(r1.replyText, /库存信息/);
+  assert.match(r1.replyText, /什么问题/);
+  assert.doesNotMatch(r1.replyText, /补发|发张.*截图|完整页面|提示文字/);
+
+  // 2. 连发 2 张图无 difference 且无文字（user_operation）
+  currentVision = { ...currentVision, issueType: 'user_operation', difference: '' };
+  const r2 = await bot.decide({
+    sessionId: 'img-only-2',
+    uid: 'u',
+    userText: '',
+    images: ['data:image/png;base64,AAAA', 'data:image/png;base64,BBBB'],
+  });
+  assert.equal(r2.action, 'reply');
+  assert.equal(r2.source, 'clarify');
+  assert.match(r2.replyText, /库存信息/);
+  assert.match(r2.replyText, /什么问题/);
+  assert.doesNotMatch(r2.replyText, /补发|发张.*截图|完整页面|提示文字/);
+
+  // 3. 页面未知且无文字
+  currentVision = { ...currentVision, page: '未知', module: '未知', issueType: 'need_more_info', summary: '电脑桌面照片' };
+  const r3 = await bot.decide({
+    sessionId: 'img-only-3',
+    uid: 'u',
+    userText: '',
+    images: ['data:image/png;base64,AAAA'],
+  });
+  assert.equal(r3.action, 'reply');
+  assert.equal(r3.source, 'clarify');
+  assert.match(r3.replyText, /什么问题/);
+  assert.doesNotMatch(r3.replyText, /补发|发张.*截图|完整页面|提示文字/);
+
+  // 4. 直接发了 3 张图片无文字，也直接自然询问遇到什么问题，不突兀要求重选截图
+  const r4 = await bot.decide({
+    sessionId: 'img-only-4',
+    uid: 'u',
+    userText: '',
+    images: ['a', 'b', 'c'],
+  });
+  assert.equal(r4.action, 'reply');
+  assert.equal(r4.source, 'clarify');
+  assert.match(r4.replyText, /什么问题/);
+  assert.doesNotMatch(r4.replyText, /挑选.*截图|补发/);
+});

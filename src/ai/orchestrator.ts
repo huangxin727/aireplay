@@ -773,7 +773,9 @@ export class ReplyOrchestrator {
     }
     let unavailable: string | undefined;
     if (Math.max(input.expectedImages ?? 0, images?.length ?? 0) > 2) {
-      unavailable = '老师您好，图片稍微有点多，麻烦挑选最关键的一到两张完整截图发我，再简单说下您想解决的问题，我马上帮您看~';
+      unavailable = !input.userText.trim()
+        ? '老师您好，收到您发的图片啦~ 请问您这边遇到什么问题了呢？方便简单说一下情况，我马上帮您看~'
+        : '老师您好，图片稍微有点多，麻烦挑选最关键的一到两张完整截图发我，我马上帮您看~';
     } else if (input.expectedImages && input.expectedImages !== (images?.length ?? 0)) {
       unavailable = '老师不好意思，刚才图片这边没能完整加载出来，方便用文字说一下当前页面和报错提示，或者重新发一张完整的报错截图吗？';
     } else if (hasImages && (!config.vision.enabled || !visionAnalyzer)) {

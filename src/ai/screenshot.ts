@@ -3,6 +3,13 @@ import { isVagueUserQuery } from '../kb/synonyms.js';
 
 export const requestDetail = '老师您好，麻烦发一下您想完成的操作和提示文字，或者直接补发一张清晰的完整页面/报错截图，我马上帮您看~';
 
+export function buildImageOnlyClarification(knownPage: string): string {
+  if (knownPage) {
+    return `老师您好，收到您发的图片啦~ 看到您当前在【${knownPage}】页面，请问您这边遇到什么问题了呢？`;
+  }
+  return '老师您好，收到您发的图片啦~ 请问您这边遇到什么问题了呢？方便简单说一下情况，我马上帮您看~';
+}
+
 export function buildContextualScreenshotFallback(knownPage: string, text: string): string {
   const clean = text.replace(/\s+/g, ' ').trim().replace(/[？?。！!]+$/, '');
   if (knownPage && clean && clean.length <= 24) {
@@ -10,6 +17,9 @@ export function buildContextualScreenshotFallback(knownPage: string, text: strin
   }
   if (knownPage) {
     return `老师您好，看到您在【${knownPage}】页面啦，方便具体说一下这一步想实现什么效果，或者遇到了什么提示吗？`;
+  }
+  if (!clean) {
+    return buildImageOnlyClarification('');
   }
   return requestDetail;
 }
@@ -34,8 +44,17 @@ export function interpretScreenshot(text: string, vision: VisionAnalysis, count:
   if (vision.conflict || differentTask || differentTerminal) {
     return {conflict:true,question:'老师您好，看截图和描述好像不太对应同一个操作，麻烦确认一下您现在要处理的是哪个页面、哪个终端上的问题呀？',routingText:text};
   }
+  const trimmedText = text.trim();
   if (issueType==='unknown' || issueType==='need_more_info') {
-    if (knownPage && text.trim()) {
+    if (!trimmedText) {
+      return {
+        question: buildImageOnlyClarification(knownPage),
+        routingText: knownPage,
+        unclear: true,
+        needsIntentClarify: false,
+      };
+    }
+    if (knownPage) {
       return {
         question: buildContextualScreenshotFallback(knownPage, text),
         routingText: [text, knownPage].filter(Boolean).join(' '),
@@ -45,11 +64,17 @@ export function interpretScreenshot(text: string, vision: VisionAnalysis, count:
     }
     return {
       ...unclear(),
-      needsIntentClarify: Boolean(text.trim() && !/^(这个|这里|这|咋回事|怎么回事|怎么办)[呢呀啊?？!！]*$/.test(text.trim())),
+      needsIntentClarify: Boolean(!/^(这个|这里|这|咋回事|怎么回事|怎么办)[呢呀啊?？!！]*$/.test(trimmedText)),
     };
   }
-  if (count>1 && !vision.difference && !text.trim()) return unclear();
-  const trimmedText = text.trim();
+  if (count>1 && !vision.difference && !trimmedText) {
+    return {
+      question: buildImageOnlyClarification(knownPage),
+      routingText: knownPage,
+      unclear: true,
+      needsIntentClarify: false,
+    };
+  }
   const deicticShort =
     !errorText &&
     trimmedText.length > 0 &&
@@ -66,13 +91,24 @@ export function interpretScreenshot(text: string, vision: VisionAnalysis, count:
     deicticShort ||
     /^(这个|这里|这|咋回事|怎么回事|怎么办)[呢呀啊?？!！]*$/.test(trimmedText);
   if (vague && !errorText) {
+    if (!trimmedText) {
+      return {
+        question: buildImageOnlyClarification(knownPage),
+        routingText: knownPage,
+        needsIntentClarify: false,
+      };
+    }
     return {
       question: buildContextualScreenshotFallback(knownPage, text),
       routingText: [text, knownPage].filter(Boolean).join(' '),
       needsIntentClarify: Boolean(knownPage || trimmedText),
     };
   }
-  if (!knownPage && !errorText && !vision.summary) return unclear();
+  if (!knownPage && !errorText && !vision.summary) {
+    return !trimmedText
+      ? { question: buildImageOnlyClarification(''), routingText: '', unclear: true, needsIntentClarify: false }
+      : unclear();
+  }
   // 规则只接收受限页面、当前终端和可识别的界面词。摘要和模型推理不能作为操作事实。
   const terms: string[] = (errorText+' '+(focus??'')).match(/追溯码|条形码|不合规|不存在|有效期|生产日期|进价|发货单|找不到|纸张|医嘱|调配人员|审核人员|验收记录|不显示|没有|修改|灰色|已审核|未审核|草稿|盘点|报损|退费|退药|挂单|处方|小票|打印|驱动|蓝牙|模板|权限|登录|密码|对码|编码|发药|入库|出库|建档|规格|厂家/g) ?? [];
   // 库存信息是医保对码弹窗的上级页面。仅在报错含规格或厂家线索时补充检索词。
