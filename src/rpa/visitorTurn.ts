@@ -43,13 +43,30 @@ export function visitorTurn(messages: VisitorBubble[]) {
   return { text, imageUrls, fingerprint };
 }
 
+export function computeEffectiveDebounceMs(
+  baseMs: number,
+  turn: { text: string; imageUrls: string[] },
+): number {
+  if (baseMs <= 0) return 0;
+  const trimmed = turn.text.trim();
+  // 客户只发图片还没打字时，大概率紧接着会补发第 2 张图或文字说明，默认至少等 6 秒合并
+  if (!trimmed && turn.imageUrls.length > 0) {
+    return Math.max(baseMs, 6000);
+  }
+  // 极短开场白（如“老师”“您好”“在吗”“请问”）后面通常会紧跟正文问题，适当延长合并窗口
+  if (trimmed.length <= 6 && !/[？?]/.test(trimmed) && turn.imageUrls.length === 0) {
+    return Math.max(baseMs, 5000);
+  }
+  return baseMs;
+}
+
 export class TurnDebounce {
-  private readonly pending = new Map<string, { fingerprint: string; since: number }>();
+  private readonly pending = new Map<string, { fingerprint: string; since: number; delay: number }>();
   ready(session: string, fingerprint: string, delay: number, now = Date.now()) {
     if (delay <= 0) return true;
     const prev = this.pending.get(session);
     if (!prev || prev.fingerprint !== fingerprint) {
-      this.pending.set(session, { fingerprint, since: now });
+      this.pending.set(session, { fingerprint, since: now, delay });
       if (this.pending.size > 200) {
         for (const [k, v] of this.pending.entries()) {
           if (now - v.since > 10 * 60_000) this.pending.delete(k);
@@ -57,14 +74,29 @@ export class TurnDebounce {
       }
       return false;
     }
-    return now - prev.since >= delay;
+    prev.delay = delay;
+    if (now - prev.since >= delay) {
+      this.pending.delete(session);
+      return true;
+    }
+    return false;
   }
   clear(session: string) {
     this.pending.delete(session);
   }
   isDue(session: string, delay: number, now = Date.now()) {
     const pending = this.pending.get(session);
-    return !!pending && now - pending.since >= delay;
+    if (!pending) return false;
+    if (delay <= 0) return true;
+    return now - pending.since >= (pending.delay || delay);
+  }
+  hasPending(now = Date.now()) {
+    for (const [k, v] of this.pending.entries()) {
+      if (now - v.since > 60_000) {
+        this.pending.delete(k);
+      }
+    }
+    return this.pending.size > 0;
   }
 }
 

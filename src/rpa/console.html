@@ -1426,8 +1426,8 @@
                 <small>推荐 qwen3.7-plus（界面弹窗专长）或 qwen4-max / qwen3.8-flash</small>
               </div>
               <div class="field">
-                <label for="cfgDebounceMs">消息合并防抖（毫秒）</label>
-                <input id="cfgDebounceMs" type="number" min="0" max="10000" step="100" />
+                <label for="cfgDebounceMs">消息合并防抖（毫秒，纯发图自动延长至至少 6000ms）</label>
+                <input id="cfgDebounceMs" type="number" min="0" max="15000" step="100" />
                 <small>向量检索：<span id="cfgEmbedModelText">bge-m3</span></small>
               </div>
             </div>
@@ -1774,7 +1774,9 @@
     let draftLoginBlocked = false;
     function draftBlockReason(s) {
       if (draftLoginBlocked) return '请先登录七鱼';
-      return ['debouncing','vision','thinking'].includes(s?.aiStage) ? '等待新草稿' : '';
+      if (s?.aiStage === 'debouncing') return '合并新消息中…';
+      if (s?.aiStage === 'vision' || s?.aiStage === 'thinking') return '新草稿生成中…';
+      return '';
     }
     function draftFeedback(s) {
       const error=s.pendingDraft?.sendError;
@@ -1822,11 +1824,13 @@
         : '';
       const busy = sendingDraftSid === s.sessionId;
       const taId = `draftInput_${scope}_${s.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+      const refreshingDraft = ['debouncing','vision','thinking'].includes(s?.aiStage);
       return `<div class="draft-card">
         <div class="draft-head">
           <span>待审核草稿（演练模式 · 来源: ${esc(d.source || '-')}）</span>
           ${imgNote}
         </div>
+        ${refreshingDraft ? `<div style="margin:6px 0 8px;padding:6px 10px;border-radius:6px;background:#fff7e6;border:1px solid #ffd591;color:#ad6800;font-size:12px;">客户刚补充了新消息/图片，正在合并全部内容重新生成最新草稿（${esc(s.aiStageDetail || '请稍候几秒')}），新草稿就绪后将自动替换当前内容。</div>` : ''}
         ${old && old.createdAt !== d.createdAt ? '<details><summary>原草稿已过期，查看之前的编辑</summary><pre>'+esc(old.value)+'</pre></details>' : ''}
         <textarea id="${taId}" class="draft-textarea" oninput="onDraftInput('${esc(s.sessionId)}', this.value, ${d.createdAt})" placeholder="可直接微调回复内容后点击确认发送...">${esc(val)}</textarea>
         <div class="draft-foot">

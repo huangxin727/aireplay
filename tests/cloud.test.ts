@@ -14,7 +14,8 @@ import {
 import { FileBackedSessionStore, InMemorySessionStore } from '../src/store/memoryStore.js';
 import { startConsoleServer, verifyBasicAuth } from '../src/rpa/consoleServer.js';
 import { RpaRuntimeController } from '../src/rpa/runtimeState.js';
-import { TurnDebounce, visitorTurn } from '../src/rpa/visitorTurn.js';
+import { computeEffectiveDebounceMs, TurnDebounce, visitorTurn } from '../src/rpa/visitorTurn.js';
+import { SessionDecisions } from '../src/rpa/sessionDecisions.js';
 import {
   QIYU_SYSTEM_NOTICE_PATTERN,
   isChatContentImageCandidate,
@@ -1644,4 +1645,41 @@ test('聊天图片过滤排除头像企微角标(高清小图)、表情与 SVG �
     }),
     true,
   );
+});
+
+test('智能连发防抖延长纯发图与短开场白合并窗口，且 SessionDecisions/TurnDebounce 准确报告活跃状态', async () => {
+  assert.equal(computeEffectiveDebounceMs(0, { text: '', imageUrls: ['img1'] }), 0);
+  assert.equal(computeEffectiveDebounceMs(4000, { text: '', imageUrls: ['img1'] }), 6000);
+  assert.equal(computeEffectiveDebounceMs(2500, { text: '老师在吗', imageUrls: [] }), 5000);
+  assert.equal(computeEffectiveDebounceMs(4000, { text: '请问采购入库单数量填错了怎么修改？', imageUrls: [] }), 4000);
+  assert.equal(computeEffectiveDebounceMs(4000, { text: '这个怎么改', imageUrls: ['img1'] }), 4000);
+
+  const debounce = new TurnDebounce();
+  const t0 = 2_000_000;
+  assert.equal(debounce.hasPending(t0), false);
+  // 纯发图按 6000ms 合并
+  assert.equal(debounce.ready('s-img', 'fp-1', 6000, t0), false);
+  assert.equal(debounce.hasPending(t0 + 1000), true);
+  assert.equal(debounce.isDue('s-img', 4000, t0 + 4500), false);
+  assert.equal(debounce.isDue('s-img', 4000, t0 + 6100), true);
+  assert.equal(debounce.isDue('s-img', 0, t0 + 1000), true);
+  assert.equal(debounce.ready('s-img', 'fp-1', 6000, t0 + 6100), true);
+  assert.equal(debounce.hasPending(t0 + 6100), false);
+
+  const decisions = new SessionDecisions();
+  assert.equal(decisions.hasActive(), false);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  await decisions.prepare('s-img', 'dry_run:fp-1', async () => {
+    await gate;
+    return { action: 'reply', source: 'clarify', replyText: 'ok', hits: [] };
+  });
+  assert.equal(decisions.hasActive(), true);
+  release();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(decisions.hasActive(), true);
+  decisions.cancel('s-img');
+  assert.equal(decisions.hasActive(), false);
 });

@@ -288,7 +288,7 @@ export function loadConfig(): AppConfig {
       alertCooldownMs: parseIntSafe(env('ALERT_COOLDOWN_MS'), 10 * 60 * 1000),
     },
     session: {
-      debounceMs: parseIntSafe(env('DEBOUNCE_MS'), 2500),
+      debounceMs: parseIntSafe(env('DEBOUNCE_MS'), 4000),
       maxHistoryMessages: parseIntSafe(env('MAX_HISTORY_MESSAGES'), 12),
       handoffReplyText: migrateLegacyDefaultReply(
         env('HANDOFF_REPLY_TEXT'),

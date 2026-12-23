@@ -37,6 +37,16 @@ export class SessionDecisions {
       && (!item.failureShown || now >= (item.retryAt ?? Infinity)));
   }
 
+  hasActive(now = Date.now()) {
+    for (const id of [...this.items.keys()]) {
+      const item = this.get(id, now);
+      if (!item) continue;
+      if (item.state === 'queued' || item.state === 'running' || item.state === 'ready') return true;
+      if (item.state === 'failed' && (!item.failureShown || now >= (item.retryAt ?? Infinity))) return true;
+    }
+    return false;
+  }
+
   async prepare(id: string, turn: string, run: PendingDecision['run']) {
     const existing = this.get(id);
     if (existing?.turn === turn && !(existing.state === 'failed' && existing.retryAt && Date.now() >= existing.retryAt)) return existing;

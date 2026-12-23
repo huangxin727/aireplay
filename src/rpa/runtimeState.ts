@@ -2029,7 +2029,7 @@ export class RpaRuntimeController {
     if (patch.session) {
       if (patch.session.debounceMs !== undefined) {
         const v = Math.round(Number(patch.session.debounceMs));
-        if (!Number.isFinite(v) || v < 0 || v > 10000) throw new Error('防抖合并窗口需在 0~10000 ms 之间');
+        if (!Number.isFinite(v) || v < 0 || v > 15000) throw new Error('防抖合并窗口需在 0~15000 ms 之间');
         this.config.session.debounceMs = v;
         envUpdates.DEBOUNCE_MS = String(v);
       }
