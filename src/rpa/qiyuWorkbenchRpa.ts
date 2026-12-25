@@ -37,6 +37,7 @@ export const AUDIO_FETCH_MAX_BYTES = 5 * 1024 * 1024;
 
 export type VisitorBubbleWithMedia = VisitorBubble & {
   audioUrls?: string[];
+  speaker?: string;
 };
 
 export interface NonTextMediaFallbackDecision {
@@ -270,6 +271,7 @@ export class QiyuWorkbenchRpa {
       pendingTopics?: PendingTopic[];
       askedSlot?: string;
       collectHandoffId?: string;
+      speaker?: string;
     }
   >();
   /** 自动登录冷却与次数控制（防止出现验证码时反复点击） */
@@ -1782,6 +1784,7 @@ export class QiyuWorkbenchRpa {
     // 若语音气泡抓到了音频链接且已开启云端 ASR，优先尝试语音转文字；失败或无音频流时 100% 无缝降级回原引导/转人工逻辑
     const currentBubbles = visitorMsgs.filter((m) => m.afterStaff);
     const turnBubbles = currentBubbles.length ? currentBubbles : [latestMsg];
+    const latestSpeaker = [...turnBubbles].reverse().find((b) => b.speaker)?.speaker || latestMsg.speaker;
     let effectiveCleanText = cleanText;
     const turnAudioUrls = Array.from(
       new Set(turnBubbles.flatMap((b) => b.audioUrls ?? []).filter(Boolean)),
@@ -1872,6 +1875,7 @@ export class QiyuWorkbenchRpa {
         this.recordAutoReplyTimestamp(sessionId);
         this.deps.orchestrator.recordExchange(sessionId, effectiveCleanText, mediaFallback.replyText, undefined, false, undefined, {
           clarification: true,
+          speaker: latestSpeaker,
         });
         this.deps.runtime.recordReply(
           sessionId,
@@ -1892,6 +1896,7 @@ export class QiyuWorkbenchRpa {
           fingerprint,
           carry: false,
           rawImageUrls: [],
+          speaker: latestSpeaker,
         });
       }
       return true;
@@ -1912,6 +1917,7 @@ export class QiyuWorkbenchRpa {
         sessionId,
         uid: sessionId,
         userText: effectiveCleanText,
+        speaker: latestSpeaker,
         priorSolution: latestMsg.priorSolution,
         images: imageDataUrls,
         expectedImages: visionImageUrls.length,
@@ -2132,6 +2138,7 @@ export class QiyuWorkbenchRpa {
           askedSlot: decision.askedSlot,
           pendingTopics: decision.pendingTopics,
           collectHandoffId: decision.collectHandoffId,
+          speaker: latestSpeaker,
         });
       } else if (submitted) {
         this.deps.runtime.setSessionAiStage(sessionId, sessionTitle, 'error', '七鱼未确认发送结果，请人工核对，未自动重发');
@@ -2154,6 +2161,7 @@ export class QiyuWorkbenchRpa {
         askedSlot: decision.askedSlot,
         pendingTopics: decision.pendingTopics,
         collectHandoffId: decision.collectHandoffId,
+        speaker: latestSpeaker,
       },
     );
     const imageCount=decision.replyImages?.length?await this.sendImageFiles(frame,sessionId,decision.replyImages):0;
@@ -3762,6 +3770,7 @@ export class QiyuWorkbenchRpa {
           askedSlot: draft.text===finalText ? meta.askedSlot : undefined,
           pendingTopics: meta.pendingTopics,
           collectHandoffId: meta.collectHandoffId,
+          speaker: meta.speaker,
         },
       );
 
@@ -3940,7 +3949,44 @@ export class QiyuWorkbenchRpa {
             const bubble = bubbleEl ?? (el as HTMLElement);
             const clone = bubble.cloneNode(true) as HTMLElement;
             clone.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
+            if (!bubbleEl) {
+              clone
+                .querySelectorAll('.msg-name, [class*="nick" i], [class*="sender" i], [class*="author" i], [class*="user-name" i], [class*="username" i], [class*="member-name" i]')
+                .forEach((n) => {
+                  if (n !== clone) n.remove();
+                });
+            }
             const text = (clone.innerText || clone.textContent || '').trim();
+            let speaker: string | undefined;
+            if (isLeft) {
+              const msgContainer = (el.closest('.msg, .msg-left') ?? el) as HTMLElement;
+              const parentEl = msgContainer.parentElement;
+              const speakerScope =
+                parentEl && parentEl.querySelectorAll('.msg-left, .msg-right').length === 1
+                  ? parentEl
+                  : msgContainer;
+              const nameNodes = Array.from(
+                speakerScope.querySelectorAll(
+                  '.msg-name, [class*="nick" i], [class*="sender" i], [class*="author" i], [class*="user-name" i], [class*="username" i], [class*="member-name" i], [class*="name" i]',
+                ),
+              );
+              for (const node of nameNodes) {
+                if (bubbleEl && (bubbleEl.contains(node) || node.contains(bubbleEl))) continue;
+                if (node.closest('.time, .msg-time, .msg-footer')) continue;
+                const nameClone = node.cloneNode(true) as HTMLElement;
+                nameClone.querySelectorAll('.time, .msg-time, .msg-footer').forEach((n) => n.remove());
+                const cand = (nameClone.innerText || nameClone.textContent || '')
+                  .replace(/\s+/g, ' ')
+                  .replace(/[:：]+$/, '')
+                  .trim();
+                if (!cand || cand.length > 24) continue;
+                if (/^(?:\d{1,2}:\d{2}(?::\d{2})?|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}(?:.*)?)$/.test(cand)) continue;
+                if (/^(?:访客|客户|用户|我|系统|客服|系统消息|未知|匿名|游客|群成员)$/.test(cand)) continue;
+                if (cand === text) continue;
+                speaker = cand;
+                break;
+              }
+            }
             const identity = bubble.closest<HTMLElement>('[data-msg-id],[data-message-id],[data-msgid]')?.dataset;
             const messageId = identity?.msgId || identity?.messageId || identity?.msgid;
             // 仅在消息气泡内部抓图，并按真实渲染尺寸过滤掉头像、企微角标(14px 高清 icon)、小表情和 SVG 图标
@@ -3977,7 +4023,7 @@ export class QiyuWorkbenchRpa {
             const combinedText = [text, ...mediaTags.filter((tag) => !text.includes(tag))].filter(Boolean).join('\n');
             const display =
               combinedText && imgs.length > 0 ? `${combinedText} [+${imgs.length}张图片]` : combinedText || (imgs.length > 0 ? `[发送了 ${imgs.length} 张图片]` : '');
-            return { isLeft, text: display, images: imgs, messageId };
+            return { isLeft, text: display, images: imgs, messageId, ...(speaker ? { speaker } : {}) };
           })
           .filter((item) => item.text.length > 0);
       })
@@ -3990,7 +4036,13 @@ export class QiyuWorkbenchRpa {
     const mapped = rawBubbles.map((b) => {
       const images = b.images.length > 0 ? b.images : undefined;
       if (b.isLeft) {
-        return { role: 'visitor' as const, text: b.text, images, messageId:b.messageId };
+        return {
+          role: 'visitor' as const,
+          text: b.text,
+          images,
+          messageId: b.messageId,
+          ...(b.speaker ? { meta: `发言人：${b.speaker}` } : {}),
+        };
       }
       if (!images && isQiyuSystemNotice(b.text)) {
         return { role: 'system' as const, text: b.text, meta: '七鱼系统提示', messageId:b.messageId };
@@ -4164,9 +4216,45 @@ export class QiyuWorkbenchRpa {
               .map((img) => img.src || img.currentSrc)
               .filter(Boolean);
 
-            const clone = el.cloneNode(true) as HTMLElement;
+            const cloneRoot = bubbleEl ?? (el as HTMLElement);
+            const clone = cloneRoot.cloneNode(true) as HTMLElement;
             clone.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
+            if (!bubbleEl) {
+              clone
+                .querySelectorAll('.msg-name, [class*="nick" i], [class*="sender" i], [class*="author" i], [class*="user-name" i], [class*="username" i], [class*="member-name" i]')
+                .forEach((n) => {
+                  if (n !== clone) n.remove();
+                });
+            }
             const rawText = (clone.innerText || clone.textContent || '').trim();
+            let speaker: string | undefined;
+            const msgContainer = (el.closest('.msg, .msg-left') ?? el) as HTMLElement;
+            const parentEl = msgContainer.parentElement;
+            const speakerScope =
+              parentEl && parentEl.querySelectorAll('.msg-left, .msg-right').length === 1
+                ? parentEl
+                : msgContainer;
+            const nameNodes = Array.from(
+              speakerScope.querySelectorAll(
+                '.msg-name, [class*="nick" i], [class*="sender" i], [class*="author" i], [class*="user-name" i], [class*="username" i], [class*="member-name" i], [class*="name" i]',
+              ),
+            );
+            for (const node of nameNodes) {
+              if (bubbleEl && (bubbleEl.contains(node) || node.contains(bubbleEl))) continue;
+              if (node.closest('.time, .msg-time, .msg-footer')) continue;
+              const nameClone = node.cloneNode(true) as HTMLElement;
+              nameClone.querySelectorAll('.time, .msg-time, .msg-footer').forEach((n) => n.remove());
+              const cand = (nameClone.innerText || nameClone.textContent || '')
+                .replace(/\s+/g, ' ')
+                .replace(/[:：]+$/, '')
+                .trim();
+              if (!cand || cand.length > 24) continue;
+              if (/^(?:\d{1,2}:\d{2}(?::\d{2})?|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}(?:.*)?)$/.test(cand)) continue;
+              if (/^(?:访客|客户|用户|我|系统|客服|系统消息|未知|匿名|游客|群成员)$/.test(cand)) continue;
+              if (cand === rawText) continue;
+              speaker = cand;
+              break;
+            }
             const mediaTags: string[] = [];
             const hasVideo =
               imgRoot.matches('video, [class*="video" i], [class*="screen-record" i]') ||
@@ -4223,7 +4311,15 @@ export class QiyuWorkbenchRpa {
             const afterStaff = !anchor || Boolean(anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
             const item = el.closest<HTMLElement>(selector)?.dataset;
             const messageId = item?.msgId || item?.messageId || item?.msgid;
-            return { text, imageUrls: imgs, ...(audioUrls.length > 0 ? { audioUrls } : {}), afterStaff, messageId, staffAnchor };
+            return {
+              text,
+              imageUrls: imgs,
+              ...(audioUrls.length > 0 ? { audioUrls } : {}),
+              ...(speaker ? { speaker } : {}),
+              afterStaff,
+              messageId,
+              staffAnchor,
+            };
           })
           .filter((item) => item.text.length > 0 || item.imageUrls.length > 0);
         // 重新进入时，上一轮如果只回答频率，仅提取紧邻问题中的业务名用于确认。

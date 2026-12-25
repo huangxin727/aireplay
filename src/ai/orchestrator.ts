@@ -8,7 +8,7 @@ import {workflowProgress} from './workflowProgress.js';
 import {matchFieldGuide,withFieldImages} from '../learning/fieldGuides.js';
 import {conversationRevision, correctedOrder, customerFacts, goalTerms, startsNewTask, switchesTask, taskSummary} from './conversation.js';
 import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQuestion.js';
-import { FOLLOW_UP_WINDOW_MS, InMemorySessionStore, mergeDiagnosis, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
+import { FOLLOW_UP_WINDOW_MS, InMemorySessionStore, mergeDiagnosis, sanitizeSpeaker, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
 import { buildContextualScreenshotFallback, interpretScreenshot, screenshotData } from './screenshot.js';
 import { ambiguousOperation, focusedQuestion, hasUnmentionedDomainGuess, isWaitingPing, nextDetailQuestion, printSplitFollowUp, printSplitIntent, waitingReply } from './intentClarification.js';
 import { exactQuestion, rankCandidates } from '../kb/rerank.js';
@@ -78,6 +78,37 @@ function formatVisualEvidenceSummary(v: VisualEvidence): string {
   ]
     .filter(Boolean)
     .join(' | ');
+}
+
+const SPEAKER_DOMAIN_KEYWORDS = [
+  '医保', '打印', '打印机', '入库', '库存', '盘点', '报损', '退费', '退药', '收费',
+  '挂号', '排班', '扫码枪', '码上放心', '药师帮', '发票', '模板', '病历', '处方',
+  '次卡', '账号', '权限', '密码', '导出', '报表',
+];
+
+function isDirectResponseToLastAssistant(
+  userText: string,
+  lastAssistantText: string | undefined,
+  previousUserText: string | undefined,
+): boolean {
+  if (!lastAssistantText) return false;
+  const clean = userText.trim();
+  if (!clean || clean.length > 32) return false;
+  if (/怎么|如何|在哪里|在哪儿|为啥|为什么|请问|能帮|想问|顺便|另外|换个/.test(clean)) {
+    return false;
+  }
+  const priorContext = `${previousUserText ?? ''} ${lastAssistantText}`;
+  for (const kw of SPEAKER_DOMAIN_KEYWORDS) {
+    if (clean.includes(kw) && !priorContext.includes(kw)) return false;
+  }
+  if (
+    /^(?:是|用的|我们用|电脑|手机|网页|有线|无线|蓝牙|已审核|未审核|已完成|已入库|管理员|店员|医生|已收费|未收费|已发药|未发药|已退药|能看到|看不到|没有|没看到|是的?|对|不是|A4|A5|小票|处方单|收费单)/i.test(
+      clean,
+    )
+  ) {
+    return true;
+  }
+  return /[？?吗呢]$/.test(lastAssistantText.trim()) && clean.length <= 16;
 }
 
 export interface HandoffTicket {
@@ -531,6 +562,8 @@ export class ReplyOrchestrator {
     sessionId: string;
     uid: string;
     userText: string;
+    /** 可选：微信专属服务群等多人对话中的当前发言人昵称 */
+    speaker?: string;
     images?: string[];
     expectedImages?: number;
     /** 网页端在复核会话与消息后才提交接管、追问状态。 */
@@ -540,11 +573,23 @@ export class ReplyOrchestrator {
   }): Promise<OrchestratorDecision> {
     const messages = this.deps.store.getHistory(input.sessionId);
     const saved = this.deps.store.getDiagnosisState?.(input.sessionId);
+    const currentSpeaker = sanitizeSpeaker(input.speaker);
+    const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
+    const lastUserSpeaker = sanitizeSpeaker(lastUserMsg?.speaker);
+    const isDifferentSpeaker = Boolean(currentSpeaker && lastUserSpeaker && currentSpeaker !== lastUserSpeaker);
+    const speakerSwitched =
+      isDifferentSpeaker &&
+      !isDirectResponseToLastAssistant(
+        input.userText,
+        messages.at(-1)?.role === 'assistant' ? messages.at(-1)!.content : undefined,
+        lastUserMsg?.content,
+      );
     const revision =
-      !input.images?.length && !input.expectedImages
+      !speakerSwitched && !input.images?.length && !input.expectedImages
         ? conversationRevision(messages, saved, input.userText)
         : undefined;
     const prevResolved =
+      !speakerSwitched &&
       !input.priorSolution?.reopened &&
       !input.images?.length &&
       !input.expectedImages &&
@@ -554,8 +599,8 @@ export class ReplyOrchestrator {
       Date.now() - messages.at(-1)!.timestamp < FOLLOW_UP_WINDOW_MS &&
       confirmsThenSwitches(input.userText);
     const stored=this.deps.store.getTaskBrief?.(input.sessionId);
-    const resume=canResume(stored,input.userText,Date.now()) && !input.images?.length && !input.expectedImages;
-    const brief=!input.subCall && !input.priorSolution?.reopened && !revision && !saved?.pendingTopics?.length &&
+    const resume=!speakerSwitched && canResume(stored,input.userText,Date.now()) && !input.images?.length && !input.expectedImages;
+    const brief=!speakerSwitched && !input.subCall && !input.priorSolution?.reopened && !revision && !saved?.pendingTopics?.length &&
       (resume || (saved && !startsNewTask(messages,input.userText))) ? stored : undefined;
     let decision = await this.decideInternal(input,brief);
     // 统一检查规则、视觉和模型产生的问句。只读决策前的快照，不能把待发送问题当作已问。
@@ -606,6 +651,7 @@ export class ReplyOrchestrator {
     sessionId: string;
     uid: string;
     userText: string;
+    speaker?: string;
     images?: string[];
     expectedImages?: number;
     /** 网页端在复核会话与消息后才提交接管、追问状态。 */
@@ -618,15 +664,35 @@ export class ReplyOrchestrator {
     const { sessionId, uid, images } = input;
     const messages=store.getHistory(sessionId);
     const saved=store.getDiagnosisState?.(sessionId);
-    const revision=!input.priorSolution?.reopened&&!images?.length&&!input.expectedImages ? conversationRevision(messages,saved,input.userText) : undefined;
-    const topicReset = !!input.priorSolution?.reopened || !!revision || startsNewTask(messages, input.userText);
-    const history = topicReset ? [] : messages.map(({role, content, timestamp})=>({role, content, timestamp}));
+    const currentSpeaker = sanitizeSpeaker(input.speaker);
+    const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
+    const lastUserSpeaker = sanitizeSpeaker(lastUserMsg?.speaker);
+    const isDifferentSpeaker = Boolean(currentSpeaker && lastUserSpeaker && currentSpeaker !== lastUserSpeaker);
+    const speakerSwitched =
+      isDifferentSpeaker &&
+      !isDirectResponseToLastAssistant(
+        input.userText,
+        messages.at(-1)?.role === 'assistant' ? messages.at(-1)!.content : undefined,
+        lastUserMsg?.content,
+      );
+    const revision=!speakerSwitched&&!input.priorSolution?.reopened&&!images?.length&&!input.expectedImages ? conversationRevision(messages,saved,input.userText) : undefined;
+    const rawTopicReset = !!input.priorSolution?.reopened || !!revision || startsNewTask(messages, input.userText);
+    const clearHistoryForTopicReset = rawTopicReset && !speakerSwitched;
+    const topicReset = rawTopicReset || speakerSwitched;
+    const history = clearHistoryForTopicReset
+      ? []
+      : messages.map(({ role, content, timestamp, speaker }) => ({
+          role,
+          content,
+          timestamp,
+          ...(speaker ? { speaker } : {}),
+        }));
     const lastCustomer = topicReset ? undefined : messages.at(-2);
-    const previous = history.at(-2);
-    const lastStaff = history.at(-1);
+    const previous = topicReset ? undefined : history.at(-2);
+    const lastStaff = topicReset ? undefined : history.at(-1);
     const resumed:SessionDiagnosisState|undefined=brief && !saved ? {...brief.facts,updatedAt:brief.at} : undefined;
     const recentSteps=lastStaff?.role==='assistant'?solutionSteps(lastStaff.content):[];
-    const solution = !input.subCall && !revision && !switchesTask(input.userText) && !images?.length && !input.expectedImages
+    const solution = !speakerSwitched && !input.subCall && !revision && !switchesTask(input.userText) && !images?.length && !input.expectedImages
       ? input.priorSolution ?? {steps:recentSteps.length?recentSteps:brief?.suggested??[],reopened:!!resumed}
       : undefined;
     const initialProgress=observeProgress(brief,mergeDiagnosis(resumed??(topicReset?undefined:saved),{}),input.userText,Date.now());
@@ -634,7 +700,11 @@ export class ReplyOrchestrator {
     const referencedSteps = unconfirmedSteps?.length && solution && solutionFollowUp(input.userText) && !correctedOrder(input.userText)
       && (!topicReset || solution.reopened) && (!solution.reopened || isOperationConcern(input.userText))
       ? unconfirmedSteps.join('、') : undefined;
-    if (topicReset && !resumed && !revision && !input.deferState && !store.isHumanTakeover(sessionId)) store.clearTask(sessionId);
+    if (clearHistoryForTopicReset && !resumed && !revision && !input.deferState && !store.isHumanTakeover(sessionId)) {
+      store.clearTask(sessionId);
+    } else if (clearHistoryForTopicReset && !images?.length && !input.deferState) {
+      store.clearRecentImages?.(sessionId);
+    }
     const storedDiagnosis = resumed ?? (topicReset ? undefined : saved);
     // 若上一轮复合多问题留下了挂起子主题，优先用当前客户追问匹配对应子主题，隔离另一道已答完的题目
     const pendingList = storedDiagnosis?.pendingTopics ?? [];
@@ -842,10 +912,11 @@ export class ReplyOrchestrator {
     }
 
     if (
+      !topicReset &&
       !images?.length &&
       !input.expectedImages &&
-      history.at(-1)?.role === 'assistant' &&
-      Date.now() - history.at(-1)!.timestamp < FOLLOW_UP_WINDOW_MS
+      lastStaff?.role === 'assistant' &&
+      Date.now() - lastStaff.timestamp < FOLLOW_UP_WINDOW_MS
     ) {
       const trimmedInput = input.userText.trim();
       const feedback = classifyResolutionFeedback(trimmedInput);
@@ -1302,6 +1373,7 @@ export class ReplyOrchestrator {
           .generateClarification({
             userText: input.userText,
             history,
+            currentSpeaker,
             vision: params.v
               ? {
                   page: params.v.pageTitle || params.v.page,
@@ -1387,6 +1459,10 @@ export class ReplyOrchestrator {
       }
       return handoff(reason, matchedHits, v);
     };
+    const cachedRecentImages =
+      !hasImages && !input.expectedImages && !topicReset
+        ? (store.getRecentImages?.(sessionId) ?? [])
+        : [];
     const visualFollowUpQuery =
       !hasImages &&
       !input.expectedImages &&
@@ -1439,6 +1515,11 @@ export class ReplyOrchestrator {
       } catch (err) {
         // 视觉模型异常时保守转人工，不盲目乱答
         return handoff(`截图视觉分析失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (vision.conflict || vision.stepTransition === 'unrelated') {
+        store.clearRecentImages?.(sessionId);
+      } else {
+        store.setRecentImages?.(sessionId, images);
       }
 
       // 码上放心 API 绑定报错特判（如“企业类型为批发企业不允许调用[码上放心-医疗机构]”）：
@@ -2008,6 +2089,7 @@ export class ReplyOrchestrator {
           .routeKnowledgeCatalog({
             question: searchQuery,
             history,
+            currentSpeaker,
             catalogText,
             maxPick: config.kb.topK,
           })
@@ -2100,7 +2182,7 @@ export class ReplyOrchestrator {
         : undefined;
     if (usePlanner && replyGenerator.planSearch) {
       const plan = await replyGenerator.planSearch({
-        userText, history, task, visionSummary: effectiveVisionSummary,
+        userText, history, currentSpeaker, task, visionSummary: effectiveVisionSummary,
         ...(options.length ? {businessOptions:options,currentTurn:input.userText} : {}),
       });
       if (plan?.escalate) return handoff('业务分析建议人工处理');
@@ -2125,7 +2207,7 @@ export class ReplyOrchestrator {
       }
       for (const q of plan?.queries ?? []) if (q !== searchQuery) queries.add(q);
     } else if (shouldRewrite && replyGenerator.rewriteQuery && !intent.queries.length) {
-      const rewritten = await replyGenerator.rewriteQuery({ userText, history, task, visionSummary: effectiveVisionSummary });
+      const rewritten = await replyGenerator.rewriteQuery({ userText, history, currentSpeaker, task, visionSummary: effectiveVisionSummary });
       if (rewritten && rewritten !== userText) queries.add(rewritten);
     }
     if (config.kb.enabled && kbRetriever?.size && queries.size) {
@@ -2301,7 +2383,8 @@ export class ReplyOrchestrator {
       }
     }
     const knowledgeContext = contextParts.length > 0 ? contextParts.join('\n\n') : undefined;
-    const effectiveUserText =
+    const reattachedPrevImages = !hasImages && cachedRecentImages.length > 0;
+    const baseEffectiveUserText =
       vision
         ? [
             userText,
@@ -2312,8 +2395,11 @@ export class ReplyOrchestrator {
             .filter(Boolean)
             .join('\n')
         : splitReply?.route ? [userText, '结合上一轮追问理解的打印诉求：'+splitReply.route].join('\n') : userText;
+    const effectiveUserText = reattachedPrevImages
+      ? `${baseEffectiveUserText}\n（已附带客户上一轮发送的界面截图供结合本轮追问直接核对界面细节）`
+      : baseEffectiveUserText;
 
-    const passImages = images?.length ? images : undefined;
+    const passImages = images?.length ? images : reattachedPrevImages ? cachedRecentImages : undefined;
     let replyText: string;
     let inlineVerifiedSource: number | undefined;
     try {
@@ -2325,6 +2411,7 @@ export class ReplyOrchestrator {
           uid,
           userText: effectiveUserText,
           history,
+          currentSpeaker,
           knowledgeContext,
           sources,
           constraints: constraints.map(r => r.boundary),
@@ -2340,6 +2427,7 @@ export class ReplyOrchestrator {
           uid,
           userText: effectiveUserText,
           history,
+          currentSpeaker,
           knowledgeContext,
           imageDataUrls: passImages,
         });
@@ -2378,6 +2466,7 @@ export class ReplyOrchestrator {
           uid,
           userText: effectiveUserText,
           history,
+          currentSpeaker,
           knowledgeContext: retryContext,
           imageDataUrls: passImages,
         });
@@ -2483,6 +2572,10 @@ export class ReplyOrchestrator {
       pendingTopics?: PendingTopic[];
       askedSlot?: string;
       collectHandoffId?: string;
+      /** 可选：微信专属服务群等多人对话中的当前发言人昵称 */
+      speaker?: string;
+      /** 可选：本轮发送的截图 Data URL 列表（用于纯内存有界原图缓存） */
+      recentImages?: string[];
     },
   ): void {
     const now = Date.now();
@@ -2491,21 +2584,57 @@ export class ReplyOrchestrator {
     if (meta?.clarification && assistantText === waitingReply && isWaitingPing(userText)) return;
     const messages = store.getHistory(sessionId);
     const before = store.getDiagnosisState?.(sessionId);
+    const cleanSpeaker = sanitizeSpeaker(meta?.speaker);
+    const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
+    const lastUserSpeaker = sanitizeSpeaker(lastUserMsg?.speaker);
+    const isDifferentSpeaker = Boolean(cleanSpeaker && lastUserSpeaker && cleanSpeaker !== lastUserSpeaker);
+    const speakerSwitched =
+      isDifferentSpeaker &&
+      !isDirectResponseToLastAssistant(
+        userText,
+        messages.at(-1)?.role === 'assistant' ? messages.at(-1)!.content : undefined,
+        lastUserMsg?.content,
+      );
+    const cachedTurnImages = hadImage ? store.getRecentImages?.(sessionId, now) : undefined;
     const hasExplicitCollectMeta = Boolean(meta && 'collectHandoffId' in meta);
     const resolvedCollectHandoffId = hasExplicitCollectMeta
       ? (meta!.collectHandoffId || undefined)
-      : (before?.collectHandoffId && before.updatedAt >= (messages.at(-1)?.timestamp ?? 0)
+      : (!speakerSwitched && before?.collectHandoffId && before.updatedAt >= (messages.at(-1)?.timestamp ?? 0)
         ? before.collectHandoffId
         : undefined);
     const brief=store.getTaskBrief?.(sessionId,now);
-    const resume=!hadImage&&!vision&&canResume(brief,userText,now);
-    const revision=!hadImage&&!vision ? conversationRevision(messages,before,userText,now) : undefined;
+    const resume=!speakerSwitched&&!hadImage&&!vision&&canResume(brief,userText,now);
+    const revision=!speakerSwitched&&!hadImage&&!vision ? conversationRevision(messages,before,userText,now) : undefined;
     const current = revision ?? correctedOrder(userText) ?? userText;
-    const patch = {...(hadImage ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(current,vision), ...orderReplyFacts(current,!hadImage&&!vision&&!revision&&before?.workflowId==='采购入库纠错'&&!startsNewTask(messages,userText,now)?messages.at(-1)?.content:undefined)};
-    if (revision || (meta?.pendingTopics?.length && !before?.pendingTopics?.length) ||
-        ((messages.length || before?.fromStaff || brief) && startsNewTask(messages,userText,now)) ||
-        (brief&&!before&&!resume) ||
-        (before?.pendingTopics?.length && !meta?.pendingTopics?.length)) store.clearTask(sessionId);
+    const patch = {...(hadImage ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(current,vision), ...orderReplyFacts(current,!speakerSwitched&&!hadImage&&!vision&&!revision&&before?.workflowId==='采购入库纠错'&&!startsNewTask(messages,userText,now)?messages.at(-1)?.content:undefined)};
+    const shouldResetTask = Boolean(
+      revision ||
+        (meta?.pendingTopics?.length && !before?.pendingTopics?.length) ||
+        ((messages.length || before?.fromStaff || brief) && startsNewTask(messages, userText, now)) ||
+        (brief && !before && !resume) ||
+        (before?.pendingTopics?.length && !meta?.pendingTopics?.length),
+    );
+    if (speakerSwitched) {
+      // 多人微信群切换发言人时保留双方历史上下文，只重置前一位成员的临时追问与视觉槽位
+      store.clearDiagnosisState?.(sessionId);
+      store.resetClarificationCount?.(sessionId);
+      if (!hadImage) store.clearRecentImages?.(sessionId);
+    } else if (shouldResetTask) {
+      store.clearTask(sessionId);
+    }
+    if (hadImage) {
+      if (vision?.conflict || vision?.stepTransition === 'unrelated') {
+        store.clearRecentImages?.(sessionId);
+      } else {
+        const explicitImages = meta?.recentImages?.length
+          ? meta.recentImages
+          : (screenshotUrls?.filter((u) => /^data:image\//i.test(u)) ?? []);
+        const imagesToCache = explicitImages.length ? explicitImages : (cachedTurnImages ?? []);
+        if (imagesToCache.length) {
+          store.setRecentImages?.(sessionId, imagesToCache, now);
+        }
+      }
+    }
     if(resume&&brief&&!meta?.pendingTopics?.length)store.mergeDiagnosisState?.(sessionId,brief.facts,now);
     const prior = store.getDiagnosisState?.(sessionId);
     const progress = sentProgress(assistantText);
@@ -2599,7 +2728,18 @@ export class ReplyOrchestrator {
       }
     }
     const max = this.deps.config.session.maxHistoryMessages;
-    this.deps.store.appendHistory(sessionId, { role: 'user', content: current, timestamp: now, screenshotUrls, hadImage }, max);
+    this.deps.store.appendHistory(
+      sessionId,
+      {
+        role: 'user',
+        content: current,
+        timestamp: now,
+        screenshotUrls,
+        hadImage,
+        ...(cleanSpeaker ? { speaker: cleanSpeaker } : {}),
+      },
+      max,
+    );
     this.deps.store.appendHistory(
       sessionId,
       { role: 'assistant', content: assistantText, timestamp: now, ...(meta?.clarification ? {clarification:true} : {}) },

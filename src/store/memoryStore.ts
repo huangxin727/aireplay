@@ -7,6 +7,8 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   timestamp: number;
+  /** 可选：微信专属服务群等多人会话中的发言人昵称（与历史记录一起持久化） */
+  speaker?: string;
   /** 仅作为一次追问的本地引用，不拼接进模型上下文。 */
   screenshotUrls?: string[];
   hadImage?: boolean;
@@ -17,6 +19,13 @@ export interface ChatMessage {
 /** 续聊与短期诊断记忆窗口（60 分钟，兼顾诊所接诊忙碌间隔，显式换题仍立即清空） */
 export const FOLLOW_UP_WINDOW_MS = 60 * 60_000;
 export const taskTtlMs = FOLLOW_UP_WINDOW_MS;
+
+/** 隔轮历史截图原图纯内存缓存 TTL（30 分钟，严禁落盘） */
+export const RECENT_IMAGE_TTL_MS = 30 * 60_000;
+/** 内存原图缓存最大活跃会话数（LRU 淘汰，严控 2C2G 内存占用） */
+export const MAX_RECENT_IMAGE_SESSIONS = 20;
+/** 单会话最多缓存的最新截图原图张数 */
+export const MAX_RECENT_IMAGES_PER_SESSION = 2;
 
 export interface VisualEvidence {
   turn: number;
@@ -144,6 +153,13 @@ function sanitizeMuteReason(value: unknown): string | undefined {
   const clean = value.trim();
   if (!clean) return undefined;
   return clean.slice(0, 120);
+}
+
+export function sanitizeSpeaker(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const clean = value.replace(/[\r\n\t\x00-\x1f\[\]]/g, '').trim();
+  if (!clean) return undefined;
+  return clean.slice(0, 24);
 }
 
 function sanitizePrinterModel(value: unknown): string | undefined {
@@ -365,6 +381,10 @@ export interface SessionStore {
   getDiagnosisState?(sessionId: string, now?: number): SessionDiagnosisState | undefined;
   mergeDiagnosisState?(sessionId: string, patch: Partial<Omit<SessionDiagnosisState, 'updatedAt'>>, now?: number): SessionDiagnosisState;
   clearDiagnosisState?(sessionId: string): void;
+  /** 隔轮历史截图原图纯内存有界 LRU 缓存（30 分钟有效、最多 20 会话×2 张、严禁落盘） */
+  setRecentImages?(sessionId: string, images: string[], now?: number): void;
+  getRecentImages?(sessionId: string, now?: number): string[];
+  clearRecentImages?(sessionId: string): void;
   /** 会话结束时清理临时状态 */
   clearSession(sessionId: string): void;
 }
@@ -380,6 +400,8 @@ export class InMemorySessionStore implements SessionStore {
   protected readonly diagnosisStates = new Map<string, SessionDiagnosisState>();
   protected readonly mutedSessions = new Map<string, { mutedUntil: number; muteReason?: string }>();
   protected readonly briefs = new Map<string, TaskBrief>();
+  /** 纯内存有界原图缓存（严禁在子类落盘） */
+  private readonly recentImages = new Map<string, { images: string[]; at: number }>();
 
   getTaskBrief(sessionId:string,now=Date.now()){
     const b=this.briefs.get(sessionId);
@@ -483,7 +505,14 @@ export class InMemorySessionStore implements SessionStore {
     if (message.role==='user') {
       for (const old of list) delete old.screenshotUrls;
     }
-    list.push(message);
+    const cleanSpeaker = sanitizeSpeaker(message.speaker);
+    const storedMessage: ChatMessage = cleanSpeaker
+      ? { ...message, speaker: cleanSpeaker }
+      : (() => {
+          const { speaker: _dropSpeaker, ...rest } = message;
+          return rest;
+        })();
+    list.push(storedMessage);
     if (list.length > maxMessages) {
       list.splice(0, list.length - maxMessages);
     }
@@ -533,6 +562,45 @@ export class InMemorySessionStore implements SessionStore {
     this.diagnosisStates.delete(sessionId);
   }
 
+  setRecentImages(sessionId: string, images: string[], now = Date.now()): void {
+    const clean = images
+      .filter((img): img is string => typeof img === 'string' && img.trim().length > 0)
+      .slice(0, MAX_RECENT_IMAGES_PER_SESSION);
+    if (!clean.length) {
+      this.recentImages.delete(sessionId);
+      return;
+    }
+    for (const [sid, entry] of this.recentImages.entries()) {
+      if (now < entry.at || now - entry.at >= RECENT_IMAGE_TTL_MS) {
+        this.recentImages.delete(sid);
+      }
+    }
+    this.recentImages.delete(sessionId);
+    while (this.recentImages.size >= MAX_RECENT_IMAGE_SESSIONS) {
+      const oldestKey = this.recentImages.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.recentImages.delete(oldestKey);
+    }
+    this.recentImages.set(sessionId, { images: clean, at: now });
+  }
+
+  getRecentImages(sessionId: string, now = Date.now()): string[] {
+    const entry = this.recentImages.get(sessionId);
+    if (!entry) return [];
+    if (now < entry.at || now - entry.at >= RECENT_IMAGE_TTL_MS) {
+      this.recentImages.delete(sessionId);
+      return [];
+    }
+    // LRU 刷新访问顺序
+    this.recentImages.delete(sessionId);
+    this.recentImages.set(sessionId, entry);
+    return [...entry.images];
+  }
+
+  clearRecentImages(sessionId: string): void {
+    this.recentImages.delete(sessionId);
+  }
+
   clearSession(sessionId: string): void {
     this.humanTakeoverSessions.delete(sessionId);
     this.mutedSessions.delete(sessionId);
@@ -544,6 +612,7 @@ export class InMemorySessionStore implements SessionStore {
     this.histories.delete(sessionId);
     this.clarificationCounts.delete(sessionId);
     this.diagnosisStates.delete(sessionId);
+    this.recentImages.delete(sessionId);
   }
 
   /** 仅用于离线长对话超时评测：将指定会话已有历史与诊断时间戳整体平移。 */
@@ -566,6 +635,10 @@ export class InMemorySessionStore implements SessionStore {
     const mute = this.mutedSessions.get(sessionId);
     if (mute) {
       mute.mutedUntil += deltaMs;
+    }
+    const imgCache = this.recentImages.get(sessionId);
+    if (imgCache) {
+      imgCache.at += deltaMs;
     }
   }
 
@@ -850,13 +923,19 @@ export class FileBackedSessionStore extends InMemorySessionStore {
         };
         for (const [sid, msgs] of Object.entries(parsed.histories)) {
           if (!Array.isArray(msgs)) continue;
-          const clean = msgs.filter(
-            (m): m is ChatMessage =>
-              Boolean(m) &&
-              (m.role === 'user' || m.role === 'assistant') &&
-              typeof m.content === 'string' &&
-              typeof m.timestamp === 'number',
-          );
+          const clean = msgs
+            .filter(
+              (m): m is ChatMessage =>
+                Boolean(m) &&
+                (m.role === 'user' || m.role === 'assistant') &&
+                typeof m.content === 'string' &&
+                typeof m.timestamp === 'number',
+            )
+            .map((m) => {
+              const speaker = sanitizeSpeaker(m.speaker);
+              const { screenshotUrls: _dropUrls, speaker: _dropSpeaker, ...rest } = m;
+              return speaker ? { ...rest, speaker } : rest;
+            });
           const last = clean.at(-1);
           if (last && last.timestamp <= now && now-last.timestamp < taskTtlMs && !this.isHumanTakeover(sid)) {
             const task = parsed.tasks?.[sid];

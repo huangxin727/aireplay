@@ -7,7 +7,9 @@ import { createServer } from 'node:http';
 import { loadConfig, type AppConfig } from '../src/config/env.js';
 import {
   AiReplyGenerator,
+  MULTI_SPEAKER_SYSTEM_HINT,
   formatRecentHistoryForRouting,
+  hasMultipleSpeakers,
   type ReplyGeneratorInput,
 } from '../src/ai/llm.js';
 import {
@@ -18,6 +20,9 @@ import {
   FOLLOW_UP_WINDOW_MS,
   FileBackedSessionStore,
   InMemorySessionStore,
+  MAX_RECENT_IMAGES_PER_SESSION,
+  MAX_RECENT_IMAGE_SESSIONS,
+  RECENT_IMAGE_TTL_MS,
   taskTtlMs,
   type ChatMessage,
 } from '../src/store/memoryStore.js';
@@ -366,4 +371,416 @@ test('隔轮截图完整语义记忆：开放视觉字段写入 VisualEvidence�
   assert.match(capturedReplyInput!.knowledgeContext!, /错误码E4021/);
   assert.match(capturedReplyInput!.knowledgeContext!, /确认提交按钮/);
   assert.match(capturedReplyInput!.knowledgeContext!, /统筹金额字段标红未填写/);
+});
+
+test('微信专属群多人发言人区分：张医生问医保、王护士插问打印时不串线、不带错截图，且提示词显式标注发言人并保留双方历史', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wave3-multi-speaker-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'session-state.json');
+
+  // 1. 验证 formatRecentHistoryForRouting 与 AiReplyGenerator 多发言人前缀及系统提示注入
+  const requests: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: '老师您好，进入【管理】-【打印设置】选择处方笺纸张规格后保存即可哦~',
+            },
+          },
+        ],
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const cfg = makeTestConfig('llm');
+  const gen = new AiReplyGenerator({
+    ...cfg.ai,
+    mode: 'llm',
+    baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+    apiKey: 'local-ci-mock-key',
+    model: 'qwen3.8-max',
+    verifyModel: 'qwen3.8-flash',
+    routerModel: 'qwen3.8-flash',
+    timeoutMs: 3000,
+  });
+
+  const kb = new KnowledgeBaseRetriever([
+    {
+      id: 'yb-doc',
+      isFaq: false,
+      question: '医保对码搜不到药品医保编码怎么处理',
+      source: '测试Playbook > 医保对码',
+      content: '医保对码搜不到药品编码时，请先核对药品规格和生产厂家是否与医保目录一致。',
+    },
+    {
+      id: 'print-doc',
+      isFaq: false,
+      question: '处方笺打印纸张规格怎么设置',
+      source: '测试Playbook > 打印设置',
+      content: '进入【管理】-【打印设置】选择处方笺纸张规格后保存即可。',
+    },
+  ]);
+
+  const store1 = new FileBackedSessionStore(stateFile);
+  const doctorImg = 'data:image/png;base64,DOCTOR_MEDCARE_SCREENSHOT';
+  const doctorVision: VisionAnalysis = {
+    page: '医保对码',
+    pageTitle: '医保对码-搜索弹窗',
+    module: '医保与追溯码',
+    terminal: '电脑',
+    state: '搜索无结果',
+    errorText: '',
+    popupErrorText: '未匹配到医保编码',
+    disabledOrMissingControls: ['保存对码'],
+    issueType: 'user_operation',
+    summary: '医保对码页面搜索无结果',
+    reason: '规格未对齐',
+  };
+
+  const bot1 = new ReplyOrchestrator({
+    config: cfg,
+    store: store1,
+    kbRetriever: kb,
+    replyGenerator: gen,
+  });
+  // 第 1 轮：张医生发医保问题 + 截图，AI 追问规格
+  bot1.recordExchange(
+    'wx-group-1',
+    '医保对码页面搜不到药品编码怎么处理',
+    '老师您好，请问药品规格和生产厂家都核对过了吗？',
+    [doctorImg],
+    true,
+    doctorVision,
+    { clarification: true, speaker: '张医生', recentImages: [doctorImg] },
+  );
+  store1.flushNow();
+
+  // 校验重启后 speaker 在 history 中完整持久化
+  const store2 = new FileBackedSessionStore(stateFile);
+  assert.equal(store2.getHistory('wx-group-1')[0]?.speaker, '张医生');
+  // 重新在内存中放入张医生刚发的原图，验证王护士插话不会串拿到张医生的图
+  store2.setRecentImages('wx-group-1', [doctorImg]);
+
+  let capturedRouteHistory: ChatMessage[] | undefined;
+  let capturedCurrentSpeaker: string | undefined;
+  let capturedReplyImages: string[] | undefined;
+  let capturedReplyContext = '';
+  const bot2 = new ReplyOrchestrator({
+    config: cfg,
+    store: store2,
+    kbRetriever: kb,
+    replyGenerator: {
+      async generateReply(inp) {
+        capturedRouteHistory = inp.history;
+        capturedCurrentSpeaker = inp.currentSpeaker;
+        capturedReplyImages = inp.imageDataUrls;
+        capturedReplyContext = inp.knowledgeContext ?? '';
+        return gen.generateReply(inp);
+      },
+      async verifyReply() {
+        return { ok: true, source: 0 };
+      },
+    },
+  });
+
+  // 第 2 轮：王护士插问打印设置
+  const nurseDecision = await bot2.decide({
+    sessionId: 'wx-group-1',
+    uid: 'wx-group-1',
+    userText: '处方笺打印纸张规格怎么设置',
+    speaker: '王护士',
+  });
+
+  assert.equal(nurseDecision.action, 'reply');
+  assert.match(nurseDecision.replyText, /打印设置/);
+  assert.equal(capturedCurrentSpeaker, '王护士');
+  assert.equal(capturedReplyImages, undefined, '王护士插问打印时绝不能把张医生的医保截图重传过去');
+  assert.doesNotMatch(capturedReplyContext, /上一轮截图受控记录|未匹配到医保编码/);
+  assert.ok(capturedRouteHistory?.some((m) => m.speaker === '张医生'), '历史上下文必须保留张医生的发言记录');
+
+  // 校验实际发往大模型的 HTTP payload：含发言人前缀与多人系统指令
+  assert.equal(requests.length, 1);
+  const sysMsg = String(requests[0].messages[0]?.content ?? '');
+  assert.ok(sysMsg.includes(MULTI_SPEAKER_SYSTEM_HINT), '出现 >=2 位发言人时系统提示必须注入多人对话约束');
+  const histUserMsg = String(requests[0].messages[1]?.content ?? '');
+  assert.match(histUserMsg, /^\[张医生\] /);
+  const curUserMsg = String(requests[0].messages.at(-1)?.content ?? '');
+  assert.match(curUserMsg, /^\[王护士\] /);
+
+  // 记录王护士本轮对话后，历史里应同时保留张医生与王护士，供后续张医生回来继续聊
+  bot2.recordExchange(
+    'wx-group-1',
+    '处方笺打印纸张规格怎么设置',
+    nurseDecision.replyText,
+    undefined,
+    false,
+    undefined,
+    { speaker: '王护士' },
+  );
+  const finalHistory = store2.getHistory('wx-group-1');
+  assert.ok(hasMultipleSpeakers(finalHistory));
+  assert.ok(finalHistory.some((m) => m.role === 'user' && m.speaker === '张医生'));
+  assert.ok(finalHistory.some((m) => m.role === 'user' && m.speaker === '王护士'));
+  const routedText = formatRecentHistoryForRouting(finalHistory);
+  assert.match(routedText, /客户: \[张医生\] /);
+  assert.match(routedText, /客户: \[王护士\] /);
+});
+
+test('隔轮历史截图原图重传给 qwen3.8-max：同主题 30 分钟内直接重传原图且不重调 vision.ts；换新题或超过 30 分钟不重传', async (t) => {
+  const requests: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content:
+                '老师您好，在医保结算-明细核对弹窗里，需要先补齐统筹金额必填项并扫码绑定药品20位追溯码，确认提交按钮就会亮起可点击了哦~',
+            },
+          },
+        ],
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const cfg = makeTestConfig('llm');
+  const gen = new AiReplyGenerator({
+    ...cfg.ai,
+    mode: 'llm',
+    baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+    apiKey: 'local-ci-mock-key',
+    model: 'qwen3.8-max',
+    verifyModel: 'qwen3.8-flash',
+    routerModel: 'qwen3.8-flash',
+    timeoutMs: 3000,
+  });
+
+  const kb = new KnowledgeBaseRetriever([
+    {
+      id: 'yb-gray-btn',
+      isFaq: false,
+      question: '医保结算明细核对弹窗确认提交按钮灰色不可点怎么处理',
+      source: '测试Playbook > 医保结算核对',
+      content:
+        '在医保结算-明细核对弹窗中，若确认提交按钮呈灰色不可点且提示未绑定追溯码或统筹金额未填写，请先补齐统筹金额必填项并扫码绑定药品20位追溯码后再点击确认提交。',
+    },
+    {
+      id: 'print-paper',
+      isFaq: false,
+      question: '处方笺打印纸张规格怎么设置',
+      source: '测试Playbook > 打印设置',
+      content: '进入【管理】-【打印设置】选择处方笺纸张规格后保存即可。',
+    },
+  ]);
+
+  let visionCalls = 0;
+  const fakeImg = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ';
+  const mockVision: VisionAnalysis = {
+    page: '未知',
+    pageTitle: '医保结算-明细核对弹窗',
+    module: '医保与追溯码',
+    terminal: '电脑',
+    state: '待提交结算',
+    errorText: '错误码E4021：统筹金额未填写暂不可提交',
+    popupErrorText: '错误码E4021：统筹金额未填写暂不可提交',
+    disabledOrMissingControls: ['确认提交按钮'],
+    formAnomaly: '统筹金额字段标红未填写',
+    visibleActions: ['返回'],
+    issueType: 'user_operation',
+    summary: '医保结算明细核对弹窗确认提交按钮灰色',
+    reason: '缺少必填项',
+  };
+
+  const store = new InMemorySessionStore();
+  let lastReplyInput: ReplyGeneratorInput | undefined;
+  const bot = new ReplyOrchestrator({
+    config: cfg,
+    store,
+    kbRetriever: kb,
+    visionAnalyzer: {
+      async analyze() {
+        visionCalls += 1;
+        return mockVision;
+      },
+    },
+    replyGenerator: {
+      async generateReply(inp) {
+        lastReplyInput = inp;
+        if (inp.knowledgeContext?.includes('打印设置')) {
+          return '进入【管理】-【打印设置】选择处方笺纸张规格后保存即可。';
+        }
+        return gen.generateReply(inp);
+      },
+      async verifyReply() {
+        return { ok: true, source: 0 };
+      },
+    },
+  });
+
+  // 第 1 轮：发截图（同时覆盖 deferState: true 场景）
+  const turn1 = await bot.decide({
+    sessionId: 'sess-reattach',
+    uid: 'u1',
+    userText: '这个界面看下什么情况',
+    images: [fakeImg],
+    expectedImages: 1,
+    deferState: true,
+  });
+  assert.equal(visionCalls, 1);
+  assert.deepEqual(store.getRecentImages('sess-reattach'), [fakeImg]);
+  bot.recordExchange(
+    'sess-reattach',
+    '这个界面看下什么情况',
+    turn1.replyText,
+    ['https://qiyu.test/raw-shot.png'],
+    true,
+    turn1.vision,
+  );
+
+  // 第 2 轮（10 分钟后，纯文字追问“下面那个灰色按钮怎么点”）：应直接重传第 1 轮原图给 qwen3.8-max，不重复调 vision.ts
+  store.shiftSessionTimestampsForTest('sess-reattach', -10 * 60_000);
+  const turn2 = await bot.decide({
+    sessionId: 'sess-reattach',
+    uid: 'u1',
+    userText: '下面那个灰色按钮怎么点',
+    deferState: true,
+  });
+  assert.equal(turn2.action, 'reply');
+  assert.equal(visionCalls, 1, '次轮纯文字追问不应重复调用 visionAnalyzer.analyze');
+  assert.deepEqual(lastReplyInput?.imageDataUrls, [fakeImg]);
+  assert.match(
+    lastReplyInput?.userText ?? '',
+    /已附带客户上一轮发送的界面截图供结合本轮追问直接核对界面细节/,
+  );
+  // 校验发往 qwen3.8-max 的 OpenAI 请求体中真实附带了 image_url
+  const lastHttpPayload = requests.at(-1);
+  assert.ok(lastHttpPayload);
+  const finalUserContent = lastHttpPayload!.messages.at(-1)?.content;
+  assert.ok(Array.isArray(finalUserContent), 'qwen3.8-max 应收到多模态数组消息');
+  assert.ok(
+    (finalUserContent as Array<{ type: string; image_url?: { url: string } }>).some(
+      (part) => part.type === 'image_url' && part.image_url?.url === fakeImg,
+    ),
+    '请求体中必须携带第 1 轮缓存的原图 dataUrl',
+  );
+
+  // 第 3 轮（再过 25 分钟，累计 35 分钟 > 30 分钟 TTL）：不再重传旧原图
+  store.shiftSessionTimestampsForTest('sess-reattach', -25 * 60_000);
+  lastReplyInput = undefined;
+  const turn3 = await bot.decide({
+    sessionId: 'sess-reattach',
+    uid: 'u1',
+    userText: '下面那个灰色按钮怎么点',
+    deferState: true,
+  });
+  assert.equal(turn3.action, 'reply');
+  assert.equal(lastReplyInput?.imageDataUrls, undefined, '超过 30 分钟后不应再重传旧原图');
+  assert.doesNotMatch(lastReplyInput?.userText ?? '', /已附带客户上一轮发送的界面截图/);
+
+  // 第 4 轮：验证显式换新题立刻清理旧原图且绝不带入新问题
+  store.setRecentImages('sess-switch-img', [fakeImg]);
+  bot.recordExchange('sess-switch-img', '这个界面看下', '看到您在医保结算弹窗', undefined, true, mockVision);
+  assert.deepEqual(store.getRecentImages('sess-switch-img'), [fakeImg]);
+  lastReplyInput = undefined;
+  const switched = await bot.decide({
+    sessionId: 'sess-switch-img',
+    uid: 'u2',
+    userText: '换个问题，处方笺打印纸张规格怎么设置',
+  });
+  assert.equal(switched.action, 'reply');
+  assert.equal(lastReplyInput?.imageDataUrls, undefined, '显式换新题绝不能把旧截图带入新问题');
+  assert.deepEqual(store.getRecentImages('sess-switch-img'), [], '显式换新题后应立即清空该会话的旧原图缓存');
+});
+
+test('内存原图缓存 LRU 上限保护（20 会话×2 张×30 分钟）与零磁盘落盘隐私保护', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wave3-lru-img-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'session-state.json');
+
+  assert.equal(RECENT_IMAGE_TTL_MS, 30 * 60_000);
+  assert.equal(MAX_RECENT_IMAGE_SESSIONS, 20);
+  assert.equal(MAX_RECENT_IMAGES_PER_SESSION, 2);
+
+  const store = new FileBackedSessionStore(stateFile);
+  const baseNow = 2_000_000;
+
+  // 写入 25 个会话，每个传 3 张原图；中途访问 sess-0 验证真正 LRU 续命
+  for (let i = 0; i < 25; i++) {
+    store.setRecentImages(
+      `sess-${i}`,
+      [
+        `data:image/png;base64,IMG_${i}_A`,
+        `data:image/png;base64,IMG_${i}_B`,
+        `data:image/png;base64,IMG_${i}_C`,
+      ],
+      baseNow + i * 1000,
+    );
+    if (i === 10) {
+      // 刷新 sess-0 的 LRU 顺序
+      assert.equal(store.getRecentImages('sess-0', baseNow + i * 1000 + 500).length, 2);
+    }
+  }
+
+  // 每会话最多保留 2 张
+  assert.deepEqual(store.getRecentImages('sess-24', baseNow + 30_000), [
+    'data:image/png;base64,IMG_24_A',
+    'data:image/png;base64,IMG_24_B',
+  ]);
+  // sess-0 因被访问过应保留；sess-1..sess-5（最久未用的 5 个）应被淘汰
+  assert.equal(store.getRecentImages('sess-0', baseNow + 30_000).length, 2);
+  let aliveCount = 0;
+  for (let i = 0; i < 25; i++) {
+    if (store.getRecentImages(`sess-${i}`, baseNow + 30_000).length > 0) aliveCount++;
+  }
+  assert.equal(aliveCount, 20, '活跃原图缓存会话数必须严格封顶在 20');
+  assert.deepEqual(store.getRecentImages('sess-1', baseNow + 30_000), []);
+  assert.deepEqual(store.getRecentImages('sess-5', baseNow + 30_000), []);
+
+  // 超过 30 分钟自动过期
+  assert.deepEqual(store.getRecentImages('sess-24', baseNow + 24_000 + RECENT_IMAGE_TTL_MS), []);
+
+  // 写入历史与落盘后，验证磁盘 JSON 绝对不包含任何 data:image base64 数据
+  store.appendHistory(
+    'sess-24',
+    {
+      role: 'user',
+      content: '看图',
+      timestamp: Date.now(),
+      screenshotUrls: ['data:image/png;base64,SHOULD_NEVER_PERSIST'],
+      hadImage: true,
+    },
+    16,
+  );
+  store.flushNow();
+  const diskContent = await fs.readFile(stateFile, 'utf8');
+  assert.doesNotMatch(diskContent, /data:image/i, 'session-state.json 严禁落盘任何 base64 图片数据');
+  assert.doesNotMatch(diskContent, /IMG_24_A|SHOULD_NEVER_PERSIST/);
+
+  // clearTask / clearSession 立即清理内存原图
+  store.clearTask('sess-24');
+  assert.deepEqual(store.getRecentImages('sess-24', baseNow + 30_000), []);
 });

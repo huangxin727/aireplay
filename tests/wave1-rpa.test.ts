@@ -916,7 +916,146 @@ test('readVisitorMessages 正确提取气泡中的语音/视频/文件占位标�
     assert.deepEqual(messages[0].audioUrls, ['https://res.qiyukf.net/voice-1.mp3']);
     assert.equal(messages[1].text, VIDEO_MEDIA_PLACEHOLDER);
     assert.equal(messages[2].text, FILE_MEDIA_PLACEHOLDER);
+
+    // 微信专属群多人发言人提取：区分 张医生 / 王护士，过滤 访客 / 12:30 / 超长文本 等噪声
+    await page.setContent(`
+      <div class="msg-item">
+        <div class="msg msg-left">
+          <div class="msg-name">张医生 <span class="msg-time">12:30</span></div>
+          <div class="msg-bubble">医保结算报错怎么处理</div>
+        </div>
+      </div>
+      <div class="msg-item">
+        <div class="sender-nick">王护士</div>
+        <div class="msg msg-left">
+          <div class="msg-bubble">打印机打不出来小票</div>
+        </div>
+      </div>
+      <div class="msg-item">
+        <div class="msg msg-left">
+          <div class="user-name">访客</div>
+          <div class="msg-bubble">过滤默认访客占位名</div>
+        </div>
+      </div>
+      <div class="msg-item">
+        <div class="msg msg-left">
+          <div class="member-name">12:30</div>
+          <div class="msg-bubble">过滤纯时间占位</div>
+        </div>
+      </div>
+      <div class="msg-item">
+        <div class="msg msg-left">
+          <div class="author-name">这是一个超过二十四个字的超级长无效占位昵称文本绝对应该被过滤掉</div>
+          <div class="msg-bubble">过滤超长昵称</div>
+        </div>
+      </div>
+    `);
+    const groupMessages = await (rpa as any).readVisitorMessages(page.mainFrame());
+    assert.equal(groupMessages.length, 5);
+    assert.equal(groupMessages[0].speaker, '张医生');
+    assert.equal(groupMessages[0].text, '医保结算报错怎么处理');
+    assert.equal(groupMessages[1].speaker, '王护士');
+    assert.equal(groupMessages[1].text, '打印机打不出来小票');
+    assert.equal(groupMessages[2].speaker, undefined);
+    assert.equal(groupMessages[3].speaker, undefined);
+    assert.equal(groupMessages[4].speaker, undefined);
   } finally {
     await browser.close();
   }
+});
+
+test('RPA 将访客气泡 speaker 完整透传给 orchestrator.decide 与 recordExchange（含 dry_run pendingDraftMeta）', async () => {
+  const store = new InMemorySessionStore();
+  const seenDecideSpeakers: Array<string | undefined> = [];
+  const seenRecordedSpeakers: Array<string | undefined> = [];
+  const pendingDrafts = new Map<string, Record<string, unknown>>();
+  let runMode: 'auto' | 'dry_run' = 'auto';
+
+  const mockRuntime = {
+    getMode: () => runMode,
+    upsertSession: () => {},
+    setSessionAiStage: () => {},
+    addLog: () => {},
+    appendSessionMessage: () => {},
+    setSessionTakeover: () => {},
+    recordDecision: () => {},
+    recordReply: () => {},
+    recordPendingDraft: (sid: string, _title: string, draft: Record<string, unknown>) => {
+      pendingDrafts.set(sid, draft);
+    },
+    clearPendingDraft: (sid: string) => {
+      pendingDrafts.delete(sid);
+    },
+    getSessionDetail: (sid: string) => ({
+      title: '康宁专属群',
+      pendingDraft: pendingDrafts.get(sid),
+      aiStage: 'draft_ready',
+      status: 'ai',
+    }),
+  };
+  const mockOrchestrator = {
+    decide: async (input: { speaker?: string }) => {
+      seenDecideSpeakers.push(input.speaker);
+      return {
+        action: 'reply',
+        source: 'kb_rag_llm',
+        replyText: '收到，请先检查对应设置。',
+        hits: [],
+      };
+    },
+    recordExchange: (
+      _sid: string,
+      _u: string,
+      _a: string,
+      _s: unknown,
+      _h: unknown,
+      _v: unknown,
+      meta?: { speaker?: string },
+    ) => {
+      seenRecordedSpeakers.push(meta?.speaker);
+    },
+  };
+  const speakerRpa = new QiyuWorkbenchRpa({
+    config: {
+      rpa: { headless: true, sendHandoffMessage: false, autoTransfer: false, transferTarget: '客服组' },
+      session: { debounceMs: 0 },
+      vision: { enabled: false },
+      asr: { enabled: false, baseUrl: '', apiKey: '', model: 'qwen-audio-3.0-asr-flash', timeoutMs: 8000 },
+      console: { alertWebhookUrl: '', alertCooldownMs: 600_000 },
+    } as any,
+    orchestrator: mockOrchestrator as any,
+    store,
+    runtime: mockRuntime as any,
+  });
+  let currentTurn = [{ text: '医保结算报错', imageUrls: [] as string[], speaker: '张医生', afterStaff: true }];
+  let currentSid = 'session-group-auto';
+  Object.assign(speakerRpa, {
+    resolveWorkbenchPage: () => ({ url: () => 'https://ysb08.qiyukf.com/chat/?id=88' }),
+    resolveChatFrame: async () => ({ frame: {}, input: {} }),
+    activateSessionInSidebar: async () => true,
+    readActiveSessionId: async () => currentSid,
+    readActiveSessionTitle: async () => '康宁专属群',
+    hasTransferNotice: async () => false,
+    readVisitorMessages: async () => currentTurn,
+    syncSessionTimelineFromDom: async () => ({ visitor: true, staff: false }),
+    readMessageTexts: async () => [],
+    isLastMessageFromVisitor: async () => true,
+    fillAndOptionallySend: async (_f: unknown, _i: unknown, _s: string, _t: string, _h: boolean, forceSend = false) =>
+      runMode === 'auto' || forceSend,
+  });
+
+  await (speakerRpa as any).processActiveSession({}, {}, {}, true);
+  assert.deepEqual(seenDecideSpeakers, ['张医生']);
+  assert.deepEqual(seenRecordedSpeakers, ['张医生']);
+
+  runMode = 'dry_run';
+  currentSid = 'session-group-dry';
+  currentTurn = [{ text: '打印机打不出来', imageUrls: [], speaker: '王护士', afterStaff: true }];
+  await (speakerRpa as any).processActiveSession({}, {}, {}, true);
+  assert.equal((speakerRpa as any).pendingDraftMeta.get('session-group-dry')?.speaker, '王护士');
+  const createdAt = pendingDrafts.get('session-group-dry')?.createdAt as number;
+  const sendRes = await speakerRpa.sendPendingDraft('session-group-dry', undefined, createdAt);
+  assert.equal(sendRes.ok, true);
+  assert.deepEqual(seenDecideSpeakers, ['张医生', '王护士']);
+  assert.deepEqual(seenRecordedSpeakers, ['张医生', '王护士']);
 });
