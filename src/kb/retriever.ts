@@ -575,8 +575,12 @@ export class KnowledgeBaseRetriever {
       }
     }
 
+    const normQuery = corrected.trim().toLowerCase();
+    const isExactFaq = (h: KnowledgeHit): number =>
+      h.item.isFaq && h.item.question?.trim().toLowerCase() === normQuery ? 1 : 0;
+
     return Array.from(merged.values())
-      .sort((a, b) => b.score - a.score)
+      .sort((a, b) => b.score - a.score || isExactFaq(b) - isExactFaq(a))
       .slice(0, topK);
   }
 
@@ -662,7 +666,9 @@ export class KnowledgeBaseRetriever {
       }
     }
 
-    scored.sort((a, b) => b.score - a.score);
+    const isExactFaq = (h: KnowledgeHit): number =>
+      h.item.isFaq && h.item.question?.trim().toLowerCase() === normalizedQuery ? 1 : 0;
+    scored.sort((a, b) => b.score - a.score || isExactFaq(b) - isExactFaq(a));
     return scored;
   }
 }

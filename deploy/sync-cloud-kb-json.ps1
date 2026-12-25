@@ -3,7 +3,8 @@
   [string]$User = "root",
   [string]$RemoteDir = "/opt/crm-aireqlay",
   [int]$ConsolePort = 3000,
-  [bool]$UpdateCloudEnv = $true
+  [bool]$UpdateCloudEnv = $true,
+  [bool]$IncludeRepliesAndGuides = $true
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,7 +15,8 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $ArchivePath = Join-Path $env:TEMP "crm-kb-json-sync-$Stamp.tar.gz"
 
-# 严格白名单：仅同步 5 份纯 JSON 知识资产，绝不触碰 .reviewed-cases / .console-rules / 人工现场补充知识库.xlsx / data
+# 严格白名单：仅同步 5 份纯 JSON 知识资产，及可选的常用语 Excel + 已复核图解指南（.png / .approved.json）
+# 绝不触碰 .reviewed-cases / .console-rules / 人工现场补充知识库.xlsx / data
 $TargetFiles = @(
   "knowledge/.manual-image-guides.json",
   "knowledge/.approved-playbooks.json",
@@ -23,7 +25,20 @@ $TargetFiles = @(
   "knowledge/.similar-questions.json"
 )
 
-Write-Host "1/4 检查本地待同步的纯 JSON 知识资产..." -ForegroundColor Cyan
+if ($IncludeRepliesAndGuides) {
+  $TargetFiles += "knowledge/七鱼官方常用语知识库.xlsx"
+  $FieldGuidesDir = Join-Path $ProjectRoot "knowledge/.field-guides"
+  if (Test-Path $FieldGuidesDir -PathType Container) {
+    $guideFiles = Get-ChildItem -Path $FieldGuidesDir -File | Where-Object {
+      $_.Name -like "*.png" -or $_.Name -like "*.approved.json"
+    } | Sort-Object Name
+    foreach ($gf in $guideFiles) {
+      $TargetFiles += ("knowledge/.field-guides/{0}" -f $gf.Name)
+    }
+  }
+}
+
+Write-Host "1/4 检查本地待同步的知识资产（白名单）..." -ForegroundColor Cyan
 $ExistingItems = @()
 foreach ($rel in $TargetFiles) {
   $abs = Join-Path $ProjectRoot $rel
@@ -37,10 +52,10 @@ foreach ($rel in $TargetFiles) {
 }
 
 if ($ExistingItems.Count -eq 0) {
-  throw "本地未找到任何可同步的 knowledge/.*.json 文件，已中止。"
+  throw "本地未找到任何可同步的知识资产文件，已中止。"
 }
 
-Write-Host ("2/4 打包 {0} 份 JSON 资产..." -f $ExistingItems.Count) -ForegroundColor Cyan
+Write-Host ("2/4 打包 {0} 份知识资产..." -f $ExistingItems.Count) -ForegroundColor Cyan
 Push-Location $ProjectRoot
 try {
   if (Test-Path $ArchivePath) { Remove-Item -Force $ArchivePath }
@@ -64,7 +79,7 @@ $RemoteScript = @'
 set -euo pipefail
 cd __REMOTE_DIR__
 
-# === 1. 自动备份云端现有 knowledge/.*.json 与 .env.cloud（滚动保留最近 10 份） ===
+# === 1. 自动备份云端现有 knowledge/.*.json、常用语表、.field-guides 与 .env.cloud（滚动保留最近 10 份） ===
 mkdir -p backups knowledge
 BACKUP_STAMP=$(date +%Y%m%d-%H%M%S)
 BACKUP_FILE="backups/kb-json-pre-sync-${BACKUP_STAMP}.tar.gz"
@@ -73,19 +88,22 @@ BACKUP_ITEMS=()
 for f in knowledge/.*.json; do
   [ -f "$f" ] && BACKUP_ITEMS+=("$f")
 done
+[ -f "knowledge/七鱼官方常用语知识库.xlsx" ] && BACKUP_ITEMS+=("knowledge/七鱼官方常用语知识库.xlsx")
+[ -d "knowledge/.field-guides" ] && BACKUP_ITEMS+=("knowledge/.field-guides")
 if [ ${#BACKUP_ITEMS[@]} -gt 0 ]; then
   tar -czf "${BACKUP_FILE}" "${BACKUP_ITEMS[@]}"
-  echo "已自动备份云端原知识 JSON 与 .env.cloud：__REMOTE_DIR__/${BACKUP_FILE}"
+  echo "已自动备份云端原知识资产与 .env.cloud：__REMOTE_DIR__/${BACKUP_FILE}"
   ls -1t backups/kb-json-pre-sync-*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f || true
 else
-  echo "云端尚无旧 knowledge/.*.json 或 .env.cloud，跳过备份。"
+  echo "云端尚无旧知识资产或 .env.cloud，跳过备份。"
 fi
 
-# === 2. 仅解压 5 份目标 JSON（绝不覆盖 .reviewed-cases / .console-rules / 人工现场补充知识库.xlsx / data） ===
+# === 2. 仅解压白名单资产（绝不覆盖 .reviewed-cases / .console-rules / 人工现场补充知识库.xlsx / data） ===
 tar -xzf kb-json-sync.tar.gz
 rm -f kb-json-sync.tar.gz
-echo "已更新云端知识 JSON 资产："
-ls -lh knowledge/.manual-image-guides.json knowledge/.approved-playbooks.json knowledge/.lookup-tables.json knowledge/.collect-handoff-flows.json knowledge/.similar-questions.json 2>/dev/null || true
+echo "已更新云端知识资产："
+ls -lh knowledge/.manual-image-guides.json knowledge/.approved-playbooks.json knowledge/.lookup-tables.json knowledge/.collect-handoff-flows.json knowledge/.similar-questions.json "knowledge/七鱼官方常用语知识库.xlsx" 2>/dev/null || true
+ls -lh knowledge/.field-guides/*.png knowledge/.field-guides/*.approved.json 2>/dev/null || true
 
 # === 3. 可选：安全增量更新 .env.cloud 中的非敏感模型与检索项（严禁覆盖 Key/密码/Webhook） ===
 upsert_env_key() {

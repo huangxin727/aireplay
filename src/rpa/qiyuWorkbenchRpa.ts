@@ -15,6 +15,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium, type BrowserContext, type Frame, type Locator, type Page } from 'playwright';
 import type { ReplyOrchestrator } from '../ai/orchestrator.js';
+import { transcribeAudioBuffer, type AsrTranscribeParams } from '../ai/asr.js';
 import type { VisionAnalysis } from '../ai/vision.js';
 import type { AppConfig } from '../config/env.js';
 import type { PendingTopic, SessionStore } from '../store/memoryStore.js';
@@ -28,6 +29,15 @@ export const VISITOR_IMAGE_MAX_SIDE = 1600;
 export const VOICE_MEDIA_PLACEHOLDER = '[客户发送了语音消息]';
 export const VIDEO_MEDIA_PLACEHOLDER = '[客户发送了视频/录屏]';
 export const FILE_MEDIA_PLACEHOLDER = '[客户发送了文件]';
+export const ANTI_SPAM_WINDOW_MS = 60_000;
+export const ANTI_SPAM_MAX_REPLIES_IN_WINDOW = 3;
+export const ANTI_SPAM_MUTE_DURATION_MS = 10 * 60_000;
+export const AUDIO_FETCH_TIMEOUT_MS = 8_000;
+export const AUDIO_FETCH_MAX_BYTES = 5 * 1024 * 1024;
+
+export type VisitorBubbleWithMedia = VisitorBubble & {
+  audioUrls?: string[];
+};
 
 export interface NonTextMediaFallbackDecision {
   action: 'reply' | 'handoff';
@@ -132,6 +142,7 @@ export interface WorkbenchRpaDeps {
   runtime: RpaRuntimeController;
   selectors?: QiyuWorkbenchSelectors;
   alertNotifier?: AlertNotifier;
+  transcribeAudio?: (params: AsrTranscribeParams) => Promise<string | null>;
 }
 
 /** 清理企微群聊中开头的 "@机器人名 " 前缀，便于知识库检索 */
@@ -237,6 +248,8 @@ export class QiyuWorkbenchRpa {
   private readonly aiSentTexts = new Map<string, Set<string>>();
   /** 60 秒短时防重发幂等锁（sessionId::normalizedText -> sentAt），防止重复点击或重试导致双发 */
   private readonly recentSentReplies = new Map<string, number>();
+  /** 单会话/单群防刷屏频率窗口（sessionId -> 最近 60 秒内自动发送时间戳列表） */
+  private readonly recentAutoReplyTimestamps = new Map<string, number[]>();
   /** 仅记录实际打开核对过的会话。扫描到另一行变化并不代表已读取。 */
   private readonly sidebarRowSnapshots = new Map<string, {snapshot:string; checkedAt:number; sessionId:string}>();
   private readonly sidebarAttempts = new Map<string, number>();
@@ -274,12 +287,14 @@ export class QiyuWorkbenchRpa {
   private readonly initialHeadless: boolean;
   private readonly vncManager: VncManager;
   private readonly alertNotifier: AlertNotifier;
+  private readonly transcribeAudio: (params: AsrTranscribeParams) => Promise<string | null>;
   private relaunching = false;
   private vncManualSessionActive = false;
 
   constructor(private readonly deps: WorkbenchRpaDeps) {
     this.selectors = deps.selectors ?? DEFAULT_QIYU_SELECTORS;
     this.initialHeadless = deps.config?.rpa?.headless ?? true;
+    this.transcribeAudio = deps.transcribeAudio ?? transcribeAudioBuffer;
     this.alertNotifier =
       deps.alertNotifier ??
       new AlertNotifier(
@@ -292,6 +307,34 @@ export class QiyuWorkbenchRpa {
         await this.stopVncLoginSession();
       },
     });
+  }
+
+  private recordAutoReplyTimestamp(sessionId: string, now = Date.now()): number {
+    const cutoff = now - ANTI_SPAM_WINDOW_MS;
+    const prev = (this.recentAutoReplyTimestamps.get(sessionId) ?? []).filter((ts) => ts > cutoff);
+    prev.push(now);
+    this.recentAutoReplyTimestamps.set(sessionId, prev);
+    if (this.recentAutoReplyTimestamps.size > 500) {
+      for (const [sid, list] of this.recentAutoReplyTimestamps.entries()) {
+        const fresh = list.filter((ts) => ts > cutoff);
+        if (fresh.length > 0) this.recentAutoReplyTimestamps.set(sid, fresh);
+        else this.recentAutoReplyTimestamps.delete(sid);
+      }
+    }
+    return prev.length;
+  }
+
+  private isAntiSpamTriggered(sessionId: string, now = Date.now()): boolean {
+    const list = this.recentAutoReplyTimestamps.get(sessionId);
+    if (!list?.length) return false;
+    const cutoff = now - ANTI_SPAM_WINDOW_MS;
+    const fresh = list.filter((ts) => ts > cutoff);
+    if (fresh.length === 0) {
+      this.recentAutoReplyTimestamps.delete(sessionId);
+      return false;
+    }
+    this.recentAutoReplyTimestamps.set(sessionId, fresh);
+    return fresh.length >= ANTI_SPAM_MAX_REPLIES_IN_WINDOW;
   }
 
   private dispatchHandoffTicket(ticket: HandoffTicketInput): void {
@@ -1624,6 +1667,49 @@ export class QiyuWorkbenchRpa {
       return false;
     }
 
+    // 单会话/单群防刷屏频率冷却：60 秒内连续自动回复 ≥3 次后主动静默退让并静音 10 分钟
+    if (this.isAntiSpamTriggered(sessionId)) {
+      this.decisions.cancel(sessionId);
+      this.lastVisitorFingerprint.set(sessionId, fingerprint);
+      const reason = '60秒内高频连发防刷屏退让';
+      this.deps.store.muteSession?.(sessionId, ANTI_SPAM_MUTE_DURATION_MS, reason);
+      this.deps.runtime.upsertSession(sessionId, {
+        title: sessionTitle,
+        lastVisitorText: latestMsg.text || (latestMsg.imageUrls.length > 0 ? '[图片截图]' : ''),
+      });
+      this.deps.runtime.setSessionAiStage(
+        sessionId,
+        sessionTitle,
+        'handoff',
+        '防刷屏退让：60秒内已连续自动回复≥3次，静默转人工并开启10分钟冷却',
+        true,
+      );
+      this.deps.runtime.appendSessionMessage(sessionId, sessionTitle, {
+        role: 'system',
+        text: `触发单会话防刷屏保护：60秒内已连续自动回复≥${ANTI_SPAM_MAX_REPLIES_IN_WINDOW}次，静默退让并冷却10分钟`,
+      });
+      this.deps.runtime.setSessionTakeover(
+        sessionId,
+        true,
+        reason,
+        '单会话60秒内高频连发≥3次，AI已自动静默退让防刷屏并开启10分钟冷却',
+      );
+      this.deps.runtime.addLog(
+        'warn',
+        `触发单会话防刷屏保护 [${sessionTitle}]：60秒内已连续自动回复 ≥${ANTI_SPAM_MAX_REPLIES_IN_WINDOW} 次，静默退让并静音 10 分钟`,
+        sessionId,
+      );
+      this.dispatchHandoffTicket({
+        sessionId,
+        visitorName: sessionTitle,
+        category: '单群防刷屏退让',
+        customerQuery: latestMsg.text || '（见会话记录）',
+        reason,
+        handoffSummary: '60秒内高频连发≥3次，AI自动静默退让并开启10分钟冷却，建议人工跟进',
+      });
+      return false;
+    }
+
     const work = this.decisions.get(sessionId);
     if (work && (work.state === 'running' || work.state === 'queued')) return false;
     if (work?.state === 'failed' && !this.decisions.needsVisit(sessionId)) return false;
@@ -1692,18 +1778,46 @@ export class QiyuWorkbenchRpa {
       return false;
     }
 
-    // 非文本媒体（纯语音/纯视频/纯文件）兜底承接：严禁静默无视，按规则礼貌引导或直接转人工；
+    // 非文本媒体（纯语音/纯视频/纯文件）兜底承接：
+    // 若语音气泡抓到了音频链接且已开启云端 ASR，优先尝试语音转文字；失败或无音频流时 100% 无缝降级回原引导/转人工逻辑
+    const currentBubbles = visitorMsgs.filter((m) => m.afterStaff);
+    const turnBubbles = currentBubbles.length ? currentBubbles : [latestMsg];
+    let effectiveCleanText = cleanText;
+    const turnAudioUrls = Array.from(
+      new Set(turnBubbles.flatMap((b) => b.audioUrls ?? []).filter(Boolean)),
+    ).slice(0, 2);
+    if (
+      effectiveCleanText.includes(VOICE_MEDIA_PLACEHOLDER) &&
+      turnAudioUrls.length > 0 &&
+      this.deps.config.asr?.enabled
+    ) {
+      const transcripts = await this.transcribeTurnVoiceUrls(frame, turnAudioUrls, sessionId);
+      if (transcripts.length > 0) {
+        const asrSegment = `[客户语音转文字]: ${transcripts.join('；')}`;
+        const nonVoicePart = effectiveCleanText.replace(/\[客户发送了语音消息\]/g, '').trim();
+        effectiveCleanText = nonVoicePart ? `${nonVoicePart}\n${asrSegment}` : asrSegment;
+        this.deps.runtime.upsertSession(sessionId, {
+          title: sessionTitle,
+          lastVisitorText: effectiveCleanText,
+        });
+        this.deps.runtime.addLog(
+          'info',
+          `已通过云端 ASR 转写客户语音 (${transcripts.length}条): "${asrSegment.slice(0, 80)}"`,
+          sessionId,
+        );
+      }
+    }
+
     // 若会话正处于前置收料状态（collectHandoffId），纯文件附件需透传给编排器以触发收齐秒转人工
     const hasPendingCollectHandoff = Boolean(
       (diagnosis as { collectHandoffId?: string } | undefined)?.collectHandoffId,
     );
-    const currentBubbles = visitorMsgs.filter((m) => m.afterStaff);
     const recentUserTexts = history.filter((m) => m.role === 'user').map((m) => m.content);
     const mediaFallback =
-      hasPendingCollectHandoff && cleanText.includes(FILE_MEDIA_PLACEHOLDER)
+      hasPendingCollectHandoff && effectiveCleanText.includes(FILE_MEDIA_PLACEHOLDER)
         ? null
-        : evaluateNonTextMediaFallback(cleanText, rawImageUrls.length, {
-            turnBubbles: currentBubbles.length ? currentBubbles : [latestMsg],
+        : evaluateNonTextMediaFallback(effectiveCleanText, rawImageUrls.length, {
+            turnBubbles,
             recentUserTexts,
           });
     if (mediaFallback) {
@@ -1726,13 +1840,13 @@ export class QiyuWorkbenchRpa {
           sessionId,
           visitorName: sessionTitle,
           category: mediaFallback.category,
-          customerQuery: cleanText,
+          customerQuery: effectiveCleanText,
           reason: mediaFallback.reason,
           handoffSummary: mediaFallback.reason,
         });
         if (this.deps.config.rpa.sendHandoffMessage && mediaFallback.replyText) {
           await this.fillAndOptionallySend(frame, inputLocator, sessionId, mediaFallback.replyText, true);
-          await frame.waitForTimeout(450);
+          await frame.waitForTimeout?.(450);
         }
         if (
           this.deps.config.rpa.autoTransfer &&
@@ -1755,7 +1869,8 @@ export class QiyuWorkbenchRpa {
         fingerprint,
       );
       if (sentMediaReply) {
-        this.deps.orchestrator.recordExchange(sessionId, cleanText, mediaFallback.replyText, undefined, false, undefined, {
+        this.recordAutoReplyTimestamp(sessionId);
+        this.deps.orchestrator.recordExchange(sessionId, effectiveCleanText, mediaFallback.replyText, undefined, false, undefined, {
           clarification: true,
         });
         this.deps.runtime.recordReply(
@@ -1770,7 +1885,7 @@ export class QiyuWorkbenchRpa {
           text: mediaFallback.replyText,
           source: 'clarify',
           visitorText: displayVisitorText,
-          rawVisitorText: cleanText,
+          rawVisitorText: effectiveCleanText,
           createdAt: Date.now(),
         });
         this.pendingDraftMeta.set(sessionId, {
@@ -1796,7 +1911,7 @@ export class QiyuWorkbenchRpa {
       return this.deps.orchestrator.decide({
         sessionId,
         uid: sessionId,
-        userText: cleanText,
+        userText: effectiveCleanText,
         priorSolution: latestMsg.priorSolution,
         images: imageDataUrls,
         expectedImages: visionImageUrls.length,
@@ -1955,7 +2070,7 @@ export class QiyuWorkbenchRpa {
         sessionId,
         visitorName: sessionTitle,
         category: extDecision.handoffTicket?.category || diagnosis?.module,
-        customerQuery: extDecision.handoffTicket?.customerQuery || cleanText,
+        customerQuery: extDecision.handoffTicket?.customerQuery || effectiveCleanText,
         collectedFacts: collectedFacts.length > 0 ? collectedFacts : undefined,
         imageSummary: extDecision.handoffTicket?.imageSummary || decision.vision?.summary,
         reason: extDecision.handoffTicket?.reason || decision.reason,
@@ -2001,7 +2116,7 @@ export class QiyuWorkbenchRpa {
           sendError: draftWarning,
           source: decision.source,
           visitorText: displayVisitorText,
-          rawVisitorText: cleanText,
+          rawVisitorText: effectiveCleanText,
           diagnosis: diagnosisText,
           replyImages: decision.replyImages,
           createdAt: Date.now(),
@@ -2023,11 +2138,12 @@ export class QiyuWorkbenchRpa {
       }
       return true;
     }
+    this.recordAutoReplyTimestamp(sessionId);
     this.pendingDraftMeta.delete(sessionId);
     if (latestMsg.priorSolution?.reopened) this.deps.store.clearTask(sessionId);
     this.deps.orchestrator.recordExchange(
       sessionId,
-      cleanText,
+      effectiveCleanText,
       decision.replyText,
       carry ? rawImageUrls : undefined,
       rawImageUrls.length > 0,
@@ -3967,11 +4083,11 @@ export class QiyuWorkbenchRpa {
   }
 
   /**
-   * 读取所有访客消息气泡，同时提取文字内容与截图 <img> URL（自动过滤小表情和头像）。
+   * 读取所有访客消息气泡，同时提取文字内容、截图 <img> URL 及语音音频流 URL（自动过滤小表情和头像）。
    */
   private async readVisitorMessages(
     frame: Frame,
-  ): Promise<VisitorBubble[]> {
+  ): Promise<VisitorBubbleWithMedia[]> {
     for (const sel of this.selectors.visitorMessages) {
       const loc = frame.locator(sel);
       const count = await loc.count();
@@ -4062,6 +4178,39 @@ export class QiyuWorkbenchRpa {
               Boolean(
                 imgRoot.querySelector('audio, [class*="voice" i], [class*="audio" i]'),
               );
+            const audioUrlSet = new Set<string>();
+            if (hasVoice) {
+              const rawAudioUrls: Array<string | null | undefined> = [
+                imgRoot instanceof HTMLAudioElement ? imgRoot.currentSrc || imgRoot.getAttribute('src') : undefined,
+                imgRoot.getAttribute('data-audio-url'),
+                imgRoot.getAttribute('data-voice-url'),
+                imgRoot.getAttribute('data-url'),
+              ];
+              for (const audioEl of Array.from(imgRoot.querySelectorAll('audio'))) {
+                rawAudioUrls.push((audioEl as HTMLAudioElement).currentSrc || audioEl.getAttribute('src'));
+              }
+              for (const srcEl of Array.from(imgRoot.querySelectorAll('source[src]'))) {
+                rawAudioUrls.push(srcEl.getAttribute('src'));
+              }
+              for (const dataEl of Array.from(imgRoot.querySelectorAll('[data-audio-url], [data-voice-url], [data-url], [data-src]'))) {
+                rawAudioUrls.push(
+                  dataEl.getAttribute('data-audio-url'),
+                  dataEl.getAttribute('data-voice-url'),
+                  dataEl.getAttribute('data-url'),
+                );
+                const ds = dataEl.getAttribute('data-src');
+                if (ds && /\.(?:mp3|wav|ogg|m4a|amr|webm|aac|silk)(?:$|[?#])|audio|voice/i.test(ds)) {
+                  rawAudioUrls.push(ds);
+                }
+              }
+              for (const rawUrl of rawAudioUrls) {
+                const candidate = (rawUrl || '').trim();
+                if (candidate && /^(?:https?:\/\/|blob:|data:audio\/)/i.test(candidate)) {
+                  audioUrlSet.add(candidate);
+                }
+              }
+            }
+            const audioUrls = Array.from(audioUrlSet);
             const hasFile =
               imgRoot.matches('[class*="file-msg" i], [class*="msg-file" i], [class*="file-card" i], [class*="file-box" i], [class*="file-item" i], [class*="attachment" i]') ||
               Boolean(
@@ -4074,7 +4223,7 @@ export class QiyuWorkbenchRpa {
             const afterStaff = !anchor || Boolean(anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
             const item = el.closest<HTMLElement>(selector)?.dataset;
             const messageId = item?.msgId || item?.messageId || item?.msgid;
-            return { text, imageUrls: imgs, afterStaff, messageId, staffAnchor };
+            return { text, imageUrls: imgs, ...(audioUrls.length > 0 ? { audioUrls } : {}), afterStaff, messageId, staffAnchor };
           })
           .filter((item) => item.text.length > 0 || item.imageUrls.length > 0);
         // 重新进入时，上一轮如果只回答频率，仅提取紧邻问题中的业务名用于确认。
@@ -4095,6 +4244,106 @@ export class QiyuWorkbenchRpa {
       }
     }
     return [];
+  }
+
+  /**
+   * 安全抓取语音气泡音频字节（超时 8s、上限 5MB）并调用云端 ASR 转写；
+   * 任意抓取/格式/网络失败均安全降级返回空数组，不阻断主流程。
+   */
+  private async fetchAudioBuffer(
+    frame: Frame,
+    url: string,
+  ): Promise<{ buffer: Buffer; mimeType?: string } | null> {
+    try {
+      if (url.startsWith('data:audio/')) {
+        const match = /^data:(audio\/[a-z0-9.+-]+);base64,(.+)$/i.exec(url);
+        if (!match) return null;
+        const buf = Buffer.from(match[2], 'base64');
+        if (buf.byteLength === 0 || buf.byteLength > AUDIO_FETCH_MAX_BYTES) return null;
+        return { buffer: buf, mimeType: match[1].toLowerCase() };
+      }
+
+      if (url.startsWith('blob:')) {
+        const res = await frame
+          .evaluate(
+            async ({ blobUrl, timeoutMs, maxBytes }: { blobUrl: string; timeoutMs: number; maxBytes: number }) => {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), timeoutMs);
+              try {
+                const resp = await fetch(blobUrl, { signal: controller.signal });
+                if (!resp.ok) return null;
+                const ab = await resp.arrayBuffer();
+                if (ab.byteLength === 0 || ab.byteLength > maxBytes) return null;
+                const bytes = new Uint8Array(ab);
+                let bin = '';
+                const chunk = 0x8000;
+                for (let i = 0; i < bytes.length; i += chunk) {
+                  bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+                }
+                return {
+                  base64: btoa(bin),
+                  mimeType: (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase() || undefined,
+                };
+              } finally {
+                clearTimeout(timer);
+              }
+            },
+            { blobUrl: url, timeoutMs: AUDIO_FETCH_TIMEOUT_MS, maxBytes: AUDIO_FETCH_MAX_BYTES },
+          )
+          .catch(() => null);
+        if (!res?.base64) return null;
+        const buf = Buffer.from(res.base64, 'base64');
+        if (buf.byteLength === 0 || buf.byteLength > AUDIO_FETCH_MAX_BYTES) return null;
+        return { buffer: buf, mimeType: res.mimeType };
+      }
+
+      if (/^https?:\/\//i.test(url)) {
+        const reqCtx = frame.page?.()?.context?.()?.request;
+        if (!reqCtx) return null;
+        const resp = await reqCtx.get(url, { timeout: AUDIO_FETCH_TIMEOUT_MS });
+        if (!resp.ok()) return null;
+        const lenHeader = Number(resp.headers()['content-length'] || '0');
+        if (Number.isFinite(lenHeader) && lenHeader > AUDIO_FETCH_MAX_BYTES) return null;
+        const buf = await resp.body();
+        if (buf.byteLength === 0 || buf.byteLength > AUDIO_FETCH_MAX_BYTES) return null;
+        const mimeType = (resp.headers()['content-type'] || '').split(';')[0].trim().toLowerCase() || undefined;
+        return { buffer: buf, mimeType };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async transcribeTurnVoiceUrls(
+    frame: Frame,
+    audioUrls: string[],
+    sessionId: string,
+  ): Promise<string[]> {
+    const asrCfg = this.deps.config.asr;
+    if (!asrCfg?.enabled) return [];
+    const transcripts: string[] = [];
+    for (const audioUrl of audioUrls) {
+      try {
+        const fetched = await this.fetchAudioBuffer(frame, audioUrl);
+        if (!fetched || fetched.buffer.byteLength === 0) continue;
+        const text = await this.transcribeAudio({
+          audioBuffer: fetched.buffer,
+          mimeType: fetched.mimeType,
+          config: asrCfg,
+        });
+        if (text?.trim()) {
+          transcripts.push(text.trim());
+        }
+      } catch (err) {
+        this.deps.runtime?.addLog(
+          'warn',
+          `语音音频抓取或 ASR 转写异常，已自动降级为兜底引导: ${err instanceof Error ? err.message : String(err)}`,
+          sessionId,
+        );
+      }
+    }
+    return transcripts;
   }
 
   /**

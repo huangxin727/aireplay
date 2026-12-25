@@ -63,6 +63,55 @@ export function detectUserRejectsAi(text: string): boolean {
   );
 }
 
+const TROUBLESHOOT_BUSINESS_RE =
+  /报错|失败|打不开|进不去|登不上|打印不出|打印不了|打不出|码上放心|马上放心|药师帮|医保|追溯码|采购入库|退费|退药|盘点|处方|建档|不会操作|怎么操作|怎么弄|怎么设置|在哪里|找不到|看不到|修改|删除|发票|卫健|数据迁移|绑定|下载|安装|账号|密码|收费|挂号|排班|病历|扫码|库存|异常|卡顿|闪退/;
+
+/**
+ * 识别群聊/会话中的纯远程排期沟通短句（如“你好 现在方便远程吗？ OK”“几点方便远程”“明天远程可以吗”）：
+ * - 命中时不再落入“电脑还是手机”通用终端追问，而是平滑转人工安排远程排期；
+ * - 严格排除携带具体业务故障/求助排障的提问（如“码上放心不会操作需要远程帮我绑定”）。
+ */
+export function isRemoteSchedulingChatter(text: string): boolean {
+  const compact = text.trim().toLowerCase().replace(/\s+/g, '');
+  if (!compact || compact.length > 65) return false;
+  if (!/远程/.test(compact)) return false;
+  if (TROUBLESHOOT_BUSINESS_RE.test(compact)) return false;
+  return (
+    /(?:现在|一会儿?|一会|待会|稍后|今天|明天|下午|上午|晚上|几点|什么时候|这会儿)?(?:(?:方不)?方便|(?:能不)?能|可以|行不行|合适).{0,4}远程/.test(compact) ||
+    /远程.{0,6}(?:(?:方不)?方便|可以吗|行吗|行不行|好了吗|开始吗|时间|安排|约一下)/.test(compact) ||
+    /^(?:老师|您好|你好|嗯|好[的啊]?|ok|可以|行|方便|[，,。！!？?])*远程(?:了|吧|ok|可以|行|方便)?(?:[，,。！!？?]|ok|好的|谢谢)*$/.test(compact)
+  );
+}
+
+const GROUP_AD_SPAM_RE =
+  /诚招代理|免费领取|扫码领红包|拼多多砍一刀|砍一刀|转发领|招聘兼职|刷单返现|微商招代理|限时秒杀.*点击|领优惠券.*点击|代开各类发票|全网最低价.*加微/;
+
+const GROUP_INTERNAL_ACK_RE =
+  /^(?:收到(?:了|啦|哦)?|好的?收到(?:了|啦)?|收到好的?|辛苦(?:了|啦|老师)?|好的?辛苦(?:了|啦)?|收到谢谢(?:老师)?|好的?谢谢(?:老师)?|谢谢老师|感谢老师|多谢老师|已处理(?:完|好)?(?:了)?|处理好了?|已完成|已搞定|弄好了?|搞定了?|ok了?|好的?ok|ok好的?|明白(?:了|啦)?|知道了?|了解(?:了)?|已收到|好的呢|嗯嗯?好的?|好的呀|没问题|可以的|行[的呀]?|\[玫瑰\]|\[握手\]|\[抱拳\]|\[强\]|\[ok\]|👍|👌|[，,。！!~～\s])+$/i;
+
+/**
+ * 识别微信专属群内的非提问杂音（纯广告推销、店员内部确认如“收到好的辛苦了/已处理/OK了”）：
+ * - 严格排除真实寒暄问候（如“你好/您好/在吗/请问”）、任何疑问句或含业务关键词的消息，避免误静默真实客户。
+ */
+export function isGroupNonQuestionChatter(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const compact = trimmed.toLowerCase().replace(/\s+/g, '');
+  if (/[？?]|怎么|如何|在哪|哪里|为什么|为啥|能不能|可以吗|是不是|多少|帮我|帮忙|请问|你好|您好|在吗|在不在/.test(compact)) {
+    return false;
+  }
+  if (GROUP_AD_SPAM_RE.test(compact) && !/光谱云诊|处方|医保|追溯码|码上放心|采购入库|退费|退药|病历/.test(compact)) {
+    return true;
+  }
+  if (TROUBLESHOOT_BUSINESS_RE.test(compact)) {
+    return false;
+  }
+  if (compact.length <= 24 && GROUP_INTERNAL_ACK_RE.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * 合规与转人工前置拦截：
  * 命中高风险医疗/投诉/明确转人工关键词时，直接进入人工接管兜底，不交由大模型自由发挥。

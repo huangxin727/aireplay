@@ -29,7 +29,7 @@ const catalog = [{
   condition:'仅用于已完成的采购入库单有效期纠错。优先展示药品行的修改入口，另附原单查找图。保留正式修改图和视频。',
   intro:'电脑端可以这样核对原单上的有效期。',
   observed:'库存 → 采购入库。列表支持按单号、药品名称搜索。打开已完成单据，鼠标移到药品行，右侧显示有效日期和铅笔图标。',
-  steps:['进入【库存】的【采购入库】，按单号或药品名称搜索，点击原单单号。','将鼠标移到对应药品行，核对“有效日期”，点击该行最右侧的铅笔图标。','核对该批药品的有效期，修改后保存。入口不可用时请先核对单据状态。'],
+  steps:['进入【库存】的【采购入库】，按单号或药品名称搜索，点击打开对应采购入库单。','将鼠标移到对应药品行，核对“有效日期”，点击该行最右侧的铅笔图标。','在采购入库单中核对并修改该批药品的有效期后保存。入口不可用时请先核对单据状态。'],
   matches:(q:string)=>/^(?:请问|电脑端?|我|之前|在)*(?:采购)?入库(?:单|时|上|的|这个|药品|把|里)*(?:有效期|有效日期|效期)(?:填错|录错|写错|输错|错|了|要|如何|怎么|在哪|修改|更改|改|呢)+$/.test(q)
     && /修改|更改|怎么改|如何改|在哪改|填错|录错|写错|输错/.test(q),
 },{
@@ -61,7 +61,12 @@ async function read(dir:string,spec:Spec){
     return bytes;
   }));
   const rule=workflows.find(w=>w.id===spec.workflow)!;
-  const hash=createHash('sha256').update(JSON.stringify([spec,String(spec.matches),rule.title,rule.boundary]));
+  const matchSource=String(spec.matches)
+    .replace(/\\u([0-9a-fA-F]{4})/g,(_,hex)=>String.fromCharCode(parseInt(hex,16)))
+    .replace(/\(0,\s*[\w$]+\.([\w$]+)\)/g,'$1')
+    .replace(/\s+/g,'')
+    .replace(/^\(([a-zA-Z_$][\w$]*)\)=>/,'$1=>');
+  const hash=createHash('sha256').update(JSON.stringify([spec,matchSource,rule.title,rule.boundary]));
   for(const bytes of images)hash.update(createHash('sha256').update(bytes).digest());
   const version=hash.digest('hex');
   const approval=await fs.readFile(marker(dir,spec.id),'utf8').then(s=>JSON.parse(s)).catch(()=>undefined);

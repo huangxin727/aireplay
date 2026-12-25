@@ -34,7 +34,12 @@ import {
   mapSearchPlanMissingToSlot,
   planNextQuestion,
 } from './questionPlanner.js';
-import { detectUserRejectsAi, evaluateMessageGuard } from './guard.js';
+import {
+  detectUserRejectsAi,
+  evaluateMessageGuard,
+  isGroupNonQuestionChatter,
+  isRemoteSchedulingChatter,
+} from './guard.js';
 import {briefProgress,type TaskBrief} from '../store/taskBrief.js';
 import {askedDetails,briefText,canResume,needsDifferentQuestion,nextProgressQuestion,observeProgress,requestedRepeat,stuckFollowUp,suggestedSteps} from './taskProgress.js';
 import { HANDOFF_MARKER, type ReplyGenerator } from './llm.js';
@@ -826,6 +831,21 @@ export class ReplyOrchestrator {
     const activeCollectFlow = prevDiagnosis?.collectHandoffId
       ? collectFlows.find((f) => f.id === prevDiagnosis.collectHandoffId)
       : undefined;
+
+    // 0.5 群聊非提问杂音/广告/内部确认静默 & 远程排期短句直接转人工（避免误抢答与无效追问终端）
+    if (!images?.length && !input.expectedImages && !activeCollectFlow && input.userText) {
+      if (!followUp && isGroupNonQuestionChatter(input.userText)) {
+        return { action: 'silent', reason: '群聊非提问杂音/内部确认或广告，保持静默不打扰' };
+      }
+      if (isRemoteSchedulingChatter(input.userText)) {
+        return handoff('远程协助排期确认，直接转交同事安排', [], undefined, {
+          ticketOverride: {
+            category: '远程协助排期',
+            reason: '客户确认或询问远程协助时间安排，需同事直接对接排期',
+          },
+        });
+      }
+    }
 
     const confirmedRemoval=followUp && !images?.length && !input.expectedImages &&
       confirmedVisitRemoval(previous!.content,history.at(-1)!.content,input.userText);

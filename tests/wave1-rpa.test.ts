@@ -661,6 +661,201 @@ test('RPA deferState=true 模式下 auto 发送与 dry_run 草稿确认均完整
   assert.equal(store.getDiagnosisState('session-collect-dry')?.collectHandoffId, 'data_migration_import');
 });
 
+test('单会话 60 秒内连续自动回复 3 次后第 4 次触发防刷屏退让并开启 10 分钟静音冷却', async () => {
+  const store = new InMemorySessionStore();
+  let decideCalls = 0;
+  let sendCalls = 0;
+  let takeoverCalls = 0;
+  const pushedTickets: Array<Record<string, unknown>> = [];
+
+  const mockAlertNotifier = {
+    notifyHandoffTicket: async (ticket: Record<string, unknown>) => {
+      pushedTickets.push(ticket);
+      return true;
+    },
+  } as unknown as AlertNotifier;
+
+  const mockRuntime = {
+    getMode: () => 'auto',
+    upsertSession: () => {},
+    setSessionAiStage: () => {},
+    addLog: () => {},
+    appendSessionMessage: () => {},
+    setSessionTakeover: () => {
+      takeoverCalls += 1;
+    },
+    recordDecision: () => {},
+    recordReply: () => {},
+    clearPendingDraft: () => {},
+    getSessionDetail: () => undefined,
+  };
+
+  const mockOrchestrator = {
+    decide: async () => {
+      decideCalls += 1;
+      return {
+        action: 'reply',
+        source: 'kb_faq_direct',
+        replyText: `自动回复第 ${decideCalls} 次`,
+        hits: [],
+      };
+    },
+    recordExchange: () => {},
+  };
+
+  const rpa = new QiyuWorkbenchRpa({
+    config: {
+      rpa: { headless: true, sendHandoffMessage: false, autoTransfer: false, transferTarget: '客服组' },
+      session: { debounceMs: 0 },
+      vision: { enabled: false },
+      asr: { enabled: false, baseUrl: '', apiKey: '', model: 'qwen-audio-3.0-asr-flash', timeoutMs: 8000 },
+      console: { alertWebhookUrl: '', alertCooldownMs: 600_000 },
+    } as any,
+    orchestrator: mockOrchestrator as any,
+    store,
+    runtime: mockRuntime as any,
+    alertNotifier: mockAlertNotifier,
+  });
+
+  let bubbles = [{ text: '第1条问题：怎么入库', imageUrls: [] as string[], afterStaff: true }];
+  Object.assign(rpa, {
+    readActiveSessionId: async () => 'session-burst-group',
+    readActiveSessionTitle: async () => '高频测试群',
+    hasTransferNotice: async () => false,
+    readVisitorMessages: async () => bubbles,
+    syncSessionTimelineFromDom: async () => ({ visitor: true, staff: false }),
+    readMessageTexts: async () => [],
+    isLastMessageFromVisitor: async () => true,
+    fillAndOptionallySend: async () => {
+      sendCalls += 1;
+      return true;
+    },
+  });
+
+  // 连续 3 次正常自动回复
+  for (let i = 1; i <= 3; i += 1) {
+    bubbles = [{ text: `第${i}条问题：怎么操作`, imageUrls: [], afterStaff: true }];
+    const ok = await (rpa as any).processActiveSession({}, {}, {}, true);
+    assert.equal(ok, true);
+  }
+  assert.equal(decideCalls, 3);
+  assert.equal(sendCalls, 3);
+  assert.equal(store.isSessionMuted('session-burst-group'), false);
+
+  // 60 秒内第 4 次触发防刷屏保护：不再调用 decide / send，直接静默退让并静音 10 分钟
+  bubbles = [{ text: '第4条问题：还在吗', imageUrls: [], afterStaff: true }];
+  const blocked = await (rpa as any).processActiveSession({}, {}, {}, true);
+  assert.equal(blocked, false);
+  assert.equal(decideCalls, 3);
+  assert.equal(sendCalls, 3);
+  assert.equal(takeoverCalls, 1);
+  assert.equal(store.isSessionMuted('session-burst-group'), true);
+  assert.match(store.getSessionMute('session-burst-group')?.muteReason ?? '', /防刷屏/);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(pushedTickets.length, 1);
+  assert.equal(pushedTickets[0].category, '单群防刷屏退让');
+});
+
+test('语音气泡抓到音频且 ASR 转写成功时拼入 [客户语音转文字] 进主排障，ASR 返回 null 时无缝降级礼貌文字引导', async () => {
+  const store = new InMemorySessionStore();
+  const decidedUserTexts: string[] = [];
+  const sentReplies: string[] = [];
+  let asrReturn: string | null = '打印机点击打印没反应怎么办';
+
+  const mockRuntime = {
+    getMode: () => 'auto',
+    upsertSession: () => {},
+    setSessionAiStage: () => {},
+    addLog: () => {},
+    appendSessionMessage: () => {},
+    setSessionTakeover: () => {},
+    recordDecision: () => {},
+    recordReply: () => {},
+    clearPendingDraft: () => {},
+    getSessionDetail: () => undefined,
+  };
+
+  const mockOrchestrator = {
+    decide: async (input: { userText: string }) => {
+      decidedUserTexts.push(input.userText);
+      return {
+        action: 'reply',
+        source: 'kb_rag_llm',
+        replyText: '请先检查打印机电源与打印预览设置。',
+        hits: [],
+      };
+    },
+    recordExchange: () => {},
+  };
+
+  const rpa = new QiyuWorkbenchRpa({
+    config: {
+      rpa: { headless: true, sendHandoffMessage: false, autoTransfer: false, transferTarget: '客服组' },
+      session: { debounceMs: 0 },
+      vision: { enabled: false },
+      asr: {
+        enabled: true,
+        baseUrl: 'https://mock.asr.local/v1',
+        apiKey: 'mock-key',
+        model: 'qwen-audio-3.0-asr-flash',
+        timeoutMs: 8000,
+      },
+      console: { alertWebhookUrl: '', alertCooldownMs: 600_000 },
+    } as any,
+    orchestrator: mockOrchestrator as any,
+    store,
+    runtime: mockRuntime as any,
+    transcribeAudio: async () => asrReturn,
+  });
+
+  const sampleDataAudio = `data:audio/wav;base64,${Buffer.from('RIFFdemo-wav').toString('base64')}`;
+  let activeSessionId = 'session-asr-ok';
+  let bubbles = [
+    {
+      text: VOICE_MEDIA_PLACEHOLDER,
+      imageUrls: [] as string[],
+      audioUrls: [sampleDataAudio],
+      afterStaff: true,
+    },
+  ];
+  Object.assign(rpa, {
+    readActiveSessionId: async () => activeSessionId,
+    readActiveSessionTitle: async () => '语音测试诊所',
+    hasTransferNotice: async () => false,
+    readVisitorMessages: async () => bubbles,
+    syncSessionTimelineFromDom: async () => ({ visitor: true, staff: false }),
+    readMessageTexts: async () => [],
+    isLastMessageFromVisitor: async () => true,
+    fillAndOptionallySend: async (_frame: unknown, _input: unknown, _sid: string, text: string) => {
+      sentReplies.push(text);
+      return true;
+    },
+  });
+
+  // 场景 1：ASR 成功转写 -> 拼入 [客户语音转文字] 并正常走 orchestrator.decide
+  const okAsr = await (rpa as any).processActiveSession({}, {}, {}, true);
+  assert.equal(okAsr, true);
+  assert.equal(decidedUserTexts.length, 1);
+  assert.equal(decidedUserTexts[0], '[客户语音转文字]: 打印机点击打印没反应怎么办');
+  assert.equal(sentReplies[0], '请先检查打印机电源与打印预览设置。');
+
+  // 场景 2：ASR 返回 null -> 无缝降级回礼貌引导打字/截图，不抛错且不静默跳过
+  asrReturn = null;
+  activeSessionId = 'session-asr-fallback';
+  bubbles = [
+    {
+      text: VOICE_MEDIA_PLACEHOLDER,
+      imageUrls: [],
+      audioUrls: [sampleDataAudio],
+      afterStaff: true,
+    },
+  ];
+  const fallbackHandled = await (rpa as any).processActiveSession({}, {}, {}, true);
+  assert.equal(fallbackHandled, true);
+  assert.equal(decidedUserTexts.length, 1); // 未调用 orchestrator，走礼貌语音兜底
+  assert.match(sentReplies[1] ?? '', /暂时无法直接收听语音消息.*文字|截图/);
+});
+
 test('盲测集脚本脱敏规则保留 20 位追溯码并冻结 100 条不重叠回放样本的盲测集', async (t) => {
   const sanitized = sanitizeBlindEvalText(
     '@光谱云诊-宇宇 手机号13812345678 身份证11010519900101123X 邮箱test@clinic.cn 追溯码81234567890123456789 康安诊所报错',
@@ -710,7 +905,7 @@ test('readVisitorMessages 正确提取气泡中的语音/视频/文件占位标�
   try {
     const page = await browser.newPage({ offline: true });
     await page.setContent(`
-      <div class="msg msg-left"><div class="msg-bubble"><div class="msg-voice"></div></div></div>
+      <div class="msg msg-left"><div class="msg-bubble"><div class="msg-voice" data-audio-url="https://res.qiyukf.net/voice-1.mp3"></div></div></div>
       <div class="msg msg-left"><div class="msg-bubble"><video src="demo.mp4"></video></div></div>
       <div class="msg msg-left"><div class="msg-bubble"><a class="file-card" href="report.pdf" download></a></div></div>
     `);
@@ -718,6 +913,7 @@ test('readVisitorMessages 正确提取气泡中的语音/视频/文件占位标�
     const messages = await (rpa as any).readVisitorMessages(page.mainFrame());
     assert.equal(messages.length, 3);
     assert.equal(messages[0].text, VOICE_MEDIA_PLACEHOLDER);
+    assert.deepEqual(messages[0].audioUrls, ['https://res.qiyukf.net/voice-1.mp3']);
     assert.equal(messages[1].text, VIDEO_MEDIA_PLACEHOLDER);
     assert.equal(messages[2].text, FILE_MEDIA_PLACEHOLDER);
   } finally {

@@ -18,6 +18,7 @@ import {qualityRoutes} from '../src/rpa/quality.js';
 
 const cfg=()=>{
   const c=loadConfig();
+  c.kb.dir=path.join(os.tmpdir(),'gp-lab-isolated-nonexistent');
   c.kb.enabled=true;c.kb.vectorEnabled=false;c.ai.mode='echo';c.console.metricsFile='';
   c.ai.apiKey='test-only';c.ai.baseUrl='http://127.0.0.1:1/v1';
   return c;
