@@ -56,6 +56,79 @@ export interface ReplyGeneratorInput {
   history: ChatMessage[];
   /** 本地知识库检索到的参考资料（RAG 上下文） */
   knowledgeContext?: string;
+  /** 可选：客户上传的截图 Data URL 列表（多模态主力模型支持时直接看图排障） */
+  imageDataUrls?: string[];
+}
+
+export interface CatalogRouteInput {
+  question: string;
+  history?: ChatMessage[];
+  catalogText: string;
+  maxPick?: number;
+}
+
+/** 解析云端知识目录直选 JSON（{"ids":[...]}），异常格式安全降级为 [] */
+export function parseCatalogRouteOutput(raw: string, maxPick = 6): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start < 0 || end <= start) return [];
+  try {
+    const parsed = JSON.parse(candidate.slice(start, end + 1)) as { ids?: unknown };
+    if (!Array.isArray(parsed.ids)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed.ids) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim();
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= Math.max(1, maxPick)) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** 判断配置的主模型是否原生支持多模态图文输入 */
+export function supportsMultimodalModel(model: string): boolean {
+  const m = (model || '').trim();
+  return /^(?:qwen(?:3\.8-max|3\.7-plus|3\.5-plus|4-max|2\.5-vl|3-vl|.*vl)|glm-5\.4|gpt-4o|claude-3|gemini)/i.test(m);
+}
+
+/** 构造 RAG 回答的系统提示词（始终注入真实菜单地图与金牌客服风格范例） */
+export function buildRagSystemPrompt(baseSystemPrompt: string, userText: string, knowledgeContext?: string): string {
+  const urgentMood = /急|着急|等着|排队|半天了|快点|赶紧|病人等|患者等/.test(userText);
+  const systemParts = knowledgeContext
+    ? [
+        baseSystemPrompt,
+        CLINIC_SYSTEM_MENU_MAP,
+        GOLDEN_STYLE_EXAMPLES,
+        '当前任务是严格按下方正式资料回答，禁止使用资料以外的菜单、操作或例子。',
+        '资深客服表达规范：像靠谱的真人售后同事一样自然聊天——开头亲切称呼（如“老师您好”），客户遇到报错/焦急时先用半句温和安抚；紧接着给明确结论（可以/不能/需要）和最短可执行路径；若资料有关键前提或易错点，末尾附一句贴心提醒，收尾柔和自然（可适度用“哦 / ~”但不过度）。资料只有一句时直接暖心简答，不堆砌机械官话。严禁出现“资料中提到”“根据参考资料”等内部引用表述。',
+        ...(urgentMood ? ['客户当前较着急，请在开头先安抚半句（如“老师别急，我马上帮您看~”），随即直接给出最快处理步骤。'] : []),
+      ]
+    : [baseSystemPrompt, CLINIC_SYSTEM_MENU_MAP, GOLDEN_STYLE_EXAMPLES];
+  if (knowledgeContext) {
+    systemParts.push(
+      [
+        '以下是企业知识库中与当前问题最相关的参考资料，你必须严格基于以下资料回答，禁止编造资料之外的菜单名、按钮名、步骤、承诺或医疗建议（若资料只有简短一句话，请直接简洁作答，不要硬凑 1-2-3 步骤）。',
+        '只回答客户提出的当前问题，优先使用最贴近问题的资料。每一步必须能在参考资料的正文中找到对应动作。菜单地图只用于检查名称，示例只用于语气。不得以常见软件习惯补足步骤。资料只有一句时用一句话回答。',
+        '若参考资料已经能明确回答客户的核心软件操作或规则问题（包含同义概念，如输注处方属于处方笺、库存对不上对应盘点核对），请直接清晰作答，不要因为客户口语啰嗦而误判转接。',
+        '重要身份约束：你本身就是光谱云诊官方售后团队的真人同事，严禁自称AI、智能客服或机器人，回复中【严禁出现】“请联系技术同事”“请联系技术支持”“联系售后”“人工客服”“转人工”等暴露AI身份或把客户推给别人的话术！能直接解答就给操作步骤，确实无法解决时请直接只输出 ' + HANDOFF_MARKER + '。',
+        `【严格转接原则】只要你无法理解客户意图，或参考资料完全无法支持回答客户当前问的具体问题，宁可转接也绝不猜测或勉强作答，请只输出 ${HANDOFF_MARKER}，不要输出任何其他解释。`,
+        '--- 参考资料开始 ---',
+        knowledgeContext,
+        '--- 参考资料结束 ---',
+      ].join('\n'),
+    );
+  }
+  return systemParts.join('\n\n');
 }
 
 export interface VerifiedReplyInput extends ReplyGeneratorInput {
@@ -140,6 +213,8 @@ export interface ReplyGenerator {
   generateReply(input: ReplyGeneratorInput): Promise<string>;
   /** 可选：单次结构化生成答复并附带原文引证，减少一次串行复核调用 */
   generateVerifiedReply?(input: VerifiedReplyInput): Promise<VerifiedReplyOutput>;
+  /** 可选：云端轻量模型根据知识目录直选最相关的条目 ID（无本地向量时的语义补充） */
+  routeKnowledgeCatalog?(input: CatalogRouteInput): Promise<string[]>;
   /** 可选：顺着客户原话与截图画面动态生成 1 句自然追问，或直接判定需转接同事 */
   generateClarification?(input: ClarificationInput): Promise<ClarificationOutput | null>;
   /** 可选：结合多轮上下文与业务术语将口语/省略句改写为规范检索词 */
@@ -175,7 +250,7 @@ export class AiReplyGenerator implements ReplyGenerator {
     }
   }
 
-  private async complete(stage:string, body:OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming, options?:{maxRetries:number}){
+  private async complete(stage:string, body:OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming, options?:{maxRetries?:number;timeout?:number}){
     this.meter?.start(stage);
     try{
       const result=await this.openai!.chat.completions.create(body,this.meter?{...options,signal:this.meter.signal}:options);
@@ -192,6 +267,71 @@ export class AiReplyGenerator implements ReplyGenerator {
     return (this.config.verifyModel || '').trim() || this.config.model;
   }
 
+  private get routerModelName(): string {
+    return (this.config.routerModel || this.config.verifyModel || 'qwen3.8-flash').trim();
+  }
+
+  private buildUserMessage(userText: string, imageDataUrls?: string[]): OpenAI.Chat.Completions.ChatCompletionUserMessageParam {
+    if (imageDataUrls?.length && supportsMultimodalModel(this.config.model)) {
+      return {
+        role: 'user',
+        content: [
+          { type: 'text', text: userText },
+          ...imageDataUrls.slice(0, 3).map((url) => ({
+            type: 'image_url' as const,
+            image_url: { url },
+          })),
+        ],
+      };
+    }
+    return { role: 'user', content: userText };
+  }
+
+  private isMultimodalUnsupportedError(err: unknown): boolean {
+    if (err instanceof OpenAI.APIError && err.status === 400) return true;
+    const msg = err instanceof Error ? err.message : String(err);
+    return /image|multimodal|vision|content.*array|invalid_request|unsupported/i.test(msg);
+  }
+
+  private async completeWithImageFallback(
+    stage: string,
+    systemPrompt: string,
+    input: ReplyGeneratorInput,
+  ) {
+    const historyMsgs: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = input.history.map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+    const hasImages = Boolean(input.imageDataUrls?.length && supportsMultimodalModel(this.config.model));
+    const userMsg = this.buildUserMessage(input.userText, input.imageDataUrls);
+    try {
+      return await this.complete(stage, {
+        model: this.config.model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          ...historyMsgs,
+          userMsg,
+        ],
+        temperature: 0,
+        ...extraBodyForModel(this.config.baseUrl, this.config.model),
+      });
+    } catch (err) {
+      if (hasImages && this.isMultimodalUnsupportedError(err)) {
+        return await this.complete(stage + '(纯文本降级)', {
+          model: this.config.model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            ...historyMsgs,
+            { role: 'user', content: input.userText },
+          ],
+          temperature: 0,
+          ...extraBodyForModel(this.config.baseUrl, this.config.model),
+        });
+      }
+      throw err;
+    }
+  }
+
   async generateReply(input: ReplyGeneratorInput): Promise<string> {
     if (this.config.mode === 'echo') {
       if (input.knowledgeContext) {
@@ -204,45 +344,8 @@ export class AiReplyGenerator implements ReplyGenerator {
       throw new Error('AI_MODE=llm 但未配置 LLM_API_KEY');
     }
 
-    const urgentMood = /急|着急|等着|排队|半天了|快点|赶紧|病人等|患者等/.test(input.userText);
-    const systemParts = input.knowledgeContext
-      ? [
-          this.config.systemPrompt,
-          '当前任务是严格按下方正式资料回答，禁止使用资料以外的菜单、操作或例子。',
-          '资深客服表达规范：像靠谱的真人售后同事一样自然聊天——开头亲切称呼（如“老师您好”），客户遇到报错/焦急时先用半句温和安抚；紧接着给明确结论（可以/不能/需要）和最短可执行路径；若资料有关键前提或易错点，末尾附一句贴心提醒，收尾柔和自然（可适度用“哦 / ~”但不过度）。资料只有一句时直接暖心简答，不堆砌机械官话。严禁出现“资料中提到”“根据参考资料”等内部引用表述。',
-          ...(urgentMood ? ['客户当前较着急，请在开头先安抚半句（如“老师别急，我马上帮您看~”），随即直接给出最快处理步骤。'] : []),
-        ]
-      : [this.config.systemPrompt, CLINIC_SYSTEM_MENU_MAP, GOLDEN_STYLE_EXAMPLES];
-    if (input.knowledgeContext) {
-      systemParts.push(
-        [
-          '以下是企业知识库中与当前问题最相关的参考资料，你必须严格基于以下资料回答，禁止编造资料之外的菜单名、按钮名、步骤、承诺或医疗建议（若资料只有简短一句话，请直接简洁作答，不要硬凑 1-2-3 步骤）。',
-          '只回答客户提出的当前问题，优先使用最贴近问题的资料。每一步必须能在参考资料的正文中找到对应动作。菜单地图只用于检查名称，示例只用于语气。不得以常见软件习惯补足步骤。资料只有一句时用一句话回答。',
-          '若参考资料已经能明确回答客户的核心软件操作或规则问题（包含同义概念，如输注处方属于处方笺、库存对不上对应盘点核对），请直接清晰作答，不要因为客户口语啰嗦而误判转接。',
-          '重要身份约束：你本身就是光谱云诊官方售后团队的真人同事，严禁自称AI、智能客服或机器人，回复中【严禁出现】“请联系技术同事”“请联系技术支持”“联系售后”“人工客服”“转人工”等暴露AI身份或把客户推给别人的话术！能直接解答就给操作步骤，确实无法解决时请直接只输出 ' + HANDOFF_MARKER + '。',
-          `【严格转接原则】只要你无法理解客户意图，或参考资料完全无法支持回答客户当前问的具体问题，宁可转接也绝不猜测或勉强作答，请只输出 ${HANDOFF_MARKER}，不要输出任何其他解释。`,
-          '--- 参考资料开始 ---',
-          input.knowledgeContext,
-          '--- 参考资料结束 ---',
-        ].join('\n'),
-      );
-    }
-
-    const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
-      { role: 'system', content: systemParts.join('\n\n') },
-      ...input.history.map((m) => ({
-        role: m.role,
-        content: m.content,
-      })),
-      { role: 'user', content: input.userText },
-    ];
-
-    const completion = await this.complete('生成',{
-      model: this.config.model,
-      messages,
-      temperature: 0,
-      ...extraBodyForModel(this.config.baseUrl, this.config.model),
-    });
+    const systemPrompt = buildRagSystemPrompt(this.config.systemPrompt, input.userText, input.knowledgeContext);
+    const completion = await this.completeWithImageFallback('生成', systemPrompt, input);
 
     const content = completion.choices[0]?.message?.content?.trim();
     if (!content) {
@@ -286,27 +389,63 @@ export class AiReplyGenerator implements ReplyGenerator {
       '--- 参考资料结束 ---',
     ].join('\n\n');
 
-    const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
-      { role: 'system', content: systemPrompt },
-      ...input.history.map((m) => ({
-        role: m.role,
-        content: m.content,
-      })),
-      { role: 'user', content: input.userText },
-    ];
-
-    const completion = await this.complete('生成与复核',{
-      model: this.config.model,
-      messages,
-      temperature: 0,
-      ...extraBodyForModel(this.config.baseUrl, this.config.model),
-    });
+    const completion = await this.completeWithImageFallback('生成与复核', systemPrompt, input);
 
     const raw = completion.choices[0]?.message?.content?.trim();
     if (!raw) {
       throw new Error('大模型返回空内容');
     }
     return parseVerifiedReplyOutput(raw, input.sources);
+  }
+
+  /** 云端轻量目录直选路由：将客户口语提问匹配到知识库目录中最相关的条目 ID，超时或格式异常降级返回 [] */
+  async routeKnowledgeCatalog(input: CatalogRouteInput): Promise<string[]> {
+    if (this.config.mode !== 'llm' || !this.openai) return [];
+    const catalog = input.catalogText?.trim();
+    const question = input.question?.trim();
+    if (!catalog || !question) return [];
+    const maxPick = Math.max(1, Math.min(input.maxPick ?? 6, 8));
+    const recent = (input.history ?? [])
+      .slice(-4)
+      .map((m) => `${m.role === 'user' ? '客户' : '客服'}: ${m.content.slice(0, 100)}`)
+      .join('\n');
+
+    try {
+      const routerModel = this.routerModelName;
+      const result = await this.complete(
+        '目录路由',
+        {
+          model: routerModel,
+          temperature: 0,
+          max_tokens: 180,
+          ...extraBodyForModel(this.config.baseUrl, routerModel),
+          messages: [
+            {
+              role: 'system',
+              content: [
+                '你是「光谱云诊」诊所软件知识库路由器。根据客户口语提问，从给定知识目录中选出最可能解决该问题的条目 ID（最多 ' + maxPick + ' 个，按相关度从高到低排序）。',
+                '只严格输出 JSON：{"ids":["id1","id2"]}，不要输出任何额外解释；若目录中无相关条目返回 {"ids":[]}。',
+                '严禁编造目录中不存在的 ID；注意区分电脑端/手机端、码上放心(第三方追溯码平台)与光谱云诊系统本身。',
+              ].join('\n'),
+            },
+            {
+              role: 'user',
+              content: [
+                recent ? `最近对话：\n${recent}` : '',
+                `客户提问：${question}`,
+                `知识目录：\n${catalog}`,
+              ]
+                .filter(Boolean)
+                .join('\n\n'),
+            },
+          ],
+        },
+        { timeout: 6000, maxRetries: 0 },
+      );
+      return parseCatalogRouteOutput(result.choices[0]?.message?.content ?? '', maxPick);
+    } catch {
+      return [];
+    }
   }
 
   async verifyReply(input: ReviewInput): Promise<ReviewResult> {

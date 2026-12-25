@@ -23,11 +23,168 @@ export interface KnowledgeItem {
   question?: string;
   answer?: string;
   keywords?: string[];
+  /** 经清洗后的真实客户口语相似问（独立存放，不并入高权重 keywords，防止检索投毒） */
+  similarQuestions?: string[];
   content: string;
   /** 该知识条目关联的本地操作截图路径列表（从 Word 手册等提取） */
   images?: string[];
   imageDigest?: string;
   manual?:ManualSection;
+}
+
+export interface ManualImageGuideRecord {
+  id: string;
+  source: string;
+  title?: string;
+  menuPath?: string;
+  controlsAndSwitches?: string[];
+  preconditions?: string[];
+  keySteps?: string[];
+  terminal?: string;
+  notes?: string;
+}
+
+export interface ApprovedPlaybookRecord {
+  id: string;
+  module: string;
+  title: string;
+  mode?: 'self_service' | 'collect_then_handoff';
+  requiredMaterials?: string[];
+  symptoms?: string[];
+  colloquialIntents?: string[];
+  preconditions?: string[];
+  diagnosticQuestions?: string[];
+  resolutionSteps: string[];
+  escalationBoundary?: string;
+  reviewNote?: string;
+}
+
+function buildManualGuideEnrichment(guide: ManualImageGuideRecord): string {
+  const parts: string[] = [];
+  if (guide.menuPath?.trim()) {
+    const term = guide.terminal?.trim() ? `（${guide.terminal.trim()}）` : '';
+    parts.push(`【界面路径${term}】${guide.menuPath.trim()}`);
+  }
+  const controls = (guide.controlsAndSwitches ?? []).map((c) => c.trim()).filter(Boolean);
+  if (controls.length > 0) {
+    parts.push(`【关键按钮/开关】${controls.slice(0, 14).join('、')}`);
+  }
+  const pre = (guide.preconditions ?? []).map((p) => p.trim()).filter(Boolean);
+  if (pre.length > 0) {
+    parts.push(`【操作前提】${pre.join('；')}`);
+  }
+  const steps = (guide.keySteps ?? []).map((s) => s.trim()).filter(Boolean);
+  if (steps.length > 0) {
+    parts.push(`【截图操作要点】\n${steps.join('\n')}`);
+  }
+  if (guide.notes?.trim()) {
+    parts.push(`【界面注意】${guide.notes.trim()}`);
+  }
+  return parts.join('\n');
+}
+
+function applyManualImageGuides(items: KnowledgeItem[], guides: ManualImageGuideRecord[]): void {
+  const byId = new Map<string, ManualImageGuideRecord>();
+  const bySource = new Map<string, ManualImageGuideRecord>();
+  for (const g of guides) {
+    if (!g || typeof g !== 'object') continue;
+    if (typeof g.id === 'string' && g.id.trim()) byId.set(g.id.trim(), g);
+    if (typeof g.source === 'string' && g.source.trim()) bySource.set(g.source.trim(), g);
+  }
+  if (byId.size === 0 && bySource.size === 0) return;
+
+  for (const item of items) {
+    if (item.reviewedCase || item.correction) continue;
+    const guide = byId.get(item.id) ?? bySource.get(item.source);
+    if (!guide) continue;
+    const enrichedBlock = buildManualGuideEnrichment(guide);
+    if (!enrichedBlock) continue;
+
+    // 保留标题在最首行（兼容 workflowHit 中 item.content.slice(rule.title.length)），
+    // 将结构化界面路径与控件置于原文前半段，避免被 720 字向量摘要截断，同时完整保留原有 content 与 images。
+    const title = (item.question ?? '').trim();
+    if (title && item.content.startsWith(title)) {
+      const rest = item.content.slice(title.length).replace(/^\n+/, '');
+      item.content = [title, enrichedBlock, rest ? `【手册原文】\n${rest}` : ''].filter(Boolean).join('\n');
+    } else {
+      item.content = `${enrichedBlock}\n${item.content}`.trim();
+    }
+
+    const extraKws = (guide.controlsAndSwitches ?? [])
+      .map((k) => k.trim())
+      .filter((k) => k.length >= 2 && k.length <= 18 && !/^(?:确定|取消|保存|关闭|删除|搜索|查看|全部|新建|新增)$/.test(k))
+      .slice(0, 12);
+    if (extraKws.length > 0) {
+      item.keywords = Array.from(new Set([...(item.keywords ?? []), ...extraKws]));
+    }
+  }
+}
+
+export async function loadApprovedPlaybooks(kbDir: string): Promise<KnowledgeItem[]> {
+  const filePath = path.join(kbDir, '.approved-playbooks.json');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await fs.readFile(filePath, 'utf8'));
+  } catch {
+    return [];
+  }
+  const rows: unknown[] = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object' && Array.isArray((parsed as { playbooks?: unknown[] }).playbooks)
+      ? (parsed as { playbooks: unknown[] }).playbooks
+      : [];
+
+  const items: KnowledgeItem[] = [];
+  const seen = new Set<string>();
+  for (const raw of rows) {
+    if (!raw || typeof raw !== 'object') continue;
+    const pb = raw as Partial<ApprovedPlaybookRecord>;
+    const id = typeof pb.id === 'string' ? pb.id.trim() : '';
+    const title = typeof pb.title === 'string' ? pb.title.trim() : '';
+    const mod = typeof pb.module === 'string' && pb.module.trim() ? pb.module.trim() : '其他';
+    const steps = Array.isArray(pb.resolutionSteps)
+      ? pb.resolutionSteps.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map((s) => s.trim())
+      : [];
+    if (!id || !title || steps.length === 0 || seen.has(id)) continue;
+    seen.add(id);
+
+    const mode: 'self_service' | 'collect_then_handoff' =
+      pb.mode === 'collect_then_handoff' ? 'collect_then_handoff' : 'self_service';
+    const requiredMaterials = (pb.requiredMaterials ?? [])
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .map((s) => s.trim());
+    const symptoms = (pb.symptoms ?? []).filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map((s) => s.trim());
+    const intents = (pb.colloquialIntents ?? []).filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map((s) => s.trim());
+    const preconditions = (pb.preconditions ?? []).filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map((s) => s.trim());
+    const diagQs = (pb.diagnosticQuestions ?? []).filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map((s) => s.trim());
+    const boundary = typeof pb.escalationBoundary === 'string' ? pb.escalationBoundary.trim() : '';
+
+    const lines: string[] = [`[${mod}] ${title}`];
+    if (mode === 'collect_then_handoff') {
+      lines.push('处理模式：前置收齐资料后转人工');
+      if (requiredMaterials.length > 0) lines.push(`需收齐资料：${requiredMaterials.join('；')}`);
+    }
+    if (symptoms.length > 0) lines.push(`典型症状/报错：${symptoms.join('；')}`);
+    if (preconditions.length > 0) lines.push(`前置条件/开关：${preconditions.join('；')}`);
+    if (diagQs.length > 0) lines.push(`关键追问：${diagQs.join(' / ')}`);
+    lines.push(`解决步骤：\n${steps.map((s, i) => `${i + 1}. ${s}`).join('\n')}`);
+    if (boundary) lines.push(`转人工边界：${boundary}`);
+
+    const keywords = Array.from(
+      new Set([mod, ...symptoms.filter((s) => s.length >= 2 && s.length <= 20).slice(0, 4)]),
+    );
+
+    items.push({
+      id: `playbook:${id}`,
+      source: `Playbook(${mod}) > ${title}`,
+      isFaq: false,
+      question: `[${mod}] ${title}`,
+      keywords,
+      similarQuestions: intents.length > 0 ? intents : undefined,
+      content: lines.join('\n'),
+    });
+  }
+  return items;
 }
 
 const SUPPORTED_EXTENSIONS = new Set(['.xlsx', '.csv', '.md', '.txt', '.docx']);
@@ -455,8 +612,8 @@ export async function loadKnowledgeDirectory(kbDir: string,corrections?:readonly
     }
   }
 
-  // 若存在路线 A 训练生成的真实客户口语相似问映射（.similar-questions.json），
-  // 自动挂载到对应官方知识库条目的 keywords 中，增强口语召回且 100% 保持官方标准答案不变
+  // 若存在真实客户口语相似问映射（.similar-questions.json），
+  // 独立挂载到 item.similarQuestions（不并入高权重 keywords，避免触发 +0.28 硬加权投毒）
   const similarMapPath = path.join(kbDir, '.similar-questions.json');
   try {
     const raw = await fs.readFile(similarMapPath, 'utf8');
@@ -464,13 +621,40 @@ export async function loadKnowledgeDirectory(kbDir: string,corrections?:readonly
     for (const item of allItems) {
       const extras = similarMap[item.source];
       if (Array.isArray(extras) && extras.length > 0) {
-        const merged = new Set([...(item.keywords ?? []), ...extras]);
-        item.keywords = Array.from(merged);
+        const cleaned = Array.from(
+          new Set(
+            extras
+              .filter((s): s is string => typeof s === 'string')
+              .map((s) => s.trim())
+              .filter((s) => s.length >= 5),
+          ),
+        );
+        if (cleaned.length > 0) {
+          item.similarQuestions = cleaned;
+        }
       }
     }
   } catch {
     // 文件不存在或格式异常时静默忽略
   }
+
+  // 自动加载官方手册截图云端 VLM 结构化界面增强（.manual-image-guides.json），
+  // 将菜单路径、按钮/开关、前置条件和截图要点置前拼接到对应章节，不存在或损坏时静默跳过
+  const manualGuidesPath = path.join(kbDir, '.manual-image-guides.json');
+  try {
+    const raw = JSON.parse(await fs.readFile(manualGuidesPath, 'utf8')) as
+      | ManualImageGuideRecord[]
+      | { items?: ManualImageGuideRecord[] };
+    const guides = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : [];
+    if (guides.length > 0) {
+      applyManualImageGuides(allItems, guides);
+    }
+  } catch {
+    // 文件不存在或格式异常时静默忽略
+  }
+
+  // 加载客服批审通过的结构化 Playbook（.approved-playbooks.json），直接进入 BM25 与目录直选路由
+  allItems.push(...(await loadApprovedPlaybooks(kbDir)));
 
   // 案例独立加载，待审稿、原始记录和不完整数据不进入任何索引。
   allItems.push(...(await loadReviewedCases(kbDir)));

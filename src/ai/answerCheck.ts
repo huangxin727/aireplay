@@ -50,11 +50,20 @@ export function checkAnswer(answer:string,sources:string[],rules:string[]): stri
       .replace(new RegExp(`(?:不要|不要用|不应|不能|不可|不得|无法|切勿|请勿|无需|不用|并非|不是|禁止|不支持|不允许|避免)[^，。；！？\\n]{0,14}${escapeRe(action)}`, 'g'), '')
       .replace(new RegExp(`${escapeRe(action)}(?:不了|不行|不能|不可|无效|失败)`, 'g'), '');
 
-  for(const action of ['预览','右键','双击','长按','重装','卸载','重启','清空','删除','撤销','作废','解绑','重置','反结账','取消收费单','强制','批量导入','恢复出厂','清除缓存','重新收费','临时盘点','全量盘点','退费','退药']) {
-    if(plain.includes(action) && !docs.some(s=>s.includes(action))) {
+  // 分层动作核对：仅对破坏性/资金/数据写操作保留严格正式资料字面依据校验；
+  // 释放无害只读/基础排查建议词（如预览/右键/双击/重启/刷新），消除大量合理排查回复被字面误杀。
+  const destructiveOrWriteActions = [
+    '删除', '作废', '解绑', '盘点', '临时盘点', '全量盘点',
+    '退费', '退药', '反结账', '撤销', '清空', '重置',
+    '重新收费', '取消收费单', '恢复出厂', '批量导入',
+    '卸载', '重装',
+  ] as const;
+
+  for (const action of destructiveOrWriteActions) {
+    if (plain.includes(action) && !docs.some(s => s.includes(action))) {
       const remaining = stripNegatedAction(plain, action);
       if (remaining.includes(action)) {
-        return '操作缺少正式资料依据：'+action;
+        return '操作缺少正式资料依据：' + action;
       }
     }
   }

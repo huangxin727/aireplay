@@ -20,6 +20,19 @@ export interface AlertDispatchResult {
   error?: string;
 }
 
+export interface HandoffTicketInput {
+  sessionId: string;
+  visitorName?: string;
+  category?: string;
+  customerQuery: string;
+  collectedFacts?: string[];
+  imageSummary?: string;
+  reason: string;
+  handoffSummary?: string;
+}
+
+export const HANDOFF_TICKET_DEDUP_MS = 60_000;
+
 /**
  * 校验告警 Webhook URL，仅允许 https://（本地测试允许 127.0.0.1 / localhost），严防 SSRF。
  */
@@ -79,6 +92,70 @@ function buildWebhookPayload(url: string, event: AlertEvent): Record<string, unk
   };
 }
 
+export function formatHandoffTicketMarkdown(ticket: HandoffTicketInput, now = Date.now()): string {
+  const timeStr = new Date(now).toLocaleString('zh-CN', { hour12: false });
+  const visitorLabel = ticket.visitorName?.trim()
+    ? `${ticket.visitorName.trim()}（${ticket.sessionId}）`
+    : ticket.sessionId;
+  const lines = [
+    '### 📋 《AI客服预诊断交接单》',
+    `- **客户/会话**：${visitorLabel}`,
+  ];
+  if (ticket.category?.trim()) {
+    lines.push(`- **业务分类**：${ticket.category.trim()}`);
+  }
+  lines.push(`- **转人工原因**：${ticket.reason.trim() || '需人工介入核实'}`);
+  lines.push(`- **客户原问**：${ticket.customerQuery.trim() || '（无文字内容）'}`);
+  const facts = (ticket.collectedFacts ?? []).map((f) => f.trim()).filter(Boolean);
+  if (facts.length > 0) {
+    lines.push(`- **已收集事实**：${facts.join('；')}`);
+  }
+  if (ticket.imageSummary?.trim()) {
+    lines.push(`- **截图预诊断**：${ticket.imageSummary.trim()}`);
+  }
+  if (ticket.handoffSummary?.trim()) {
+    lines.push(`- **AI预诊断摘要**：${ticket.handoffSummary.trim()}`);
+  }
+  lines.push(`- **触发时间**：${timeStr}`);
+  return lines.join('\n');
+}
+
+function buildHandoffTicketPayload(
+  url: string,
+  ticket: HandoffTicketInput,
+  now: number,
+): Record<string, unknown> {
+  const markdown = formatHandoffTicketMarkdown(ticket, now);
+  if (/qyapi\.weixin\.qq\.com/i.test(url)) {
+    return {
+      msgtype: 'markdown',
+      markdown: { content: markdown },
+    };
+  }
+  if (/oapi\.dingtalk\.com/i.test(url)) {
+    return {
+      msgtype: 'markdown',
+      markdown: {
+        title: 'AI客服预诊断交接单',
+        text: markdown,
+      },
+    };
+  }
+  if (/open\.feishu\.cn|open\.larksuite\.com/i.test(url)) {
+    return {
+      msg_type: 'text',
+      content: { text: markdown },
+    };
+  }
+  return {
+    source: 'guangpu-ai-rpa',
+    type: 'handoff_ticket',
+    time: now,
+    ticket,
+    markdown,
+  };
+}
+
 /**
  * 云端异常主动告警器：
  * - 自动识别企微 / 钉钉 / 飞书 / 通用 JSON Webhook
@@ -87,6 +164,7 @@ function buildWebhookPayload(url: string, event: AlertEvent): Record<string, unk
  */
 export class AlertNotifier {
   private readonly lastSentByCode = new Map<string, number>();
+  private readonly lastHandoffSentBySession = new Map<string, number>();
   private readonly activeAlertCodes = new Set<string>();
   private readonly recent: Array<AlertEvent & { delivered: boolean; error?: string }> = [];
   private sentCount = 0;
@@ -186,6 +264,72 @@ export class AlertNotifier {
       },
       { bypassCooldown: true, now: options?.now },
     );
+  }
+
+  /**
+   * 推送结构化《AI客服预诊断交接单》至企微/钉钉/飞书内部客服群：
+   * - 独立使用按 sessionId 的短去重（默认 60 秒），不受 10 分钟全局告警冷却影响
+   * - 未配置或非法 Webhook URL 时安全返回 false 不抛错
+   */
+  async notifyHandoffTicket(
+    ticket: HandoffTicketInput,
+    options?: { now?: number; dedupWindowMs?: number },
+  ): Promise<boolean> {
+    const url = this.getWebhookUrl().trim();
+    if (!url || !isValidAlertWebhookUrl(url)) {
+      return false;
+    }
+
+    const now = options?.now ?? Date.now();
+    const dedupMs = Math.max(0, options?.dedupWindowMs ?? HANDOFF_TICKET_DEDUP_MS);
+    const sid = (ticket.sessionId || '').trim() || 'unknown-session';
+    const prevAt = this.lastHandoffSentBySession.get(sid) ?? 0;
+    if (dedupMs > 0 && prevAt > 0 && now - prevAt < dedupMs) {
+      return false;
+    }
+
+    const event: AlertEvent = {
+      code: `handoff_ticket:${sid}`,
+      severity: 'info',
+      title: `AI客服预诊断交接单 [${ticket.visitorName?.trim() || sid}]`,
+      detail: ticket.reason || '需人工介入',
+      context: ticket.handoffSummary || ticket.customerQuery,
+      time: now,
+    };
+
+    try {
+      const payload = buildHandoffTicketPayload(url, ticket, now);
+      const res = await this.fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) {
+        const err = `Handoff Webhook HTTP ${res.status}`;
+        this.lastError = err;
+        this.record({ ...event, delivered: false, error: err });
+        return false;
+      }
+      this.lastHandoffSentBySession.set(sid, now);
+      if (this.lastHandoffSentBySession.size > 500) {
+        for (const [k, ts] of this.lastHandoffSentBySession.entries()) {
+          if (now - ts >= Math.max(dedupMs, HANDOFF_TICKET_DEDUP_MS)) {
+            this.lastHandoffSentBySession.delete(k);
+          }
+        }
+      }
+      this.sentCount += 1;
+      this.lastAlertAt = now;
+      this.lastError = '';
+      this.record({ ...event, delivered: true });
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastError = msg;
+      this.record({ ...event, delivered: false, error: msg });
+      return false;
+    }
   }
 
   hasActiveAlert(code: string): boolean {

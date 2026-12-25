@@ -21,11 +21,13 @@ export interface AppConfig {
     baseUrl: string;
     apiKey: string;
     model: string;
-    /** 可选：独立质检复核与分流改写模型（实现异构双模型交叉质检；留空则复用 model） */
+    /** 可选：独立质检复核模型（留空则复用 model） */
     verifyModel?: string;
+    /** 路由/目录直选/改写轻量模型（默认 LLM_ROUTER_MODEL || LLM_VERIFY_MODEL || qwen3.8-flash） */
+    routerModel: string;
     timeoutMs: number;
     systemPrompt: string;
-    /** 是否启用单次结构化生成+引证（默认关闭，仅建议对更强云端模型开启；本机 7B 走独立 verifyReply 更稳） */
+    /** 是否启用单次结构化生成+引证 */
     inlineVerify?: boolean;
   };
   vision: {
@@ -37,6 +39,13 @@ export interface AppConfig {
     verifyModel?: string;
     timeoutMs: number;
   };
+  asr: {
+    enabled: boolean;
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+    timeoutMs: number;
+  };
   kb: {
     enabled: boolean;
     dir: string;
@@ -46,6 +55,8 @@ export interface AppConfig {
     strictMode: boolean;
     maxReplyImages: number;
     vectorEnabled: boolean;
+    /** 是否启用云端知识目录直选路由（非向量云端模式默认开启） */
+    catalogRoutingEnabled: boolean;
     embeddingBaseUrl: string;
     embeddingApiKey: string;
     embeddingModel: string;
@@ -106,12 +117,16 @@ function parseFloatSafe(value: string | undefined, defaultValue: number): number
 const RUNTIME_CONFIG_KEYS = new Set([
   'LLM_MODEL',
   'LLM_VERIFY_MODEL',
+  'LLM_ROUTER_MODEL',
+  'LLM_INLINE_VERIFY',
   'VISION_MODEL',
+  'ASR_MODEL',
   'LLM_SYSTEM_PROMPT',
   'KB_TOP_K',
   'KB_MIN_SCORE',
   'KB_DIRECT_FAQ_THRESHOLD',
   'KB_STRICT_MODE',
+  'KB_CATALOG_ROUTING_ENABLED',
   'KB_MAX_REPLY_IMAGES',
   'RPA_SEND_HANDOFF_MESSAGE',
   'RPA_AUTO_TRANSFER',
@@ -213,6 +228,10 @@ export function loadConfig(): AppConfig {
       apiKey: env('LLM_API_KEY') ?? '',
       model: env('LLM_MODEL') || 'deepseek-chat',
       verifyModel: (env('LLM_VERIFY_MODEL') ?? '').trim() || undefined,
+      routerModel:
+        (env('LLM_ROUTER_MODEL') ?? '').trim() ||
+        (env('LLM_VERIFY_MODEL') ?? '').trim() ||
+        'qwen3.8-flash',
       timeoutMs: parseIntSafe(env('LLM_TIMEOUT_MS'), 15000),
       systemPrompt:
         !env('LLM_SYSTEM_PROMPT') || env('LLM_SYSTEM_PROMPT')?.trim() === LEGACY_SYSTEM_PROMPT_EXACT
@@ -227,21 +246,32 @@ export function loadConfig(): AppConfig {
       model: env('VISION_MODEL') || 'qwen2.5vl:7b',
       timeoutMs: parseIntSafe(env('VISION_TIMEOUT_MS'), 45000),
     },
-    kb: {
-      enabled: parseBool(env('KB_ENABLED'), true),
-      dir: env('KB_DIR') || './knowledge',
-      topK: parseIntSafe(env('KB_TOP_K'), 4),
-      minScore: parseFloatSafe(env('KB_MIN_SCORE'), 0.28),
-      directFaqThreshold: parseFloatSafe(env('KB_DIRECT_FAQ_THRESHOLD'), 0.85),
-      strictMode: parseBool(env('KB_STRICT_MODE'), true),
-      maxReplyImages: parseIntSafe(env('KB_MAX_REPLY_IMAGES'), 3),
-      vectorEnabled: parseBool(env('KB_VECTOR_ENABLED'), true),
-      embeddingBaseUrl,
-      embeddingApiKey:
-        (env('KB_EMBEDDING_API_KEY') ?? '').trim() ||
-        (isLocalOllamaEmbedding ? '' : (env('LLM_API_KEY') ?? '').trim()),
-      embeddingModel: env('KB_EMBEDDING_MODEL') || 'bge-m3',
+    asr: {
+      enabled: parseBool(env('ASR_ENABLED'), Boolean((env('ASR_API_KEY') || env('LLM_API_KEY') || '').trim())),
+      baseUrl: env('ASR_BASE_URL') || env('LLM_BASE_URL') || 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+      apiKey: (env('ASR_API_KEY') || env('LLM_API_KEY') || '').trim(),
+      model: (env('ASR_MODEL') ?? '').trim() || 'qwen-audio-3.0-asr-flash',
+      timeoutMs: parseIntSafe(env('ASR_TIMEOUT_MS'), 20000),
     },
+    kb: (() => {
+      const vectorEnabled = parseBool(env('KB_VECTOR_ENABLED'), true);
+      return {
+        enabled: parseBool(env('KB_ENABLED'), true),
+        dir: env('KB_DIR') || './knowledge',
+        topK: parseIntSafe(env('KB_TOP_K'), 4),
+        minScore: parseFloatSafe(env('KB_MIN_SCORE'), 0.28),
+        directFaqThreshold: parseFloatSafe(env('KB_DIRECT_FAQ_THRESHOLD'), 0.85),
+        strictMode: parseBool(env('KB_STRICT_MODE'), true),
+        maxReplyImages: parseIntSafe(env('KB_MAX_REPLY_IMAGES'), 3),
+        vectorEnabled,
+        catalogRoutingEnabled: parseBool(env('KB_CATALOG_ROUTING_ENABLED'), !vectorEnabled),
+        embeddingBaseUrl,
+        embeddingApiKey:
+          (env('KB_EMBEDDING_API_KEY') ?? '').trim() ||
+          (isLocalOllamaEmbedding ? '' : (env('LLM_API_KEY') ?? '').trim()),
+        embeddingModel: env('KB_EMBEDDING_MODEL') || 'bge-m3',
+      };
+    })(),
     rpa: {
       workbenchUrl: env('RPA_WORKBENCH_URL') || 'https://qiyukf.com/',
       userDataDir: env('RPA_USER_DATA_DIR') || './.rpa-profile',

@@ -18,11 +18,42 @@ export interface KnowledgeHit {
   score: number;
 }
 
+/** 兼容契约别名（供云端目录直选路由与编排器复用） */
+export type KbSearchHit = KnowledgeHit;
+
 const STOP_CHARS = new Set([
   '的', '了', '吗', '呢', '啊', '吧', '呀', '哦', '嗯', '哈', '是', '在', '有',
   '我', '你', '您', '他', '她', '它', '们', '这', '那', '个', '一', '下', '请问',
-  '你好', '您好', '谢谢', '麻烦', '一下', '怎么', '如何', '什么', '可以', '能不能',
+  '你好', '您好', '谢谢', '感谢', '麻烦', '一下', '怎么', '如何', '什么', '可以', '能不能', '能否',
+  '老师', '情况', '回事', '问题', '帮忙', '帮我', '看看', '这边', '这个', '那个', '为啥', '咋办', '咋弄',
+  '好的', '收到', '明白',
 ]);
+
+/** 补充高频诊所口语表达扩展（与 synonyms.ts 互补，不修改原句精准覆盖率） */
+const EXTRA_COLLOQUIAL_RULES: Array<{ pattern: RegExp; canonical: string }> = [
+  { pattern: /开不了单|开不出单|开不了处方|没法开方/i, canonical: '开处方 问诊 搜不到药 药品类型' },
+  { pattern: /打不出小票|小票打不出|打不了小票|不出小票|打不出收据/i, canonical: '打印 收费单 收费小票 打印设置 纸张规格' },
+  { pattern: /到期日|失效日期|效期/i, canonical: '有效期 采购入库 修改' },
+  { pattern: /刷不了医保|医保刷不了|报不了医保|医保报不了/i, canonical: '医保对码 医保结算 医保编码 读卡' },
+  { pattern: /读卡器没反应|读不了卡|无法读卡|读卡失败/i, canonical: '医保读卡 读卡插件 重启' },
+  { pattern: /退不了费|没法退费|不能退费/i, canonical: '退费 退药 撤销执行 收费' },
+  { pattern: /传不上去|上传失败|没同步|同步不了/i, canonical: '码上放心 追溯码 上传 同步 供应商' },
+  { pattern: /改不了处方|不能改处方|处方改不了/i, canonical: '未收费 修改处方 已执行 撤销执行' },
+  { pattern: /看不到修改|没有修改按钮|修改按钮灰色/i, canonical: '采购入库单 修改 权限 单据状态' },
+];
+
+function expandAllColloquials(correctedQuery: string): string | null {
+  const base = expandColloquialQuery(correctedQuery);
+  const extras: string[] = [];
+  for (const rule of EXTRA_COLLOQUIAL_RULES) {
+    if (rule.pattern.test(correctedQuery)) {
+      extras.push(rule.canonical);
+    }
+  }
+  if (!base && extras.length === 0) return null;
+  if (base && extras.length === 0) return base;
+  return `${base ?? correctedQuery} ${extras.join(' ')}`;
+}
 
 /**
  * 轻量中文/中英混合分词器（零原生依赖）：
@@ -75,17 +106,19 @@ interface IndexedDoc {
   searchText: string;
   embedText: string;
   tokenSet: Set<string>;
+  similarTokenSets: Set<string>[];
   tf: Map<string, number>;
   length: number;
   vector?: number[];
 }
 
 /**
- * 本地混合检索器（BM25 + 同义词纠错 + 可选本地语义向量 bge-m3 混合召回）。
+ * 本地混合检索器（BM25 + 同义词纠错 + 云端目录直选融合 + 可选语义向量混合召回）。
  * 完全本地运行，带磁盘向量缓存，无需外部向量数据库；向量不可用时自动优雅降级为纯 BM25。
  */
 export class KnowledgeBaseRetriever {
   private readonly docs: IndexedDoc[] = [];
+  private readonly docById = new Map<string, IndexedDoc>();
   private readonly df = new Map<string, number>();
   private readonly avgDocLen: number;
   private embedder?: EmbeddingProvider;
@@ -152,7 +185,7 @@ export class KnowledgeBaseRetriever {
         : `${item.question ?? ''} ${kwJoined} ${item.content}`;
       const rawEmbed = item.isFaq
         ? `${item.question ?? ''}\n${kwJoined}\n${item.answer ?? ''}`
-        : `${item.question ? `${item.question}\n` : ''}${kwJoined ? `相似问：${kwJoined}\n` : ''}${item.content}`;
+        : `${item.question ? `${item.question}\n` : ''}${kwJoined ? `关键词：${kwJoined}\n` : ''}${item.content}`;
       // 长章节保留标题、前半段核心步骤与文末排查/注意事项，避免简单截断导致后半段语义失明
       const embedText = rawEmbed.length <= 720
         ? rawEmbed
@@ -170,15 +203,22 @@ export class KnowledgeBaseRetriever {
         this.df.set(t, (this.df.get(t) ?? 0) + 1);
       }
 
+      const similarTokenSets = (item.similarQuestions ?? [])
+        .map((sq) => new Set(tokenize(sq)))
+        .filter((set) => set.size >= 3);
+
       totalLen += tokens.length;
-      this.docs.push({
+      const indexed: IndexedDoc = {
         item,
         searchText: searchText.toLowerCase(),
         embedText,
         tokenSet,
+        similarTokenSets,
         tf,
         length: tokens.length || 1,
-      });
+      };
+      this.docs.push(indexed);
+      this.docById.set(item.id, indexed);
     }
 
     this.avgDocLen = this.docs.length > 0 ? totalLen / this.docs.length : 1;
@@ -190,6 +230,113 @@ export class KnowledgeBaseRetriever {
 
   get hasVectorIndex(): boolean {
     return this.vectorReady;
+  }
+
+  /**
+   * 为云端目录直选路由生成紧凑目录摘要（1 行 1 条）：
+   * 格式：`[<item.id>] <module/source> | <title> | <简短关键词>`
+   * 自动过滤纯空标题/无正文占位节，按来源优先级去重，避免重复标题浪费 Token。
+   */
+  buildCatalogSummary(maxItems = 260): string {
+    const cap = Math.max(1, Math.min(600, Math.floor(maxItems)));
+    const sourceRank = (source: string, isFaq: boolean): number => {
+      if (source.startsWith('光谱云诊标准常见回复库')) return 0;
+      if (isFaq || source.startsWith('七鱼官方常用语知识库')) return 1;
+      if (source.startsWith('光谱云诊系统操作手册')) return 2;
+      if (source.startsWith('会话高频补充问题')) return 3;
+      if (source.startsWith('疑难问题')) return 4;
+      if (source.startsWith('POCT客服对接流程培训')) return 5;
+      return 6;
+    };
+    const shortSource = (src: string, isFaq: boolean, question?: string): string => {
+      const modMatch = isFaq ? question?.match(/^\[([^\]]+)\]/) : undefined;
+      if (modMatch?.[1]) return modMatch[1].trim();
+      const base = (src || '知识库').split(/\s*>\s*/)[0].replace(/\[[^\]]+\]$/, '').trim();
+      return base
+        .replace(/\.docx$|\.xlsx$|\.csv$|\.md$|\.txt$/i, '')
+        .replace(/^光谱云诊/, '')
+        .replace(/\(图文版\)$/, '')
+        .slice(0, 14) || '知识库';
+    };
+
+    const sorted = [...this.docs].sort((a, b) => {
+      const rDiff = sourceRank(a.item.source, a.item.isFaq) - sourceRank(b.item.source, b.item.isFaq);
+      if (rDiff !== 0) return rDiff;
+      return b.item.content.length - a.item.content.length;
+    });
+
+    const lines: string[] = [];
+    const seenKeys = new Set<string>();
+    for (const doc of sorted) {
+      if (lines.length >= cap) break;
+      const item = doc.item;
+      const rawTitle = (item.question || '').replace(/^\[[^\]]+\]\s*/, '').replace(/\s+/g, ' ').trim();
+      const body = (item.answer || item.content || '').replace(/\s+/g, ' ').trim();
+      const bodyWithoutTitle = rawTitle && body.startsWith(rawTitle) ? body.slice(rawTitle.length).trim() : body;
+      const effectiveTitle = rawTitle || body.slice(0, 42).trim();
+      // 过滤纯空标题、仅 1~2 字的大类占位节（无正文且无截图）
+      if (effectiveTitle.length < 3) continue;
+      if (bodyWithoutTitle.length < 6 && !(item.images && item.images.length > 0)) continue;
+
+      const normKey = effectiveTitle.toLowerCase().replace(/[\s，,。！!？?、；;：:（）()【】]/g, '');
+      if (seenKeys.has(normKey)) continue;
+      seenKeys.add(normKey);
+
+      const mod = shortSource(item.source, item.isFaq, item.question);
+      const kwList = (item.keywords ?? [])
+        .map((k) => k.trim())
+        .filter((k) => k && k !== mod && !effectiveTitle.includes(k))
+        .slice(0, 4);
+      const kwSummary = kwList.length > 0
+        ? kwList.join('/')
+        : bodyWithoutTitle.slice(0, 26).replace(/[|\n\r]/g, ' ').trim();
+
+      const cleanTitle = effectiveTitle.replace(/[|\n\r]/g, ' ').slice(0, 56);
+      lines.push(`[${item.id}] ${mod} | ${cleanTitle}${kwSummary ? ` | ${kwSummary}` : ''}`);
+    }
+    return lines.join('\n');
+  }
+
+  /**
+   * 融合云端目录直选结果与本地检索候选：
+   * - 按 `routedIds` 顺序从正式知识库取出对应条目，赋予 `0.78 - idx * 0.03`（下限 0.55）基础分；
+   * - 若条目已在 `baseHits` 中，取两者更高分并给予 +0.04 温和一致加权（上限 1.0）；
+   * - 按分数降序截断 `topK`，100% 保持原检索接口向下兼容。
+   */
+  mergeRoutedHits(baseHits: KnowledgeHit[], routedIds: string[], topK: number): KnowledgeHit[] {
+    const cap = Math.max(1, Math.floor(topK));
+    const merged = new Map<string, KnowledgeHit>();
+    for (const hit of baseHits) {
+      const prev = merged.get(hit.item.id);
+      if (!prev || hit.score > prev.score) {
+        merged.set(hit.item.id, { item: hit.item, score: hit.score });
+      }
+    }
+
+    const seenRouted = new Set<string>();
+    let rank = 0;
+    for (const rawId of routedIds) {
+      const id = typeof rawId === 'string' ? rawId.trim() : '';
+      if (!id || seenRouted.has(id)) continue;
+      const doc = this.docById.get(id);
+      if (!doc) continue;
+      seenRouted.add(id);
+
+      const routeScore = Math.max(0.55, Number((0.78 - rank * 0.03).toFixed(4)));
+      rank += 1;
+
+      const existing = merged.get(id);
+      if (existing) {
+        const fused = Math.min(1, Number((Math.max(existing.score, routeScore) + 0.04).toFixed(4)));
+        merged.set(id, { item: doc.item, score: fused });
+      } else {
+        merged.set(id, { item: doc.item, score: routeScore });
+      }
+    }
+
+    return Array.from(merged.values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, cap);
   }
 
   getStats(): {
@@ -413,7 +560,7 @@ export class KnowledgeBaseRetriever {
 
     // 主查询（已纠错）
     const primaryHits = this.scoreQuery(corrected, minScore);
-    const expanded = expandColloquialQuery(corrected);
+    const expanded = expandAllColloquials(corrected);
     if (!expanded) {
       return primaryHits.slice(0, topK);
     }
@@ -471,12 +618,28 @@ export class KnowledgeBaseRetriever {
 
       const coverage = matchedTokens / queryTokens.length;
 
-      // 3. 关键词精准加权（针对 FAQ 表格的「关键词」列）
+      // 3. 关键词精准加权（仅针对官方 FAQ 表格的「关键词」列，不含 .similar-questions）
       let keywordBoost = 0;
       if (doc.item.keywords && doc.item.keywords.length > 0) {
         for (const kw of doc.item.keywords) {
-          if (kw && normalizedQuery.includes(kw.toLowerCase())) {
+          if (kw && kw.length >= 2 && normalizedQuery.includes(kw.toLowerCase())) {
             keywordBoost = Math.max(keywordBoost, 0.28);
+          }
+        }
+      }
+
+      // 3b. 清洗后口语相似问仅提供温和低权重辅助分（最高 +0.08，且要求较高词元重叠，杜绝泛句投毒）
+      let similarBoost = 0;
+      if (normalizedQuery.length >= 6 && doc.similarTokenSets.length > 0) {
+        for (const sqTokens of doc.similarTokenSets) {
+          let shared = 0;
+          for (const qt of queryTokens) {
+            if (sqTokens.has(qt)) shared += 1;
+          }
+          const simRatio = shared / Math.max(queryTokens.length, sqTokens.size);
+          if (simRatio >= 0.7) {
+            similarBoost = Math.max(similarBoost, 0.08);
+            break;
           }
         }
       }
@@ -492,7 +655,7 @@ export class KnowledgeBaseRetriever {
 
       // 归一化到 0 ~ 1
       const bm25Norm = bm25 / (bm25 + 4);
-      const finalScore = Math.min(1, coverage * 0.55 + bm25Norm * 0.45 + keywordBoost + titleBoost);
+      const finalScore = Math.min(1, coverage * 0.55 + bm25Norm * 0.45 + keywordBoost + similarBoost + titleBoost);
 
       if (finalScore >= minScore) {
         scored.push({ item: doc.item, score: Number(finalScore.toFixed(4)) });

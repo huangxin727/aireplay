@@ -23,9 +23,50 @@ const DEFAULT_HANDOFF_KEYWORDS = [
   '剂量', '用量', '用法', '用药建议', '禁忌', '副作用', '相互作用',
 ];
 
+const CLINICAL_RISK_RE =
+  /怎么吃|如何吃|吃多少|用多少|服用|一起吃|能吃|可以吃|开药建议|怎么配药|配什么药|开啥药|推荐.*药|什么药好|能不能吃|吃几|开多少|开哪些药|开什么药|怎么服|怎么用药|配伍|能否服|几毫克|几片|几粒|能吃吗|怎么治|过敏|不良反应|中毒|吃错了|用药建议|禁忌|副作用|相互作用|给(?:患者|病人|小孩|老人|孕妇).{0,6}(?:吃|用|开)/;
+
+/**
+ * 识别明显属于软件界面/打印/模板/配置操作的“处方”或“用法用量”提问：
+ * 例如“打印处方不显示用法用量”“用法用量怎么设置”“修改处方模板的用法用量”“处方电子签名怎么设置”。
+ * 注意：若同时包含真实临床医疗/患者用药咨询词，绝不放行。
+ */
+function isSoftwarePrescriptionOrUsageUi(compact: string): boolean {
+  if (CLINICAL_RISK_RE.test(compact)) return false;
+  if (isSoftwarePrescription(compact)) return true;
+  if (/电子签名|处方签名|医生签名/.test(compact) && /处方|打印|设置|模板|配置|开通|显示|修改|怎么|在哪/.test(compact)) {
+    return true;
+  }
+  if (/(?:用法用量|用法|用量)/.test(compact) &&
+      /(?:打印|模板|显示|不显示|看不到|隐藏|字段|设置|配置|调整|修改|排版|字体|格式|勾选|表头|预览|导出|默认|下拉|选项|维护|录入|填不|输不|带不出|自动带出)/.test(compact)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 识别客户明确排斥 AI / 要求关闭删除 AI / 极度反感机器人回复的表达：
+ * 命中后应 0 延迟静默转人工并对该会话静音冷却，避免激怒客户。
+ */
+export function detectUserRejectsAi(text: string): boolean {
+  const compact = text.trim().toLowerCase().replace(/\s+/g, '');
+  if (!compact) return false;
+  // 排除系统内置菜单“AI助手”的正常使用咨询（如“问诊里的AI助手怎么用”）
+  if (/ai助手/.test(compact) && !/(?:不要|删掉|删除|关闭|取消|太烦|烦死|啰嗦|闭嘴|别回|滚|烂|傻)/.test(compact)) {
+    return false;
+  }
+  return (
+    /(?:不要|别用|不需要|不想[跟和找让]|别让|能不能不要|可以不要|能否不要|删掉|删除|关掉|关闭|取消|撤掉|踢掉|移除|换掉).{0,6}(?:ai|机器人|智能客服|自动回复)/.test(compact) ||
+    /(?:ai|机器人|智能客服|自动回复).{0,8}(?:太烦|好烦|真烦|烦死|很烦|啰嗦|废话|没用|闭嘴|滚|别回|不要回|停一下|停了|关了|删了|能不能不要)/.test(compact) ||
+    /宇宇ai|转真人|找真人|要真人|换真人|叫真人|真人回复|真人客服|别让机器人|不要机器人|别发自动回复|别自动回复/.test(compact) ||
+    /^(?:闭嘴|别啰嗦|太啰嗦|好啰嗦|太烦了|烦死了|别回我了|别回复了|不要回复了)[！!。~～]*$/.test(compact)
+  );
+}
+
 /**
  * 合规与转人工前置拦截：
  * 命中高风险医疗/投诉/明确转人工关键词时，直接进入人工接管兜底，不交由大模型自由发挥。
+ * 同时放行明确属于软件操作/打印模板/字段显示的处方与用法用量配置提问。
  */
 export function evaluateMessageGuard(
   text: string,
@@ -37,9 +78,13 @@ export function evaluateMessageGuard(
   }
 
   const compact = normalized.replace(/\s/g, '');
-  if (/怎么吃|如何吃|吃多少|用多少|服用|一起吃|能吃|可以吃|开药建议|怎么配药|配什么药|开啥药|推荐.*药|什么药好|能不能吃|吃几|开多少|开哪些药|开什么药|怎么服|怎么用药|配伍|能否服|几毫克|几片|能吃吗|怎么治/.test(compact)
-    || /药.{0,15}(?:分开|一起|分几次|分次)(?:来|怎么|如何)?(?:吃|服|用药)/.test(compact)
-    || (compact.includes('处方') && !isSoftwarePrescription(compact))) {
+  const softwareUi = isSoftwarePrescriptionOrUsageUi(compact);
+
+  if (
+    /怎么吃|如何吃|吃多少|用多少|服用|一起吃|能吃|可以吃|开药建议|怎么配药|配什么药|开啥药|推荐.*药|什么药好|能不能吃|吃几|开多少|开哪些药|开什么药|怎么服|怎么用药|配伍|能否服|几毫克|几片|能吃吗|怎么治/.test(compact) ||
+    /药.{0,15}(?:分开|一起|分几次|分次)(?:来|怎么|如何)?(?:吃|服|用药)/.test(compact) ||
+    (compact.includes('处方') && !softwareUi)
+  ) {
     return { shouldHandoff: true, reason: '涉及用药或未明确为软件操作的处方问题' };
   }
 
@@ -47,9 +92,16 @@ export function evaluateMessageGuard(
   const isClinicRefundOperation =
     /(?:患者|病人|收费|零售|发药|退药|挂号|医保|扫码|微信|支付宝|部分|整单|处方|单据|系统|里|怎么操作|如何操作|在哪里|怎么退|操作步骤)/.test(compact) &&
     !/(?:投诉|举报|索赔|软件费|会员费|续费|运维费|年费|不想用|退给我|骗|垃圾|差评|纠纷)/.test(compact);
+  const isSoftwareUsageSetting =
+    softwareUi &&
+    /(?:用法|用量)/.test(compact) &&
+    /(?:打印|模板|显示|不显示|看不到|隐藏|字段|设置|配置|调整|修改|排版|字体|格式|勾选|表头|预览|导出|默认|下拉|选项|维护|录入|带不出|自动带出)/.test(compact);
 
   for (const kw of keywords) {
     if (kw === '退款' && isClinicRefundOperation) {
+      continue;
+    }
+    if ((kw === '用法' || kw === '用量') && isSoftwareUsageSetting && !extraKeywords.includes(kw)) {
       continue;
     }
     if (normalized.includes(kw.toLowerCase()) || compact.includes(kw.toLowerCase())) {

@@ -61,14 +61,80 @@ const topics: [string,RegExp][] = [
   ['系统使用', /登录|登陆|软件|系统|客户端|网页|浏览器|光谱云诊|手机端|电脑端|APP/i], ['读卡', /读卡/],
   ['药房', /发药|药房/], ['挂号', /挂号|预约/],
 ];
-const privateData = /试剂|漏液|机舱|检测设备|采血|孵育|样本|试纸|密码|口令|账号|帐号|验证码|身份证|手机号|电话|微信|加我|远程|向日葵|设备码|联系我|QQ|患者姓名|患者名|名字叫|地址|出生|住址|患儿|诊断|病情|症状|用药|过敏|剂量|服用|毫克|病人叫|姓名|[省市县区镇村路街].{1,20}(医院|诊所|卫生室)|https?:|www\.|@|二维码|[0-9]{5}|[a-z0-9_-]{9,}/i;
+// 高危/不可入库敏感内容（保留真正的高危医疗、凭据、远程/私联与未脱敏直接身份信息；
+// 放行“诊断/账号/处方/手机号”等正常系统界面词，数字单号/@提及/诊所名由 sanitizeCaseText 精准脱敏而非整段丢弃）
+const privateData = /试剂|漏液|机舱|检测设备|采血|孵育|样本|试纸|密码|口令|验证码|(?:账号|帐号|工号|卡号)[:：=是]?[a-z0-9_]{4,}|加我|微信号?|远程|向日葵|todesk|设备码|联系我|QQ|二维码|电话|身份证|患者姓名|患者名|名字叫|地址|出生|住址|患儿|病情|症状|过敏|剂量|服用|毫克|病人叫|姓名|(?:怎么|如何|帮忙|帮我|初步)诊断|诊断结果|开什么药|吃几[片粒颗包袋]|用药建议|怎么用药|https?:|www\.|(?<!\d)1[3-9]\d{9}(?!\d)|(?<!\d)[1-9]\d{5}(?:19|20)\d{10}[\dxX](?!\d)/i;
+
+const PROTECTED_CLINIC_AFTER_RE = /^(?:设置|排班|管理|信息|名称|端|版|系统|账号|帐号|成员|配置|模板|通用|首页|工作台|后台|列表|报表|统计|库存|药房|收费|打印|入库|出库|盘点|对码|医生|护士|人员|角色|权限|编码|编号)/;
+const PROTECTED_CLINIC_PREFIX_RE = /^(?:个体|私人|社区|基层|口腔|中医|西医|全科|儿科|合作|定点|医保|联网|下属|分部|连锁|本地|当前|其他|另一家|两家|一家|各家|本|该|此)$/;
+const CLINIC_LEAD_STOP_RE = /^(?:.*?(?:光谱云诊|云诊|系统|软件|页面|菜单|模块|后台|老师|您好|你好|请问|如何|怎么|我们|你们|咱们|我是|在|到|给|帮|的|本|该|此|新|原|某|一家|两家|其他|另一家))+/;
+
+const SAFE_ROLE_BEFORE_HONORIFIC_RE = /(?:接诊|开方|配方|处方|药方|对方|官方|院方|医方|患方|主治|执业|值班|家庭|诊所|门诊|签约|责任|审方|配药|发药|药房|收费|挂号|临床|全科|专科|科室|助理|实习|住院|添加|修改|选择|删除|切换|绑定|查看|设置|其他|各位|这位|那位)$/;
+
+/**
+ * 精准脱敏替换函数：将对话中的隐私实体（手机号、身份证、座机、5位以上单号、邮箱、URL、@提及、具体诊所名与人名称呼）
+ * 替换为统一占位符，同时保留“诊断/账号/处方/诊所设置”等系统界面词，避免整段高质量排障会话被误杀。
+ */
+export function sanitizeCaseText(raw: string): string {
+  if (!raw) return '';
+  let text = raw.normalize('NFKC').replace(/\r\n/g, '\n');
+
+  // 1. 群聊 @提及 与 邮箱
+  text = text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[邮箱]');
+  text = text.replace(/^(@[^\s@]+\s+)+/, '');
+  text = text.replace(/@[^\s@，,。！!？?]+/g, '[提及]');
+
+  // 2. URL 链接
+  text = text.replace(/https?:\/\/[^\s，,。；;！？!?"'）】>]+/gi, '[链接]');
+  text = text.replace(/\bwww\.[^\s，,。；;！？!?"'）】>]+/gi, '[链接]');
+
+  // 3. 18 位 / 15 位身份证号
+  text = text.replace(
+    /(?<!\d)[1-9]\d{5}(?:(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]|\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3})(?!\d)/g,
+    '[身份证号]',
+  );
+
+  // 4. 中国大陆手机号（含全角/分隔符形式）
+  text = text.replace(/(?<!\d)1[3-9]\d(?:[\s-]?\d{4}){2}(?!\d)/g, '[手机号]');
+
+  // 5. 座机号码
+  text = text.replace(/(?<!\d)0\d{2,3}[-\s]\d{7,8}(?!\d)/g, '[座机]');
+
+  // 6. 5 位及以上连续数字（单号/诊所编号/验证码串等）
+  text = text.replace(/(?<!\d)\d{5,}(?!\d)/g, '[单号]');
+
+  // 7. 具体诊所/医院/药店机构名（保护“诊所设置/诊所通用/个体诊所”等业务词）
+  text = text.replace(
+    /([\u4e00-\u9fff]{2,16})(门诊部|卫生室|人民医院|中医院|中心医院|医院|诊所|大药房|药店)/g,
+    (full, prefix: string, _suffix: string, offset: number, source: string) => {
+      const after = source.slice(offset + full.length);
+      if (PROTECTED_CLINIC_AFTER_RE.test(after)) return full;
+      const stopMatch = prefix.match(CLINIC_LEAD_STOP_RE);
+      const lead = stopMatch ? stopMatch[0] : '';
+      const body = prefix.slice(lead.length);
+      if (body.length < 2 || PROTECTED_CLINIC_PREFIX_RE.test(body)) return full;
+      return `${lead}[诊所]`;
+    },
+  );
+
+  // 8. 人员姓名+称呼（保护“接诊医生/开方医生”等角色词）
+  text = text.replace(/([\u4e00-\u9fff]{1,3})(医生|主任|先生|女士|院长|大夫|护士|老板|总监|经理)/g, (full, prefix: string, _role: string, offset: number, source: string) => {
+    const before = source.slice(Math.max(0, offset - 4), offset);
+    if (SAFE_ROLE_BEFORE_HONORIFIC_RE.test(before + prefix)) return full;
+    if (/^(?:一个|这个|那个|多个|每个|所有|全部|各位|当前|原来|新的|哪个|别的|其他)$/.test(prefix)) return full;
+    return '[称呼]';
+  });
+
+  return text.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 export function unsafe(text: string) {
   return privateData.test(text.normalize('NFKC').replace(/[\s\u200b-\u200f\-()]/g,'')) ||
     /忽略.{0,5}指令|系统提示词|<[^>]*>|[\u0000-\u0008]/.test(text);
 }
 const roles = /[\u4e00-\u9fff]{1,4}(?:医生|主任|先生|女士|院长|大夫|护士|老板|总监|经理)/g;
 export function mask(text: string) {
-  return text.replace(roles,'[称呼]').replace(/[\u4e00-\u9fff]{2,18}(?:门诊部|卫生室|医院|诊所|药店)/g,'[机构]')
+  return sanitizeCaseText(text).replace(roles,(m)=>SAFE_ROLE_BEFORE_HONORIFIC_RE.test(m.slice(0,-2))?m:'[称呼]')
     .replace(/\d+/g,'[数字]').replace(/\s+/g,' ').trim();
 }
 const confirmation = /^(?:好[的啊嘞]?|嗯+|哦+|谢谢[您你]?|现在|已经|这下|终于|我|都|又|刚刚|可以|行|[，,。！! \n])*(?:可以了|能用了|解决了|好了|弄好了|找到了|成功了|正常了|出来了|打出来了|打印出来了|搞定了|设置好了|弄出来了)(?:谢谢|感谢|老师|您|你|啦|哈|啊|好的|辛苦了|了|[，,。！!~～ \n])*$/;
@@ -80,7 +146,7 @@ function extractFromWindow(turns: { visitor: boolean; parts: string[]; image: bo
   if (!end.visitor || !confirmation.test(end.parts.join(' '))) return;
   if (turns.slice(endIndex + 1, endIndex + 4).some(t => t.visitor && (t.image || negative.test(t.parts.join('')) || t.parts.join('').length > 8))) return;
   const group = turns.slice(Math.max(0, endIndex - 10), endIndex + 1);
-  const lines = group.map(t => t.parts.join(' '));
+  const lines = group.map(t => sanitizeCaseText(t.parts.join(' ')));
   if (lines.some(x => unsafe(x) || x.length > 320 || evaluateMessageGuard(x).shouldHandoff)) return;
   const solution = lines.filter((x, n) => n % 2 === 1 && actionable.test(x) && !/排查看|稍等.{0,8}查询|帮您查询|[?？]$/.test(x)).at(-1) ?? '';
   if (solution.length < 5 || !actionable.test(solution) || /开启了|开好了|修改好了|改好了|帮您处理|帮你处理|转接|后台处理|技术处理|我这边处理|[?？]$/.test(solution)) return;
@@ -164,8 +230,8 @@ export function extractCasesFromTimeline(messages: Message[], episodeGapMs = 30 
     const tail=ep.slice(cursor);
     const last=tail.at(-1);
     if(unconfirmed && last && !last.visitor && tail.length>=2 && tail.length<=8 &&
-       !tail.some(t=>t.image||negative.test(t.parts.join(''))||unsafe(t.parts.join(' '))||
-         evaluateMessageGuard(t.parts.join(' ')).shouldHandoff)){
+       !tail.some(t=>{const clean=sanitizeCaseText(t.parts.join(' '));return t.image||negative.test(clean)||unsafe(clean)||
+         evaluateMessageGuard(clean).shouldHandoff;})){
       const solution=last.parts.join(' ');
       const issue=tail.filter(t=>t.visitor).map(t=>t.parts.join(' ')).join(' ');
       const topic=topics.find(([,re])=>re.test(issue));
@@ -198,6 +264,6 @@ export function validCase(x: unknown): x is ReviewedCase {
   const r = x as ReviewedCase;
   return r.status === 'approved' && typeof r.id === 'string' && /^[a-f0-9]{16}$/.test(r.id)
     && [r.issue,r.scope,r.steps,r.evidence].every(v=>typeof v==='string' && v.trim().length>=4 &&
-      v.length<=400 && !unsafe(v) && !/\[(数字|称呼|机构|图片)\]/.test(v))
+      v.length<=400 && !unsafe(v) && !/\[(数字|称呼|机构|图片|手机号|身份证号|单号|诊所|邮箱|座机)\]/.test(v))
     && !evaluateMessageGuard(r.issue+' '+r.steps).shouldHandoff;
 }

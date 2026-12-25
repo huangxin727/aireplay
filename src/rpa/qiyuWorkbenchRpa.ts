@@ -20,8 +20,110 @@ import type { AppConfig } from '../config/env.js';
 import type { PendingTopic, SessionStore } from '../store/memoryStore.js';
 import type { RpaRuntimeController } from './runtimeState.js';
 import { classifyResolutionFeedback } from './resolutionTracker.js';
+import { AlertNotifier, type HandoffTicketInput } from './alertNotifier.js';
 import { DEFAULT_QIYU_SELECTORS, type QiyuWorkbenchSelectors } from './selectors.js';
 import { VncManager, type VncStatus } from './vncManager.js';
+
+export const VISITOR_IMAGE_MAX_SIDE = 1600;
+export const VOICE_MEDIA_PLACEHOLDER = '[客户发送了语音消息]';
+export const VIDEO_MEDIA_PLACEHOLDER = '[客户发送了视频/录屏]';
+export const FILE_MEDIA_PLACEHOLDER = '[客户发送了文件]';
+
+export interface NonTextMediaFallbackDecision {
+  action: 'reply' | 'handoff';
+  reason: string;
+  replyText: string;
+  category?: string;
+}
+
+/**
+ * 针对仅包含语音/视频/文件占位符（无有效文字且无图片）的访客消息进行承接判定：
+ * - 连续 ≥2 条语音或 ≥2 条视频/录屏：直接触发转人工，避免静默漏接或死循环
+ * - 单条纯语音/纯视频/纯文件：发送礼貌承接引导话术，请客户补充文字或截图
+ * - 若消息同时包含真实文字或图片，则返回 null，交由主 AI 流程正常处理
+ */
+export function evaluateNonTextMediaFallback(
+  cleanText: string,
+  imageCount: number,
+  options?: {
+    turnBubbles?: Array<{ text: string; imageUrls?: string[] }>;
+    recentUserTexts?: string[];
+  },
+): NonTextMediaFallbackDecision | null {
+  if (imageCount > 0) return null;
+  const placeholderRe = /\[客户发送了(?:语音消息|视频\/录屏|文件)\]/g;
+  const remainingText = cleanText.replace(placeholderRe, '').trim();
+  if (remainingText.length > 0) return null;
+
+  const countInText = (text: string, token: string): number => {
+    if (!text) return 0;
+    let count = 0;
+    let idx = text.indexOf(token);
+    while (idx !== -1) {
+      count += 1;
+      idx = text.indexOf(token, idx + token.length);
+    }
+    return count;
+  };
+
+  const bubbleTexts = options?.turnBubbles?.length
+    ? options.turnBubbles.map((b) => b.text)
+    : [cleanText];
+  let voiceCount = 0;
+  let videoCount = 0;
+  let fileCount = 0;
+  for (const t of bubbleTexts) {
+    voiceCount += countInText(t, VOICE_MEDIA_PLACEHOLDER);
+    videoCount += countInText(t, VIDEO_MEDIA_PLACEHOLDER);
+    fileCount += countInText(t, FILE_MEDIA_PLACEHOLDER);
+  }
+  if (voiceCount === 0 && videoCount === 0 && fileCount === 0) return null;
+
+  let prevPureVoiceTurns = 0;
+  let prevPureVideoTurns = 0;
+  for (const prev of (options?.recentUserTexts ?? []).slice(-3)) {
+    const prevClean = prev.replace(placeholderRe, '').trim();
+    if (prevClean.length > 0) continue;
+    if (prev.includes(VOICE_MEDIA_PLACEHOLDER)) prevPureVoiceTurns += 1;
+    if (prev.includes(VIDEO_MEDIA_PLACEHOLDER)) prevPureVideoTurns += 1;
+  }
+
+  if (voiceCount >= 2 || (voiceCount >= 1 && prevPureVoiceTurns >= 1)) {
+    return {
+      action: 'handoff',
+      reason: '客户连续发送多条语音消息，需人工听取处理',
+      replyText: '老师您好，收到您发来的多条语音消息，我这边马上为您转接人工客服听取并协助处理，请稍候~',
+      category: '语音消息转接',
+    };
+  }
+  if (videoCount >= 2 || (videoCount >= 1 && prevPureVideoTurns >= 1)) {
+    return {
+      action: 'handoff',
+      reason: '客户连续发送视频/录屏消息，需人工查看处理',
+      replyText: '老师您好，收到您发来的视频/录屏，当前暂无法直接解析视频内容，我这边马上为您转接人工客服查看处理，请稍候~',
+      category: '视频录屏转接',
+    };
+  }
+  if (voiceCount >= 1) {
+    return {
+      action: 'reply',
+      reason: '客户发送纯语音消息，触发礼貌文字/截图引导',
+      replyText: '老师您好，当前暂时无法直接收听语音消息，麻烦您用文字简单说明一下遇到的问题，或者发一张页面截图给我，我马上帮您排查处理~',
+    };
+  }
+  if (videoCount >= 1) {
+    return {
+      action: 'reply',
+      reason: '客户发送纯视频/录屏消息，触发礼貌截图/转人工引导',
+      replyText: '老师您好，当前暂时无法直接查看视频/录屏内容，方便的话可以截一张关键报错画面发我，或者用文字简单说明问题；如需人工直接查看录屏，回复“转人工”我马上为您转接~',
+    };
+  }
+  return {
+    action: 'reply',
+    reason: '客户发送纯文件附件，触发礼貌文字/截图引导',
+    replyText: '老师您好，收到您发送的文件，当前暂无法直接解析附件内容，麻烦用文字说明下具体问题或发送页面截图；如需人工直接处理文件，回复“转人工”我马上为您转接~',
+  };
+}
 
 export interface WorkbenchRpaDeps {
   config: AppConfig;
@@ -29,6 +131,7 @@ export interface WorkbenchRpaDeps {
   store: SessionStore;
   runtime: RpaRuntimeController;
   selectors?: QiyuWorkbenchSelectors;
+  alertNotifier?: AlertNotifier;
 }
 
 /** 清理企微群聊中开头的 "@机器人名 " 前缀，便于知识库检索 */
@@ -153,6 +256,7 @@ export class QiyuWorkbenchRpa {
       sources?: string[];
       pendingTopics?: PendingTopic[];
       askedSlot?: string;
+      collectHandoffId?: string;
     }
   >();
   /** 自动登录冷却与次数控制（防止出现验证码时反复点击） */
@@ -169,18 +273,46 @@ export class QiyuWorkbenchRpa {
   private onlineConfirmed = false;
   private readonly initialHeadless: boolean;
   private readonly vncManager: VncManager;
+  private readonly alertNotifier: AlertNotifier;
   private relaunching = false;
   private vncManualSessionActive = false;
 
   constructor(private readonly deps: WorkbenchRpaDeps) {
     this.selectors = deps.selectors ?? DEFAULT_QIYU_SELECTORS;
     this.initialHeadless = deps.config?.rpa?.headless ?? true;
+    this.alertNotifier =
+      deps.alertNotifier ??
+      new AlertNotifier(
+        () => this.deps.config?.console?.alertWebhookUrl ?? '',
+        () => this.deps.config?.console?.alertCooldownMs ?? 600_000,
+      );
     this.vncManager = new VncManager({
       onLog: (level, message) => this.deps.runtime?.addLog(level, message),
       onAutoTimeout: async () => {
         await this.stopVncLoginSession();
       },
     });
+  }
+
+  private dispatchHandoffTicket(ticket: HandoffTicketInput): void {
+    void this.alertNotifier
+      .notifyHandoffTicket(ticket)
+      .then((sent) => {
+        if (sent) {
+          this.deps.runtime?.addLog(
+            'info',
+            `已推送《AI客服预诊断交接单》至客服内部群 [${ticket.visitorName || ticket.sessionId}]`,
+            ticket.sessionId,
+          );
+        }
+      })
+      .catch((err) => {
+        this.deps.runtime?.addLog(
+          'warn',
+          `推送转人工交接单失败（已忽略不阻塞主流程）: ${err instanceof Error ? err.message : String(err)}`,
+          ticket.sessionId,
+        );
+      });
   }
 
   async start(): Promise<void> {
@@ -1470,6 +1602,28 @@ export class QiyuWorkbenchRpa {
       return false;
     }
 
+    if (this.deps.store.isSessionMuted?.(sessionId)) {
+      this.decisions.cancel(sessionId);
+      this.lastVisitorFingerprint.set(sessionId, fingerprint);
+      this.deps.runtime.upsertSession(sessionId, {
+        title: sessionTitle,
+        lastVisitorText: latestMsg.text || (latestMsg.imageUrls.length > 0 ? '[图片截图]' : ''),
+      });
+      this.deps.runtime.setSessionAiStage(
+        sessionId,
+        sessionTitle,
+        'skipped',
+        '未处理：该会话处于静音/防打扰冷却期内',
+        false,
+      );
+      this.deps.runtime.addLog(
+        'info',
+        `跳过会话 [${sessionTitle}]：处于静音/防打扰冷却期内`,
+        sessionId,
+      );
+      return false;
+    }
+
     const work = this.decisions.get(sessionId);
     if (work && (work.state === 'running' || work.state === 'queued')) return false;
     if (work?.state === 'failed' && !this.decisions.needsVisit(sessionId)) return false;
@@ -1536,6 +1690,96 @@ export class QiyuWorkbenchRpa {
         false,
       );
       return false;
+    }
+
+    // 非文本媒体（纯语音/纯视频/纯文件）兜底承接：严禁静默无视，按规则礼貌引导或直接转人工；
+    // 若会话正处于前置收料状态（collectHandoffId），纯文件附件需透传给编排器以触发收齐秒转人工
+    const hasPendingCollectHandoff = Boolean(
+      (diagnosis as { collectHandoffId?: string } | undefined)?.collectHandoffId,
+    );
+    const currentBubbles = visitorMsgs.filter((m) => m.afterStaff);
+    const recentUserTexts = history.filter((m) => m.role === 'user').map((m) => m.content);
+    const mediaFallback =
+      hasPendingCollectHandoff && cleanText.includes(FILE_MEDIA_PLACEHOLDER)
+        ? null
+        : evaluateNonTextMediaFallback(cleanText, rawImageUrls.length, {
+            turnBubbles: currentBubbles.length ? currentBubbles : [latestMsg],
+            recentUserTexts,
+          });
+    if (mediaFallback) {
+      this.lastVisitorFingerprint.set(sessionId, fingerprint);
+      if (mediaFallback.action === 'handoff') {
+        this.deps.runtime.recordDecision('handoff', 0, mediaFallback.reason);
+        this.deps.runtime.setSessionAiStage(
+          sessionId,
+          sessionTitle,
+          'handoff',
+          `已触发转人工：${mediaFallback.reason}`,
+          true,
+        );
+        this.deps.runtime.appendSessionMessage(sessionId, sessionTitle, {
+          role: 'system',
+          text: `触发转人工：${mediaFallback.reason}`,
+        });
+        this.deps.runtime.setSessionTakeover(sessionId, true, mediaFallback.reason, mediaFallback.reason);
+        this.dispatchHandoffTicket({
+          sessionId,
+          visitorName: sessionTitle,
+          category: mediaFallback.category,
+          customerQuery: cleanText,
+          reason: mediaFallback.reason,
+          handoffSummary: mediaFallback.reason,
+        });
+        if (this.deps.config.rpa.sendHandoffMessage && mediaFallback.replyText) {
+          await this.fillAndOptionallySend(frame, inputLocator, sessionId, mediaFallback.replyText, true);
+          await frame.waitForTimeout(450);
+        }
+        if (
+          this.deps.config.rpa.autoTransfer &&
+          this.deps.runtime.getMode() === 'auto' &&
+          (await this.readActiveSessionId(page, frame)) === sessionId
+        ) {
+          await this.transferSessionToGroup(frame, sessionId, sessionTitle);
+        }
+        return true;
+      }
+
+      this.deps.runtime.recordDecision('clarify', 0);
+      const sentMediaReply = await this.fillAndOptionallySend(
+        frame,
+        inputLocator,
+        sessionId,
+        mediaFallback.replyText,
+        false,
+        false,
+        fingerprint,
+      );
+      if (sentMediaReply) {
+        this.deps.orchestrator.recordExchange(sessionId, cleanText, mediaFallback.replyText, undefined, false, undefined, {
+          clarification: true,
+        });
+        this.deps.runtime.recordReply(
+          sessionId,
+          sessionTitle,
+          displayVisitorText,
+          mediaFallback.replyText,
+          'clarify',
+        );
+      } else if (this.deps.runtime.getMode() === 'dry_run') {
+        this.deps.runtime.recordPendingDraft(sessionId, sessionTitle, {
+          text: mediaFallback.replyText,
+          source: 'clarify',
+          visitorText: displayVisitorText,
+          rawVisitorText: cleanText,
+          createdAt: Date.now(),
+        });
+        this.pendingDraftMeta.set(sessionId, {
+          fingerprint,
+          carry: false,
+          rawImageUrls: [],
+        });
+      }
+      return true;
     }
 
     // 客户连发超过 2 张图时取最新 2 张参与看图分析，不丢弃后续附带的文字问题
@@ -1607,6 +1851,28 @@ export class QiyuWorkbenchRpa {
     }
 
     this.lastVisitorFingerprint.set(sessionId, fingerprint);
+    const extDecision = decision as typeof decision & {
+      silentHandoff?: boolean;
+      sendHandoffReply?: boolean;
+      muteDurationMs?: number;
+      handoffTicket?: {
+        category?: string;
+        customerQuery?: string;
+        collectedFacts?: string[];
+        imageSummary?: string;
+        reason?: string;
+      };
+    };
+    if (typeof extDecision.muteDurationMs === 'number' && extDecision.muteDurationMs > 0) {
+      const muteReason =
+        decision.action === 'handoff' || decision.action === 'silent' ? decision.reason : 'AI静音冷却';
+      this.deps.store.muteSession?.(sessionId, extDecision.muteDurationMs, muteReason);
+      this.deps.runtime.addLog(
+        'info',
+        `已为会话 [${sessionTitle}] 设置静音/防打扰冷却 (${Math.max(1, Math.round(extDecision.muteDurationMs / 60_000))} 分钟): ${muteReason}`,
+        sessionId,
+      );
+    }
     if (decision.action === 'silent') {
       if(decision.resolved){
         const silentMeta = decision as { resolved?: boolean; feedbackKind?: string };
@@ -1648,6 +1914,11 @@ export class QiyuWorkbenchRpa {
       : undefined;
 
     if (decision.action === 'handoff') {
+      const isSilentHandoff = Boolean(extDecision.silentHandoff);
+      const shouldSendHandoffMsg =
+        !isSilentHandoff &&
+        (Boolean(this.deps.config.rpa.sendHandoffMessage) || extDecision.sendHandoffReply === true) &&
+        Boolean(decision.replyText?.trim());
       if (diagnosisText) {
         this.deps.runtime.upsertSession(sessionId, { diagnosis: diagnosisText });
       }
@@ -1655,20 +1926,42 @@ export class QiyuWorkbenchRpa {
         sessionId,
         sessionTitle,
         'handoff',
-        `已触发转人工：${decision.reason}`,
+        `${isSilentHandoff ? '已静默转人工' : '已触发转人工'}：${decision.reason}`,
         true,
       );
       this.deps.runtime.appendSessionMessage(sessionId, sessionTitle, {
         role: 'system',
-        text: `触发转人工：${decision.reason}${this.deps.config.rpa.sendHandoffMessage ? `（已发安抚话术：“${decision.replyText}”）` : ''}`,
+        text: `${isSilentHandoff ? '触发 0 延迟静默转人工' : '触发转人工'}：${decision.reason}${shouldSendHandoffMsg ? `（已发${extDecision.sendHandoffReply ? '确认' : '安抚'}话术：“${decision.replyText}”）` : ''}`,
         meta: diagnosisText,
       });
       this.deps.runtime.setSessionTakeover(sessionId, true, decision.reason, decision.handoffSummary);
-      if (this.deps.config.rpa.sendHandoffMessage) {
-        await this.fillAndOptionallySend(frame, inputLocator, sessionId, decision.replyText,true);
-        // 留出 450ms 确保“正在帮您查询”安抚话术发出后再执行转接
-        await frame.waitForTimeout(450);
+
+      if (shouldSendHandoffMsg) {
+        await this.fillAndOptionallySend(frame, inputLocator, sessionId, decision.replyText, true);
+        // 留出 450ms 确保确认/安抚话术发出后再执行转接
+        await frame.waitForTimeout?.(450);
       }
+
+      const collectedFacts: string[] = [];
+      if (extDecision.handoffTicket?.collectedFacts?.length) {
+        collectedFacts.push(...extDecision.handoffTicket.collectedFacts);
+      } else if (diagnosis) {
+        if (diagnosis.module) collectedFacts.push(`模块:${diagnosis.module}`);
+        if (diagnosis.terminal) collectedFacts.push(`终端:${diagnosis.terminal}`);
+        if (diagnosis.workflowId) collectedFacts.push(`流程:${diagnosis.workflowId}`);
+        if (diagnosis.errorText) collectedFacts.push(`报错:${diagnosis.errorText}`);
+      }
+      this.dispatchHandoffTicket({
+        sessionId,
+        visitorName: sessionTitle,
+        category: extDecision.handoffTicket?.category || diagnosis?.module,
+        customerQuery: extDecision.handoffTicket?.customerQuery || cleanText,
+        collectedFacts: collectedFacts.length > 0 ? collectedFacts : undefined,
+        imageSummary: extDecision.handoffTicket?.imageSummary || decision.vision?.summary,
+        reason: extDecision.handoffTicket?.reason || decision.reason,
+        handoffSummary: decision.handoffSummary,
+      });
+
       if (this.deps.config.rpa.autoTransfer && this.deps.runtime.getMode() === 'auto'
         && await this.readActiveSessionId(page, frame) === sessionId) {
         await this.transferSessionToGroup(frame, sessionId, sessionTitle);
@@ -1723,6 +2016,7 @@ export class QiyuWorkbenchRpa {
           sources:decision.hits.map(h=>h.item.source),
           askedSlot: decision.askedSlot,
           pendingTopics: decision.pendingTopics,
+          collectHandoffId: decision.collectHandoffId,
         });
       } else if (submitted) {
         this.deps.runtime.setSessionAiStage(sessionId, sessionTitle, 'error', '七鱼未确认发送结果，请人工核对，未自动重发');
@@ -1743,6 +2037,7 @@ export class QiyuWorkbenchRpa {
         clarification: decision.source === 'clarify',
         askedSlot: decision.askedSlot,
         pendingTopics: decision.pendingTopics,
+        collectHandoffId: decision.collectHandoffId,
       },
     );
     const imageCount=decision.replyImages?.length?await this.sendImageFiles(frame,sessionId,decision.replyImages):0;
@@ -2040,6 +2335,15 @@ export class QiyuWorkbenchRpa {
     }
 
     let submitted = false;
+    const detailForTicket = this.deps.runtime.getSessionDetail(sessionId);
+    this.dispatchHandoffTicket({
+      sessionId,
+      visitorName: sessionTitle,
+      customerQuery: detailForTicket?.lastVisitorText || '（见会话记录）',
+      imageSummary: detailForTicket?.diagnosis,
+      reason: detailForTicket?.handoffReason || `转接至客服组「${targetConfig}」`,
+      handoffSummary: detailForTicket?.handoffSummary,
+    });
     try {
       // 1. 精准定位「会话转接 / 转接」按钮（遍历叶子节点按最小面积优先，避免 has-text 命中外层大 div 容器；不限制顶部/底部高度以兼容顶栏和输入工具栏）
       const framesToSearch = Array.from(new Set([frame, frame.page().mainFrame()]));
@@ -3341,6 +3645,7 @@ export class QiyuWorkbenchRpa {
           clarification: draft.source === 'clarify',
           askedSlot: draft.text===finalText ? meta.askedSlot : undefined,
           pendingTopics: meta.pendingTopics,
+          collectHandoffId: meta.collectHandoffId,
         },
       );
 
@@ -3457,6 +3762,7 @@ export class QiyuWorkbenchRpa {
       const id = row.sessionId || prev?.sessionId || (uniqueTitleMatches.length === 1 ? uniqueTitleMatches[0].sessionId : undefined);
       if (sessions.some(s => s.status === 'human' && !this.transferredSessionIds.has(s.sessionId)
         && (id ? s.sessionId === id : row.title === s.title))) continue;
+      if (id && this.deps.store.isSessionMuted?.(id)) continue;
       const attempt = this.sidebarAttempts.get(row.key) ?? 0;
       if (attempt && now - attempt < 3000) continue;
       const changed = !prev || prev.snapshot !== row.snapshot;
@@ -3542,8 +3848,19 @@ export class QiyuWorkbenchRpa {
               })
               .map((img) => img.src || img.currentSrc)
               .filter(Boolean);
+            const mediaTags: string[] = [];
+            if (bubble.querySelector('video, [class*="video" i], [class*="screen-record" i], a[href$=".mp4" i], a[href$=".mov" i], a[href$=".webm" i]')) {
+              mediaTags.push('[客户发送了视频/录屏]');
+            }
+            if (bubble.querySelector('audio, [class*="voice" i], [class*="audio" i]')) {
+              mediaTags.push('[客户发送了语音消息]');
+            }
+            if (bubble.querySelector('[class*="file-msg" i], [class*="msg-file" i], [class*="file-card" i], [class*="file-box" i], [class*="file-item" i], [class*="attachment" i], a[download], a[href$=".pdf" i], a[href$=".doc" i], a[href$=".docx" i], a[href$=".xls" i], a[href$=".xlsx" i], a[href$=".csv" i], a[href$=".zip" i], a[href$=".rar" i], a[href$=".txt" i], a[href$=".ppt" i], a[href$=".pptx" i]')) {
+              mediaTags.push('[客户发送了文件]');
+            }
+            const combinedText = [text, ...mediaTags.filter((tag) => !text.includes(tag))].filter(Boolean).join('\n');
             const display =
-              text && imgs.length > 0 ? `${text} [+${imgs.length}张图片]` : text || (imgs.length > 0 ? `[发送了 ${imgs.length} 张图片]` : '');
+              combinedText && imgs.length > 0 ? `${combinedText} [+${imgs.length}张图片]` : combinedText || (imgs.length > 0 ? `[发送了 ${imgs.length} 张图片]` : '');
             return { isLeft, text: display, images: imgs, messageId };
           })
           .filter((item) => item.text.length > 0);
@@ -3733,7 +4050,27 @@ export class QiyuWorkbenchRpa {
 
             const clone = el.cloneNode(true) as HTMLElement;
             clone.querySelectorAll('.time, .msg-footer, .msg-time').forEach((n) => n.remove());
-            const text = (clone.innerText || clone.textContent || '').trim();
+            const rawText = (clone.innerText || clone.textContent || '').trim();
+            const mediaTags: string[] = [];
+            const hasVideo =
+              imgRoot.matches('video, [class*="video" i], [class*="screen-record" i]') ||
+              Boolean(
+                imgRoot.querySelector('video, [class*="video" i], [class*="screen-record" i], a[href$=".mp4" i], a[href$=".mov" i], a[href$=".webm" i]'),
+              );
+            const hasVoice =
+              imgRoot.matches('audio, [class*="voice" i], [class*="audio" i]') ||
+              Boolean(
+                imgRoot.querySelector('audio, [class*="voice" i], [class*="audio" i]'),
+              );
+            const hasFile =
+              imgRoot.matches('[class*="file-msg" i], [class*="msg-file" i], [class*="file-card" i], [class*="file-box" i], [class*="file-item" i], [class*="attachment" i]') ||
+              Boolean(
+                imgRoot.querySelector('[class*="file-msg" i], [class*="msg-file" i], [class*="file-card" i], [class*="file-box" i], [class*="file-item" i], [class*="attachment" i], a[download], a[href$=".pdf" i], a[href$=".doc" i], a[href$=".docx" i], a[href$=".xls" i], a[href$=".xlsx" i], a[href$=".csv" i], a[href$=".zip" i], a[href$=".rar" i], a[href$=".txt" i], a[href$=".ppt" i], a[href$=".pptx" i]'),
+              );
+            if (hasVideo) mediaTags.push('[客户发送了视频/录屏]');
+            if (hasVoice) mediaTags.push('[客户发送了语音消息]');
+            if (hasFile) mediaTags.push('[客户发送了文件]');
+            const text = [rawText, ...mediaTags.filter((tag) => !rawText.includes(tag))].filter(Boolean).join('\n');
             const afterStaff = !anchor || Boolean(anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
             const item = el.closest<HTMLElement>(selector)?.dataset;
             const messageId = item?.msgId || item?.messageId || item?.msgid;
@@ -3761,11 +4098,11 @@ export class QiyuWorkbenchRpa {
   }
 
   /**
-   * 抓取访客截图并统一标准化为 <=1024px 的标准 JPEG Base64 Data URL：
+   * 抓取访客截图并统一标准化为 <=1600px 的标准 JPEG Base64 Data URL：
    * 1. 用 Playwright context.request.get 绕过浏览器 CORS 跨域限制（解决 res.qiyukf.net Failed to fetch）
-   * 2. 通过浏览器 Canvas 统一转码为标准 JPEG 并限制最长边 <= 1024px：
+   * 2. 通过浏览器 Canvas 统一转码为标准 JPEG 并限制最长边 <= 1600px：
+   *    - 保留弹窗报错、字段名与按钮细节清晰度，同时防止超大原图爆内存
    *    - 彻底解决 WebP/GIF 企微表情包报 `400 invalid image input`
-   *    - 彻底解决高分辨率手机长图/桌面截图超过 4096 tokens 报 `exceeds the available context size`
    */
   private async fetchImagesAsDataUrls(frame: Frame, urls: string[]): Promise<string[]> {
     const results: string[] = [];
@@ -3787,15 +4124,14 @@ export class QiyuWorkbenchRpa {
           rawDataUrl = `data:${contentType};base64,${buf.toString('base64')}`;
         }
 
-        // 在页面 Canvas 中统一转为 <=1024px 的标准 JPEG（兼容 PNG/WebP/GIF，并控制视觉 Token 数 < 1000）
-        const normalizedJpeg = await frame.evaluate(async (srcUrl: string) => {
+        // 在页面 Canvas 中统一转为 <=1600px 的标准 JPEG（兼容 PNG/WebP/GIF，兼顾清晰度与内存控制）
+        const normalizedJpeg = await frame.evaluate(async ({ srcUrl, maxSide }: { srcUrl: string; maxSide: number }) => {
           const img = new Image();
           await new Promise<void>((resolve, reject) => {
             img.onload = () => resolve();
             img.onerror = () => reject(new Error('图片解码失败'));
             img.src = srcUrl;
           });
-          const maxSide = 1024;
           const longest = Math.max(img.naturalWidth || 1, img.naturalHeight || 1);
           const scale = longest > maxSide ? maxSide / longest : 1;
           const w = Math.max(1, Math.round(img.naturalWidth * scale));
@@ -3810,7 +4146,7 @@ export class QiyuWorkbenchRpa {
           ctx.fillRect(0, 0, w, h);
           ctx.drawImage(img, 0, 0, w, h);
           return canvas.toDataURL('image/jpeg', 0.82);
-        }, rawDataUrl);
+        }, { srcUrl: rawDataUrl, maxSide: VISITOR_IMAGE_MAX_SIDE });
 
         if (normalizedJpeg.startsWith('data:image/jpeg;base64,')) {
           results.push(normalizedJpeg);

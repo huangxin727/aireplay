@@ -711,7 +711,7 @@ test('复核必须返回有效来源和可核对引文，拒绝伪造步骤和�
   for(const raw of ['同意','{"ok":true,"source":1,"quote":"点击预览"}','{"ok":true,"source":2,"quote":"保存即可打印"}','{"ok":true,"source":1,"quote":"点击"}']) {
     assert.equal(reviewResponse(raw,sources).ok,false);
   }
-  for(const answer of ['点击预览后打印','点击【一键修复】','打开 https://example.invalid','请提供验证码']) {
+  for(const answer of ['点击删除后打印','点击【一键修复】','打开 https://example.invalid','请提供验证码']) {
     assert.ok(checkAnswer(answer,sources,[]));
   }
   assert.ok(checkAnswer('手机端会自动生成验收记录',sources,['GSP验收']));

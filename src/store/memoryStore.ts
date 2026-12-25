@@ -67,6 +67,73 @@ const SAFE_ASKED_SLOTS = new Set<string>([
   'account',
   'screenshot',
 ]);
+const SAFE_TOPIC_STATUSES = new Set<PendingTopic['status']>(['clarifying', 'answered', 'handoff', 'resolved']);
+
+function sanitizeWorkflowId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const clean = value.trim();
+  if (!clean || clean.length > 64) return undefined;
+  if (/[\r\n\t\x00-\x1f]/.test(clean)) return undefined;
+  return clean;
+}
+
+function sanitizePendingTopics(topics: unknown): PendingTopic[] | undefined {
+  if (!Array.isArray(topics)) return undefined;
+  const safe: PendingTopic[] = [];
+  for (const raw of topics) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Record<string, unknown>;
+    const goal = typeof item.goal === 'string' ? item.goal.trim().slice(0, 120) : '';
+    const query = typeof item.query === 'string' ? item.query.trim().slice(0, 300) : '';
+    if (!goal && !query) continue;
+    const status =
+      typeof item.status === 'string' && SAFE_TOPIC_STATUSES.has(item.status as PendingTopic['status'])
+        ? (item.status as PendingTopic['status'])
+        : 'clarifying';
+    const next: PendingTopic = {
+      goal,
+      query,
+      status,
+    };
+    if (typeof item.reply === 'string' && item.reply.trim()) {
+      next.reply = item.reply.slice(0, 500);
+    }
+    if (typeof item.active === 'boolean') {
+      next.active = item.active;
+    }
+    const wf = sanitizeWorkflowId(item.workflowId);
+    if (wf) {
+      next.workflowId = wf;
+    }
+    if (Array.isArray(item.recent)) {
+      const recent = item.recent
+        .filter(
+          (r): r is { question: string; answer: string; vision?: import('../ai/vision.js').VisionAnalysis } =>
+            Boolean(r) &&
+            typeof r === 'object' &&
+            typeof (r as { question?: unknown }).question === 'string' &&
+            typeof (r as { answer?: unknown }).answer === 'string',
+        )
+        .slice(-3)
+        .map((r) => ({
+          question: r.question.slice(0, 300),
+          answer: r.answer.slice(0, 500),
+          ...(r.vision && typeof r.vision === 'object' ? { vision: structuredClone(r.vision) } : {}),
+        }));
+      if (recent.length) next.recent = recent;
+    }
+    safe.push(next);
+    if (safe.length >= 5) break;
+  }
+  return safe.length ? safe : undefined;
+}
+
+function sanitizeMuteReason(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const clean = value.trim();
+  if (!clean) return undefined;
+  return clean.slice(0, 120);
+}
 
 function sanitizePrinterModel(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -120,6 +187,12 @@ export interface SessionDiagnosisState {
   lastQuestion?: string;
   /** 最近一次已提交给客户的回复文本（用于防止机械原样复读） */
   lastReply?: string;
+  /** 当前正在进行的前置收料转人工流程 ID（collect_then_handoff） */
+  collectHandoffId?: string;
+  /** 会话静音/防打扰冷却截止时间戳（毫秒） */
+  mutedUntil?: number;
+  /** 会话静音原因 */
+  muteReason?: string;
   updatedAt: number;
 }
 
@@ -141,6 +214,26 @@ export function mergeDiagnosis(
     const cleanModel = sanitizePrinterModel(next.printerModel);
     if (cleanModel) next.printerModel = cleanModel;
     else delete next.printerModel;
+  }
+  if (next.workflowId !== undefined) {
+    const cleanWorkflowId = sanitizeWorkflowId(next.workflowId);
+    if (cleanWorkflowId) next.workflowId = cleanWorkflowId;
+    else delete next.workflowId;
+  }
+  if (next.collectHandoffId !== undefined) {
+    const cleanCollectId = sanitizeWorkflowId(next.collectHandoffId);
+    if (cleanCollectId) next.collectHandoffId = cleanCollectId;
+    else delete next.collectHandoffId;
+  }
+  if (next.pendingTopics !== undefined) {
+    const cleanTopics = sanitizePendingTopics(next.pendingTopics);
+    if (cleanTopics) next.pendingTopics = cleanTopics;
+    else delete next.pendingTopics;
+  }
+  if (next.muteReason !== undefined) {
+    const cleanReason = sanitizeMuteReason(next.muteReason);
+    if (cleanReason) next.muteReason = cleanReason;
+    else delete next.muteReason;
   }
   return next;
 }
@@ -166,7 +259,7 @@ function cleanBrief(b:TaskBrief):TaskBrief {
       docType:pick(f.docType,SAFE_DOC_TYPES), actionGoal:pick(f.actionGoal,SAFE_ACTION_GOALS),
       billStatus:pick(f.billStatus,SAFE_BILL_STATUSES), connectionType:pick(f.connectionType,SAFE_CONNECTION_TYPES),
       askedSlots:sanitizeAskedSlots(f.askedSlots),
-      workflowId:pick(f.workflowId,['采购入库纠错','新到货入库']),
+      workflowId:sanitizeWorkflowId(f.workflowId),
     },
   };
 }
@@ -180,6 +273,9 @@ export interface SessionStore {
   /** 标记某会话已由人工接管，AI 静默 */
   setHumanTakeover(sessionId: string, takeover: boolean): void;
   isHumanTakeover(sessionId: string): boolean;
+  /** 会话静音/防打扰冷却（冷却期内 AI 静默不打扰） */
+  isSessionMuted(sessionId: string, now?: number): boolean;
+  muteSession(sessionId: string, durationMs: number, reason?: string): void;
   /** 会话历史上下文 */
   appendHistory(sessionId: string, message: ChatMessage, maxMessages: number): void;
   getHistory(sessionId: string): ChatMessage[];
@@ -203,7 +299,8 @@ export class InMemorySessionStore implements SessionStore {
   private readonly humanTakeoverSessions = new Set<string>();
   private readonly histories = new Map<string, ChatMessage[]>();
   private readonly clarificationCounts = new Map<string, number>();
-  private readonly diagnosisStates = new Map<string, SessionDiagnosisState>();
+  protected readonly diagnosisStates = new Map<string, SessionDiagnosisState>();
+  protected readonly mutedSessions = new Map<string, { mutedUntil: number; muteReason?: string }>();
   protected readonly briefs = new Map<string, TaskBrief>();
 
   getTaskBrief(sessionId:string,now=Date.now()){
@@ -246,6 +343,61 @@ export class InMemorySessionStore implements SessionStore {
 
   isHumanTakeover(sessionId: string): boolean {
     return this.humanTakeoverSessions.has(sessionId);
+  }
+
+  isSessionMuted(sessionId: string, now = Date.now()): boolean {
+    const entry = this.mutedSessions.get(sessionId);
+    if (entry) {
+      if (entry.mutedUntil > now) return true;
+      this.mutedSessions.delete(sessionId);
+      const diag = this.diagnosisStates.get(sessionId);
+      if (diag && diag.mutedUntil !== undefined && diag.mutedUntil <= now) {
+        delete diag.mutedUntil;
+        delete diag.muteReason;
+      }
+    }
+    const diag = this.diagnosisStates.get(sessionId);
+    if (diag && typeof diag.mutedUntil === 'number') {
+      if (diag.mutedUntil > now) return true;
+      delete diag.mutedUntil;
+      delete diag.muteReason;
+    }
+    return false;
+  }
+
+  muteSession(sessionId: string, durationMs: number, reason?: string, now = Date.now()): void {
+    if (!Number.isFinite(durationMs) || durationMs <= 0) {
+      this.mutedSessions.delete(sessionId);
+      const diag = this.diagnosisStates.get(sessionId);
+      if (diag) {
+        delete diag.mutedUntil;
+        delete diag.muteReason;
+      }
+      return;
+    }
+    const mutedUntil = now + Math.floor(durationMs);
+    const muteReason = sanitizeMuteReason(reason);
+    this.mutedSessions.set(sessionId, {
+      mutedUntil,
+      ...(muteReason ? { muteReason } : {}),
+    });
+    const diag = this.diagnosisStates.get(sessionId);
+    if (diag) {
+      diag.mutedUntil = mutedUntil;
+      if (muteReason) diag.muteReason = muteReason;
+      else delete diag.muteReason;
+    }
+  }
+
+  getSessionMute(sessionId: string, now = Date.now()): { mutedUntil: number; muteReason?: string } | undefined {
+    if (!this.isSessionMuted(sessionId, now)) return undefined;
+    const entry = this.mutedSessions.get(sessionId);
+    if (entry) return { ...entry };
+    const diag = this.diagnosisStates.get(sessionId);
+    if (diag && typeof diag.mutedUntil === 'number' && diag.mutedUntil > now) {
+      return { mutedUntil: diag.mutedUntil, ...(diag.muteReason ? { muteReason: diag.muteReason } : {}) };
+    }
+    return undefined;
   }
 
   appendHistory(sessionId: string, message: ChatMessage, maxMessages: number): void {
@@ -305,6 +457,7 @@ export class InMemorySessionStore implements SessionStore {
 
   clearSession(sessionId: string): void {
     this.humanTakeoverSessions.delete(sessionId);
+    this.mutedSessions.delete(sessionId);
     this.clearTask(sessionId);
   }
 
@@ -327,9 +480,14 @@ export class InMemorySessionStore implements SessionStore {
     if (diag) {
       diag.updatedAt += deltaMs;
       if (diag.startedAt) diag.startedAt += deltaMs;
+      if (typeof diag.mutedUntil === 'number') diag.mutedUntil += deltaMs;
       if (diag.visualTrail) {
         for (const v of diag.visualTrail) v.at += deltaMs;
       }
+    }
+    const mute = this.mutedSessions.get(sessionId);
+    if (mute) {
+      mute.mutedUntil += deltaMs;
     }
   }
 
@@ -350,6 +508,8 @@ interface PersistedSessionState {
   savedAt: number;
   /** sessionId -> 接管时间戳（毫秒），超过 72 小时自动过期清理 */
   humanTakeover: Record<string, number>;
+  /** sessionId -> 静音冷却状态（mutedUntil 过期后自动清理） */
+  mutedSessions?: Record<string, { mutedUntil: number; muteReason?: string }>;
   /** 最近会话历史（最多保留 100 个会话，防止重启丢失多轮上下文） */
   histories: Record<string, ChatMessage[]>;
 }
@@ -382,6 +542,21 @@ export class FileBackedSessionStore extends InMemorySessionStore {
       this.takeoverTimestamps.delete(sessionId);
     }
     this.flushNow();
+  }
+
+  override muteSession(sessionId: string, durationMs: number, reason?: string, now = Date.now()): void {
+    super.muteSession(sessionId, durationMs, reason, now);
+    this.flushNow();
+  }
+
+  override mergeDiagnosisState(
+    sessionId: string,
+    patch: Partial<Omit<SessionDiagnosisState, 'updatedAt'>>,
+    now = Date.now(),
+  ): SessionDiagnosisState {
+    const next = super.mergeDiagnosisState(sessionId, patch, now);
+    this.scheduleFlush();
+    return next;
   }
 
   override appendHistory(sessionId: string, message: ChatMessage, maxMessages: number): void {
@@ -429,6 +604,18 @@ export class FileBackedSessionStore extends InMemorySessionStore {
         }
       }
 
+      const mutedSessions: Record<string, { mutedUntil: number; muteReason?: string }> = Object.create(null);
+      for (const [sid, mute] of this.mutedSessions.entries()) {
+        if (mute.mutedUntil > now) {
+          mutedSessions[sid] = {
+            mutedUntil: mute.mutedUntil,
+            ...(mute.muteReason ? { muteReason: mute.muteReason } : {}),
+          };
+        } else {
+          this.mutedSessions.delete(sid);
+        }
+      }
+
       const historyEntries = Array.from(this.persistedHistories.entries())
         .map(([sid, msgs]) => ({
           sid,
@@ -438,34 +625,56 @@ export class FileBackedSessionStore extends InMemorySessionStore {
         .sort((a, b) => b.lastTs - a.lastTs)
         .slice(0, 100);
 
+      const compactDiagnosis = (state: SessionDiagnosisState): SessionDiagnosisState => {
+        // 原话已有历史记录，避免另存错误提示、截图报错和客户原句；完整保留受控枚举、白名单槽位名、workflowId 与 pendingTopics。
+        const { lastQuestion: _lq, lastReply: _lr, errorText: _err, ...compact } = state;
+        const safeTrail = compact.visualTrail?.map(({ errorText: _dropErr, ...v }) => v);
+        const safeDocType = compact.docType && SAFE_DOC_TYPES.has(compact.docType) ? compact.docType : undefined;
+        const safeActionGoal = compact.actionGoal && SAFE_ACTION_GOALS.has(compact.actionGoal) ? compact.actionGoal : undefined;
+        const safeBillStatus = compact.billStatus && SAFE_BILL_STATUSES.has(compact.billStatus) ? compact.billStatus : undefined;
+        const safeConn = compact.connectionType && SAFE_CONNECTION_TYPES.has(compact.connectionType) ? compact.connectionType : undefined;
+        const safeModel = sanitizePrinterModel(compact.printerModel);
+        const safeAsked = sanitizeAskedSlots(compact.askedSlots);
+        const safeWorkflowId = sanitizeWorkflowId(compact.workflowId);
+        const safeCollectHandoffId = sanitizeWorkflowId(compact.collectHandoffId);
+        const safePendingTopics = sanitizePendingTopics(compact.pendingTopics);
+        const safeMuteReason = sanitizeMuteReason(compact.muteReason);
+        return {
+          ...compact,
+          docType: safeDocType,
+          actionGoal: safeActionGoal,
+          billStatus: safeBillStatus,
+          connectionType: safeConn,
+          printerModel: safeModel,
+          askedSlots: safeAsked,
+          workflowId: safeWorkflowId,
+          ...(safeCollectHandoffId ? { collectHandoffId: safeCollectHandoffId } : { collectHandoffId: undefined }),
+          ...(safePendingTopics?.length ? { pendingTopics: safePendingTopics } : { pendingTopics: undefined }),
+          ...(safeMuteReason ? { muteReason: safeMuteReason } : { muteReason: undefined }),
+          ...(safeTrail?.length ? { visualTrail: safeTrail } : {}),
+        };
+      };
+
       const histories: Record<string, ChatMessage[]> = Object.create(null);
       const tasks: NonNullable<PersistedSessionState['tasks']> = Object.create(null);
       for (const item of historyEntries) {
         if (now - item.lastTs >= taskTtlMs || this.isHumanTakeover(item.sid)) continue;
         histories[item.sid] = item.msgs;
         const state = this.getDiagnosisState(item.sid, now);
-        if (state && state.updatedAt === item.lastTs) {
-          // 原话已有历史记录，避免另存错误提示、截图报错和客户原句；仅持久化受控枚举和白名单槽位名。
-          const {lastQuestion, lastReply, errorText, pendingTopics, ...compact} = state;
-          const safeTrail = compact.visualTrail?.map(({ errorText: _dropErr, ...v }) => v);
-          const safeDocType = compact.docType && SAFE_DOC_TYPES.has(compact.docType) ? compact.docType : undefined;
-          const safeActionGoal = compact.actionGoal && SAFE_ACTION_GOALS.has(compact.actionGoal) ? compact.actionGoal : undefined;
-          const safeBillStatus = compact.billStatus && SAFE_BILL_STATUSES.has(compact.billStatus) ? compact.billStatus : undefined;
-          const safeConn = compact.connectionType && SAFE_CONNECTION_TYPES.has(compact.connectionType) ? compact.connectionType : undefined;
-          const safeModel = sanitizePrinterModel(compact.printerModel);
-          const safeAsked = sanitizeAskedSlots(compact.askedSlots);
+        if (state && (state.updatedAt === item.lastTs || now - state.updatedAt < taskTtlMs)) {
           tasks[item.sid] = {
-            state: {
-              ...compact,
-              docType: safeDocType,
-              actionGoal: safeActionGoal,
-              billStatus: safeBillStatus,
-              connectionType: safeConn,
-              printerModel: safeModel,
-              askedSlots: safeAsked,
-              ...(safeTrail?.length ? { visualTrail: safeTrail } : {}),
-            },
+            state: compactDiagnosis(state),
             asked: this.getClarificationCount(item.sid) > 0,
+          };
+        }
+      }
+      for (const sid of this.diagnosisStates.keys()) {
+        if (tasks[sid] || this.isHumanTakeover(sid)) continue;
+        const state = this.getDiagnosisState(sid, now);
+        if (state && now - state.updatedAt < taskTtlMs) {
+          tasks[sid] = {
+            state: compactDiagnosis(state),
+            asked: this.getClarificationCount(sid) > 0,
           };
         }
       }
@@ -475,6 +684,7 @@ export class FileBackedSessionStore extends InMemorySessionStore {
         version: 2, tasks,
         savedAt: now,
         humanTakeover,
+        mutedSessions,
         histories,
       };
 
@@ -511,12 +721,54 @@ export class FileBackedSessionStore extends InMemorySessionStore {
           }
         }
       }
-      // 旧文件没有可靠的问题边界，只恢复接管状态。
+      if (parsed.mutedSessions && typeof parsed.mutedSessions === 'object') {
+        for (const [sid, mute] of Object.entries(parsed.mutedSessions)) {
+          if (mute && typeof mute.mutedUntil === 'number' && mute.mutedUntil > now) {
+            const muteReason = sanitizeMuteReason(mute.muteReason);
+            this.mutedSessions.set(sid, {
+              mutedUntil: mute.mutedUntil,
+              ...(muteReason ? { muteReason } : {}),
+            });
+          }
+        }
+      }
+      // 旧文件没有可靠的问题边界，只恢复接管状态与静音冷却状态。
       if (parsed.version === 2 && parsed.histories && typeof parsed.histories === 'object') {
         for(const [sid,b] of Object.entries(parsed.briefs??{})){
           if(b?.facts && Number.isFinite(b.at) && b.at<=now && now-b.at<briefTtlMs)
             super.saveTaskBrief(sid,b);
         }
+        const restoredTaskSids = new Set<string>();
+        const restoreDiagnosis = (sid: string, restored: SessionDiagnosisState, ts: number, clean?: ChatMessage[]) => {
+          const last = clean?.at(-1);
+          super.mergeDiagnosisState(
+            sid,
+            {
+              ...restored,
+              docType: restored.docType && SAFE_DOC_TYPES.has(restored.docType) ? restored.docType : undefined,
+              actionGoal: restored.actionGoal && SAFE_ACTION_GOALS.has(restored.actionGoal) ? restored.actionGoal : undefined,
+              billStatus: restored.billStatus && SAFE_BILL_STATUSES.has(restored.billStatus) ? restored.billStatus : undefined,
+              connectionType:
+                restored.connectionType && SAFE_CONNECTION_TYPES.has(restored.connectionType)
+                  ? restored.connectionType
+                  : undefined,
+              printerModel: sanitizePrinterModel(restored.printerModel),
+              askedSlots: sanitizeAskedSlots(restored.askedSlots),
+              workflowId: sanitizeWorkflowId(restored.workflowId),
+              collectHandoffId: sanitizeWorkflowId(restored.collectHandoffId),
+              pendingTopics: sanitizePendingTopics(restored.pendingTopics),
+              muteReason: sanitizeMuteReason(restored.muteReason),
+              ...(last && last.role === 'assistant'
+                ? {
+                    lastQuestion: clean?.at(-2)?.content.slice(0, 120),
+                    lastReply: last.content.slice(0, 240),
+                  }
+                : {}),
+            },
+            ts,
+          );
+          restoredTaskSids.add(sid);
+        };
         for (const [sid, msgs] of Object.entries(parsed.histories)) {
           if (!Array.isArray(msgs)) continue;
           const clean = msgs.filter(
@@ -529,25 +781,33 @@ export class FileBackedSessionStore extends InMemorySessionStore {
           const last = clean.at(-1);
           if (last && last.timestamp <= now && now-last.timestamp < taskTtlMs && !this.isHumanTakeover(sid)) {
             const task = parsed.tasks?.[sid];
-            if (task?.state?.updatedAt === last.timestamp && last.role === 'assistant') {
-              const restored = task.state;
-              super.mergeDiagnosisState(sid, {
-                ...restored,
-                docType: restored.docType && SAFE_DOC_TYPES.has(restored.docType) ? restored.docType : undefined,
-                actionGoal: restored.actionGoal && SAFE_ACTION_GOALS.has(restored.actionGoal) ? restored.actionGoal : undefined,
-                billStatus: restored.billStatus && SAFE_BILL_STATUSES.has(restored.billStatus) ? restored.billStatus : undefined,
-                connectionType: restored.connectionType && SAFE_CONNECTION_TYPES.has(restored.connectionType) ? restored.connectionType : undefined,
-                printerModel: sanitizePrinterModel(restored.printerModel),
-                askedSlots: sanitizeAskedSlots(restored.askedSlots),
-                lastQuestion:clean.at(-2)?.content.slice(0,120),
-                lastReply:last.content.slice(0,240),
-              }, last.timestamp);
+            if (
+              task?.state &&
+              Number.isFinite(task.state.updatedAt) &&
+              task.state.updatedAt <= now &&
+              now - task.state.updatedAt < taskTtlMs
+            ) {
+              restoreDiagnosis(sid, task.state, task.state.updatedAt, clean);
               if (task.asked === true) super.incrementClarificationCount(sid);
             }
             for (const msg of clean) {
               super.appendHistory(sid, msg, 24);
             }
             this.persistedHistories.set(sid, super.getHistory(sid));
+          }
+        }
+        if (parsed.tasks && typeof parsed.tasks === 'object') {
+          for (const [sid, task] of Object.entries(parsed.tasks)) {
+            if (restoredTaskSids.has(sid) || this.isHumanTakeover(sid)) continue;
+            if (
+              task?.state &&
+              Number.isFinite(task.state.updatedAt) &&
+              task.state.updatedAt <= now &&
+              now - task.state.updatedAt < taskTtlMs
+            ) {
+              restoreDiagnosis(sid, task.state, task.state.updatedAt);
+              if (task.asked === true) super.incrementClarificationCount(sid);
+            }
           }
         }
       }
