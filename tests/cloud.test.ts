@@ -585,7 +585,7 @@ test('重启恢复有效的业务目标、追问和客户反馈，不恢复图�
   const file=path.join(dir,'state.json');
   const s=new FileBackedSessionStore(file);
   const now=Date.now();
-  for(const [id,timestamp] of [['a',now],['expired',now-16*60_000]] as const){
+  for(const [id,timestamp] of [['a',now],['expired',now-65*60_000]] as const){
     s.mergeDiagnosisState(id,{goal:'采购入库有效期修改',turn:8,account:'店员',workflowId:'采购入库纠错'},timestamp);
     s.appendHistory(id,{role:'user',timestamp,content:'已打开',screenshotUrls:['private-url']},12);
     s.appendHistory(id,{role:'assistant',timestamp,content:'状态是什么'},12);

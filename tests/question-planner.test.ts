@@ -106,7 +106,7 @@ test('超过短期窗口重启后只恢复受控摘要，原单续问跳过已�
   const first=progressBot(disk);
   first.bot.recordExchange('s','电脑采购入库单有效期录错了，虚构姓名甲 12345678901','请打开原单，点击修改并保存',undefined,false,undefined,{workflowIds:['采购入库纠错']});
   first.bot.recordExchange('s','打开原单了，看不到修改按钮','请问是管理员还是店员？',undefined,false,undefined,{clarification:true});
-  disk.shiftSessionTimestampsForTest('s',-40*60_000);
+  disk.shiftSessionTimestampsForTest('s',-65*60_000);
   disk.flushNow();
   assert.doesNotMatch(await fs.readFile(file,'utf8'),/虚构姓名甲|12345678901|请问是管理员|看不到修改按钮/);
   const reopened=new FileBackedSessionStore(file);

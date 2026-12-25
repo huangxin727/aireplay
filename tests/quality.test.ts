@@ -212,8 +212,9 @@ test('会话级诊断槽位记忆与过期清理，及转人工原因聚类统�
   store.mergeDiagnosisState('s1',{page:'收费单',errorText:'提示异常'},baseTime+120_000);
   assert.equal(store.getDiagnosisState('s1',baseTime+120_000)?.terminal,'手机');
   assert.equal(store.getDiagnosisState('s1',baseTime+120_000)?.page,'收费单');
-  // 15 分钟后自动过期
-  assert.equal(store.getDiagnosisState('s1',baseTime+120_000+15*60_000),undefined);
+  // 35 分钟内仍保持诊断记忆，60 分钟后自动过期
+  assert.equal(store.getDiagnosisState('s1',baseTime+120_000+35*60_000)?.terminal,'手机');
+  assert.equal(store.getDiagnosisState('s1',baseTime+120_000+60*60_000),undefined);
 
   // 聚类统计验证
   const clusters=clusterHandoffs([
@@ -361,7 +362,7 @@ test('扫码枪连接方式依赖近期追问和正式章节，不能用于打�
     if(prev){
       bot.recordExchange(id,prev,'是有线还是无线？');
       store.incrementClarificationCount(id);
-      if(expired)store.getHistory(id)[0].timestamp-=16*60_000;
+      if(expired)store.getHistory(id)[0].timestamp-=65*60_000;
     }
     const r=await bot.decide({sessionId:id,uid:'test',userText:text});
     return r.action==='reply'?r.replyText:r.action;
@@ -597,7 +598,7 @@ test('多轮进度只在提交后生效，隔离会话、转人工和过期状�
   assert.equal(store.getDiagnosisState('sale'),undefined);
   assert.equal(store.getClarificationCount('sale'),0);
   bot.recordExchange('expire',issue,first.replyText);
-  assert.equal(store.getDiagnosisState('expire',Date.now()+900001),undefined);
+  assert.equal(store.getDiagnosisState('expire',Date.now()+3_600_001),undefined);
   bot.recordExchange('change',issue,first.replyText);
   bot.recordExchange('change','好了，另外怎么打印收费单','请检查打印设置');
   assert.equal(store.getDiagnosisState('change')?.progress,undefined);
@@ -851,7 +852,7 @@ test('七鱼和模拟保持同样的长期目标，换题、解决和超时不�
   await ask('auto','好了，谢谢',false);
   assert.equal(store.getHistory('auto').length,0);
   assert.equal(store.getClarificationCount('auto'),0);
-  for(const m of store.getHistory('simulate'))m.timestamp-=16*60_000;
+  for(const m of store.getHistory('simulate'))m.timestamp-=65*60_000;
   await ask('simulate','那这个可以按月查看吗');
   assert.equal(history.length,0);
   assert.doesNotMatch(queries.join(' '),/入库/);

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { sanitizeVisionText } from '../ai/vision.js';
 import {blockers, briefTtlMs, goalTerms, steps, type TaskBrief} from './taskBrief.js';
 
 export interface ChatMessage {
@@ -13,16 +14,26 @@ export interface ChatMessage {
   clarification?: boolean;
 }
 
-export const taskTtlMs = 15 * 60_000;
+/** 续聊与短期诊断记忆窗口（60 分钟，兼顾诊所接诊忙碌间隔，显式换题仍立即清空） */
+export const FOLLOW_UP_WINDOW_MS = 60 * 60_000;
+export const taskTtlMs = FOLLOW_UP_WINDOW_MS;
 
 export interface VisualEvidence {
   turn: number;
   page?: string;
+  /** 开放式页面标题/面包屑（不受固定页面白名单限制） */
+  pageTitle?: string;
   module?: string;
   terminal?: string;
   state?: string;
   focus?: string;
   errorText?: string;
+  /** 截图中明确可见的弹窗/Toast 报错完整文本（脱敏后持久化） */
+  popupErrorText?: string;
+  /** 截图中灰置、禁用或缺失的关键按钮/控件列表 */
+  disabledOrMissingControls?: string[];
+  /** 表单异常/标红必填项/字段校验异常描述 */
+  formAnomaly?: string;
   visibleActions?: string[];
   stepTransition?: 'same_page' | 'next_step' | 'switched_page' | 'unrelated';
   issueType?: 'user_operation' | 'system_bug' | 'need_more_info' | 'unknown';
@@ -151,6 +162,68 @@ function sanitizeAskedSlots(slots: unknown): string[] | undefined {
   return safe.length ? safe : undefined;
 }
 
+function sanitizeVisualTextField(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const clean = sanitizeVisionText(value, max);
+  if (!clean || clean === '[已遮盖]') return undefined;
+  return clean;
+}
+
+function sanitizeVisualControls(values: unknown): string[] | undefined {
+  if (!Array.isArray(values)) return undefined;
+  const safe = Array.from(
+    new Set(
+      values
+        .filter((x): x is string => typeof x === 'string')
+        .map((x) => sanitizeVisionText(x, 30))
+        .filter((x) => x.length > 0 && x !== '[已遮盖]'),
+    ),
+  ).slice(0, 8);
+  return safe.length ? safe : undefined;
+}
+
+function sanitizeVisualTrail(
+  trail: unknown,
+  options?: { stripErrorText?: boolean },
+): VisualEvidence[] | undefined {
+  if (!Array.isArray(trail)) return undefined;
+  const safe: VisualEvidence[] = [];
+  for (const raw of trail) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Partial<VisualEvidence>;
+    if (typeof item.turn !== 'number' || !Number.isFinite(item.turn)) continue;
+    if (typeof item.at !== 'number' || !Number.isFinite(item.at)) continue;
+    const pageTitle = sanitizeVisualTextField(item.pageTitle, 50);
+    const popupErrorText = sanitizeVisualTextField(item.popupErrorText, 200);
+    const disabledOrMissingControls = sanitizeVisualControls(item.disabledOrMissingControls);
+    const formAnomaly = sanitizeVisualTextField(item.formAnomaly, 120);
+    const visibleActions = Array.isArray(item.visibleActions)
+      ? item.visibleActions.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 8)
+      : undefined;
+    const entry: VisualEvidence = {
+      turn: item.turn,
+      at: item.at,
+      ...(typeof item.page === 'string' && item.page.trim() ? { page: item.page.trim().slice(0, 40) } : {}),
+      ...(pageTitle ? { pageTitle } : {}),
+      ...(typeof item.module === 'string' && item.module.trim() ? { module: item.module.trim().slice(0, 40) } : {}),
+      ...(typeof item.terminal === 'string' && item.terminal.trim() ? { terminal: item.terminal.trim().slice(0, 20) } : {}),
+      ...(typeof item.state === 'string' && item.state.trim() ? { state: sanitizeVisionText(item.state, 60) } : {}),
+      ...(typeof item.focus === 'string' && item.focus.trim() ? { focus: sanitizeVisionText(item.focus, 60) } : {}),
+      ...(!options?.stripErrorText && typeof item.errorText === 'string' && item.errorText.trim()
+        ? { errorText: item.errorText.trim().slice(0, 200) }
+        : {}),
+      ...(popupErrorText ? { popupErrorText } : {}),
+      ...(disabledOrMissingControls?.length ? { disabledOrMissingControls } : {}),
+      ...(formAnomaly ? { formAnomaly } : {}),
+      ...(visibleActions?.length ? { visibleActions } : {}),
+      ...(item.stepTransition ? { stepTransition: item.stepTransition } : {}),
+      ...(item.issueType ? { issueType: item.issueType } : {}),
+    };
+    safe.push(entry);
+  }
+  return safe.length ? safe.slice(-3) : undefined;
+}
+
 export interface SessionDiagnosisState {
   startedAt?: number;
   /** 仅记录七鱼已确认发送的问题，按首次发送日期归属。 */
@@ -235,6 +308,11 @@ export function mergeDiagnosis(
     if (cleanReason) next.muteReason = cleanReason;
     else delete next.muteReason;
   }
+  if (next.visualTrail !== undefined) {
+    const cleanTrail = sanitizeVisualTrail(next.visualTrail, { stripErrorText: false });
+    if (cleanTrail) next.visualTrail = cleanTrail;
+    else delete next.visualTrail;
+  }
   return next;
 }
 
@@ -283,7 +361,7 @@ export interface SessionStore {
   getClarificationCount?(sessionId: string): number;
   incrementClarificationCount?(sessionId: string): number;
   resetClarificationCount?(sessionId: string): void;
-  /** 会话级结构化诊断槽位（15 分钟有效，用于多轮排障记忆已确认事实） */
+  /** 会话级结构化诊断槽位（60 分钟有效，用于多轮排障记忆已确认事实） */
   getDiagnosisState?(sessionId: string, now?: number): SessionDiagnosisState | undefined;
   mergeDiagnosisState?(sessionId: string, patch: Partial<Omit<SessionDiagnosisState, 'updatedAt'>>, now?: number): SessionDiagnosisState;
   clearDiagnosisState?(sessionId: string): void;
@@ -626,9 +704,9 @@ export class FileBackedSessionStore extends InMemorySessionStore {
         .slice(0, 100);
 
       const compactDiagnosis = (state: SessionDiagnosisState): SessionDiagnosisState => {
-        // 原话已有历史记录，避免另存错误提示、截图报错和客户原句；完整保留受控枚举、白名单槽位名、workflowId 与 pendingTopics。
+        // 原话已有历史记录，避免另存原始 errorText 和客户原句；完整保留受控枚举、白名单槽位名、workflowId、pendingTopics 与脱敏后的开放视觉字段。
         const { lastQuestion: _lq, lastReply: _lr, errorText: _err, ...compact } = state;
-        const safeTrail = compact.visualTrail?.map(({ errorText: _dropErr, ...v }) => v);
+        const safeTrail = sanitizeVisualTrail(compact.visualTrail, { stripErrorText: true });
         const safeDocType = compact.docType && SAFE_DOC_TYPES.has(compact.docType) ? compact.docType : undefined;
         const safeActionGoal = compact.actionGoal && SAFE_ACTION_GOALS.has(compact.actionGoal) ? compact.actionGoal : undefined;
         const safeBillStatus = compact.billStatus && SAFE_BILL_STATUSES.has(compact.billStatus) ? compact.billStatus : undefined;
@@ -758,6 +836,7 @@ export class FileBackedSessionStore extends InMemorySessionStore {
               collectHandoffId: sanitizeWorkflowId(restored.collectHandoffId),
               pendingTopics: sanitizePendingTopics(restored.pendingTopics),
               muteReason: sanitizeMuteReason(restored.muteReason),
+              visualTrail: sanitizeVisualTrail(restored.visualTrail, { stripErrorText: false }),
               ...(last && last.role === 'assistant'
                 ? {
                     lastQuestion: clean?.at(-2)?.content.slice(0, 120),

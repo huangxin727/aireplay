@@ -904,7 +904,7 @@ test('顾虑追问承接已发方案，重新进入只确认操作，缺失线�
   assert.ok(unknown.action==='reply');
   assert.match(unknown.replyText,/影响已有数据.*哪个按钮/);
   assert.doesNotMatch(unknown.replyText,/一个月|缓存|同步数据|采购入库/);
-  const expired=Date.now()-16*60_000;
+  const expired=Date.now()-65*60_000;
   store.appendHistory('old',{role:'user',content:'怎么处理',timestamp:expired},10);
   store.appendHistory('old',{role:'assistant',content:'请清理缓存',timestamp:expired},10);
   assert.deepEqual(await decide('old'),unknown);

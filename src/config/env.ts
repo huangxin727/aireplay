@@ -319,7 +319,7 @@ export function loadConfig(): AppConfig {
     },
     session: {
       debounceMs: parseIntSafe(env('DEBOUNCE_MS'), 4000),
-      maxHistoryMessages: parseIntSafe(env('MAX_HISTORY_MESSAGES'), 12),
+      maxHistoryMessages: parseIntSafe(env('MAX_HISTORY_MESSAGES'), 16),
       handoffReplyText: migrateLegacyDefaultReply(
         env('HANDOFF_REPLY_TEXT'),
         DEFAULT_HANDOFF_REPLY_TEXT,

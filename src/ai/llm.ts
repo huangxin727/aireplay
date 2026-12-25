@@ -8,6 +8,42 @@ import { GOLDEN_STYLE_EXAMPLES } from './fewShotExamples.js';
 
 export const HANDOFF_MARKER = '[NEED_HANDOFF]';
 
+/**
+ * 为前置路由、检索规划、改写与意图追问格式化近期对话窗口：
+ * - 取最近 maxTurns（默认 8）条消息，每条最多 maxCharsPerMsg（默认 240）字；
+ * - 首轮锚点保护：当历史长度超过 maxTurns 时，若最早一条客户提问已被截出窗口，自动在最前面补一条
+ *   `[首轮客户提问] <前 160 字>`，避免连发多句零碎消息（“在吗”“看下”“还是不行”）后丢失主语。
+ */
+export function formatRecentHistoryForRouting(
+  history: ChatMessage[] | undefined,
+  maxTurns = 8,
+  maxCharsPerMsg = 240,
+): string {
+  if (!history?.length) return '';
+  const limit = Math.max(1, maxTurns);
+  const charLimit = Math.max(20, maxCharsPerMsg);
+  const startIndex = Math.max(0, history.length - limit);
+  const recent = history.slice(startIndex);
+  const lines: string[] = [];
+
+  if (history.length > limit) {
+    const firstUserIdx = history.findIndex((m) => m.role === 'user' && m.content.trim().length > 0);
+    if (firstUserIdx >= 0 && firstUserIdx < startIndex) {
+      const anchor = history[firstUserIdx].content.replace(/\s+/g, ' ').trim().slice(0, 160);
+      if (anchor) {
+        lines.push(`[首轮客户提问] ${anchor}`);
+      }
+    }
+  }
+
+  for (const m of recent) {
+    const text = m.content.replace(/\s+/g, ' ').trim().slice(0, charLimit);
+    if (!text) continue;
+    lines.push(`${m.role === 'user' ? '客户' : '客服'}: ${text}`);
+  }
+  return lines.join('\n');
+}
+
 function cleanReplyTail(content: string): string {
   if (content.includes(HANDOFF_MARKER)) return content;
   const cleaned = content
@@ -405,10 +441,7 @@ export class AiReplyGenerator implements ReplyGenerator {
     const question = input.question?.trim();
     if (!catalog || !question) return [];
     const maxPick = Math.max(1, Math.min(input.maxPick ?? 6, 8));
-    const recent = (input.history ?? [])
-      .slice(-4)
-      .map((m) => `${m.role === 'user' ? '客户' : '客服'}: ${m.content.slice(0, 100)}`)
-      .join('\n');
+    const recent = formatRecentHistoryForRouting(input.history);
 
     try {
       const routerModel = this.routerModelName;
@@ -491,7 +524,7 @@ export class AiReplyGenerator implements ReplyGenerator {
           ].join('\n') },
           { role: 'user', content: JSON.stringify({
             task: input.task,
-            recent: input.history.slice(-4).map(m => [m.role, m.content.slice(0, 160)]),
+            recent: formatRecentHistoryForRouting(input.history),
             current: input.currentTurn ?? input.userText, screenshot: input.visionSummary,
           }) },
         ],
@@ -507,10 +540,7 @@ export class AiReplyGenerator implements ReplyGenerator {
   async rewriteQuery(input: QueryRewriteInput): Promise<string | null> {
     if (this.config.mode !== 'llm' || !this.openai) return null;
 
-    const recentHistory = input.history
-      .slice(-4)
-      .map((m) => `${m.role === 'user' ? '客户' : '客服'}: ${m.content.slice(0, 120)}`)
-      .join('\n');
+    const recentHistory = formatRecentHistoryForRouting(input.history);
 
     const prompt = [
       '你是“光谱云诊”诊所软件的检索词改写助手。',
@@ -549,10 +579,7 @@ export class AiReplyGenerator implements ReplyGenerator {
   async generateClarification(input: ClarificationInput): Promise<ClarificationOutput | null> {
     if (this.config.mode !== 'llm' || !this.openai) return null;
 
-    const recentHistory = input.history
-      .slice(-4)
-      .map((m) => `${m.role === 'user' ? '客户' : '客服'}: ${m.content.slice(0, 140)}`)
-      .join('\n');
+    const recentHistory = formatRecentHistoryForRouting(input.history);
 
     const visionDesc = input.vision
       ? [

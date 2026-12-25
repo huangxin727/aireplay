@@ -301,7 +301,7 @@ test('改口必须有已发送的同题上下文，不能把假设、附加风�
  const state={lastReply:prior,updatedAt:15};
  const answer='不是重复入库，是数量填多了';
  assert.match(conversationRevision(h,state,answer,20)!,/入库单数量/);
- assert.equal(conversationRevision(h,state,answer,900010),undefined);
+ assert.equal(conversationRevision(h,state,answer,3_600_010),undefined);
  assert.equal(conversationRevision(h,{...state,editButton:'灰色'},answer,20),undefined);
  assert.equal(conversationRevision(h,{...state,fromStaff:true},answer,20),undefined);
  assert.equal(conversationRevision(h,{...state,lastReply:'新回复'},answer,20),undefined);
@@ -324,7 +324,7 @@ test('现场核对只提取相邻纯文本反馈，跳过超时、隐私、图�
  assert.equal(reviewSignal([v,a,f],2)?.reason,'客户澄清意图');
  assert.equal(reviewSignal([v,a,{...f,text:'说错了，是扫码'}],2)?.reason,'客户更正信息');
  assert.equal(reviewSignal([v,a,{...f,text:'好的，解决了'}],2),undefined);
- for(const m of [{...f,time:900020},{...f,text:'还是不行，电话13800000000'},{...f,images:['demo']}])
+ for(const m of [{...f,time:3_600_020},{...f,text:'还是不行，电话13800000000'},{...f,images:['demo']}])
   assert.equal(reviewSignal([v,a,m],2),undefined);
  assert.equal(reviewSignal([v,a,{...a,role:'staff'},f],3),undefined);
  assert.equal(reviewSignal([v,{...a,evidence:{...a.evidence!,hasVideo:true}},f],2),undefined);
