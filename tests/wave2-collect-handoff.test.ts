@@ -7,7 +7,60 @@ import { loadConfig } from '../src/config/env.js';
 import { ReplyOrchestrator } from '../src/ai/orchestrator.js';
 import { FileBackedSessionStore, InMemorySessionStore } from '../src/store/memoryStore.js';
 import { KnowledgeBaseRetriever } from '../src/kb/retriever.js';
-import { loadCollectHandoffFlows } from '../src/kb/collectHandoff.js';
+import { loadCollectHandoffFlows, type CollectHandoffFlow } from '../src/kb/collectHandoff.js';
+
+/** CI 环境无本地 knowledge/.collect-handoff-flows.json 时提供自包含等价夹具，本地优先使用真实文件 */
+const CI_FALLBACK_FLOWS: CollectHandoffFlow[] = [
+  {
+    id: 'mashang_onboarding_assist',
+    title: '码上放心协助入驻',
+    module: '医保追溯码',
+    triggerKeywords: ['协助入驻', '申请入驻码上放心', '入驻码上放心', '帮忙入驻码上放心', '代办入驻'],
+    excludeKeywords: ['已经入驻', '已入驻', '发货单导入', '怎么绑定', '如何绑定', '一键入库'],
+    requiredMaterials: ['入驻所需证件图片/文件', '联系人手机号'],
+    collectPrompt: '老师您好，请把码上放心入驻所需证件照片/文件和联系人手机号发给我，收到后我马上转负责同事帮您提交申请~',
+    handoffConfirmReply: '收到您发来的码上放心入驻资料啦，这边马上转给负责同事帮您提交处理，请稍等~',
+    materialSignals: ['营业执照', '证件', '联系人'],
+  },
+  {
+    id: 'invoice_request',
+    title: '申请开具发票',
+    module: '商务开票',
+    triggerKeywords: ['开发票', '开具发票', '申请发票', '开一下发票', '开票'],
+    excludeKeywords: ['医疗收费票据', '患者票据'],
+    requiredMaterials: ['公司/诊所抬头', '税号', '开户行及账号', '收票邮箱/手机号'],
+    collectPrompt: '老师您好，请发一下开票信息（抬头、税号、地址电话、开户行及账号、收票邮箱/手机号），收到后我马上转同事为您安排开票~',
+    handoffConfirmReply: '收到您发来的开票信息啦，这边马上转给负责同事安排开具发票，请稍等~',
+    materialSignals: ['抬头', '税号', '开户行', '收票邮箱'],
+  },
+  {
+    id: 'health_commission_docs',
+    title: '卫健对接资料提交',
+    module: '卫健对接',
+    triggerKeywords: ['卫健对接', '卫健资料', '提交卫健'],
+    excludeKeywords: ['收费标准', '多少钱'],
+    requiredMaterials: ['备案证/许可证照片', '医师/护士姓名及身份证号'],
+    collectPrompt: '老师您好，请把备案证/许可证照片和系统内医师/护士姓名及身份证号发给我，收到后马上转同事帮您提交~',
+    handoffConfirmReply: '收到您发来的卫健对接资料啦，这边马上转给负责同事帮您提交处理，请稍等~',
+    materialSignals: ['备案证', '许可证', '医生姓名', '护士姓名'],
+  },
+  {
+    id: 'data_migration_import',
+    title: '库存药品数据迁移导入',
+    module: '数据迁移',
+    triggerKeywords: ['数据迁移', '表格导入', '导一下药品库存', '帮我导数据'],
+    excludeKeywords: ['什么是数据迁移'],
+    requiredMaterials: ['旧系统导出的完整 Excel 药品库存表', '诊所名称'],
+    collectPrompt: '老师您好，请把旧系统导出的完整 Excel 药品库存表格和诊所名称发给我，收到后我马上转同事安排导入~',
+    handoffConfirmReply: '收到您发来的数据迁移表格啦，这边马上转给负责同事为您安排导入，请稍等~',
+    materialSignals: ['表格发过去了', '库存表'],
+  },
+];
+
+function getTestCollectFlows(kbDir: string): CollectHandoffFlow[] {
+  const loaded = loadCollectHandoffFlows(path.resolve(process.cwd(), kbDir));
+  return loaded.length > 0 ? loaded : CI_FALLBACK_FLOWS;
+}
 
 function createTestConfig() {
   const cfg = loadConfig();
@@ -26,7 +79,7 @@ const DUMMY_IMG =
 
 test('场景1：码上放心协助入驻两轮收料 → 收到证件图/手机号即带交接单秒转人工（sendHandoffReply=true）', async () => {
   const config = createTestConfig();
-  const flows = loadCollectHandoffFlows(path.resolve(process.cwd(), config.kb.dir));
+  const flows = getTestCollectFlows(config.kb.dir);
   assert.ok(flows.some((f) => f.id === 'mashang_onboarding_assist'), '应加载码上放心协助入驻流程');
 
   const store = new InMemorySessionStore();
@@ -82,7 +135,7 @@ test('场景1：码上放心协助入驻两轮收料 → 收到证件图/手机�
 
 test('场景2：码上放心“已入驻如何绑定系统/发货单导入”不误触发协助入驻，正常走自助排障', async () => {
   const config = createTestConfig();
-  const flows = loadCollectHandoffFlows(path.resolve(process.cwd(), config.kb.dir));
+  const flows = getTestCollectFlows(config.kb.dir);
   const store = new InMemorySessionStore();
   const kb = new KnowledgeBaseRetriever([
     {
@@ -122,7 +175,7 @@ test('场景2：码上放心“已入驻如何绑定系统/发货单导入”不
 
 test('场景3：开票信息首轮直接发齐 → 1 轮直接带交接单秒转人工（sendHandoffReply=true）', async () => {
   const config = createTestConfig();
-  const flows = loadCollectHandoffFlows(path.resolve(process.cwd(), config.kb.dir));
+  const flows = getTestCollectFlows(config.kb.dir);
   const store = new InMemorySessionStore();
   const bot = new ReplyOrchestrator({
     config,
@@ -150,7 +203,7 @@ test('场景3：开票信息首轮直接发齐 → 1 轮直接带交接单秒转
 
 test('场景4：卫健资料与数据迁移文件 [客户发送了文件] 触发秒转人工', async () => {
   const config = createTestConfig();
-  const flows = loadCollectHandoffFlows(path.resolve(process.cwd(), config.kb.dir));
+  const flows = getTestCollectFlows(config.kb.dir);
 
   // 4a. 卫健对接资料（2轮：先问 -> 发证件图/身份证）
   {
@@ -216,7 +269,7 @@ test('场景4：卫健资料与数据迁移文件 [客户发送了文件] 触发
 
 test('场景5：收料中途客户换题（问打印故障）自动退出收料态并平滑落入正常排障，不卡死', async () => {
   const config = createTestConfig();
-  const flows = loadCollectHandoffFlows(path.resolve(process.cwd(), config.kb.dir));
+  const flows = getTestCollectFlows(config.kb.dir);
   const store = new InMemorySessionStore();
   const kb = new KnowledgeBaseRetriever([
     { id: 'p1', source: 'doc', isFaq: false, question: '打印机打印不出来', content: '打印机排查说明' },

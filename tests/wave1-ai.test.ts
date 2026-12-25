@@ -35,20 +35,59 @@ function createBaseConfig() {
 }
 
 test('env.ts 加载全云端分层模型与检索/ASR 类型化配置', () => {
-  const cfg = loadConfig();
-  assert.equal(cfg.ai.model, 'qwen3.8-max');
-  assert.equal(cfg.ai.verifyModel, 'qwen3.8-flash');
-  assert.equal(cfg.ai.routerModel, 'qwen3.8-flash');
-  assert.equal(cfg.ai.inlineVerify, true);
-  assert.equal(cfg.vision.model, 'qwen3.8-max');
-  assert.equal(cfg.asr.model, 'qwen-audio-3.0-asr-flash');
-  assert.equal(cfg.kb.vectorEnabled, false);
-  assert.equal(cfg.kb.catalogRoutingEnabled, true);
-  assert.equal(cfg.kb.minScore, 0.3);
-  assert.equal(cfg.kb.topK, 6);
-  assert.equal(cfg.rpa.sendHandoffMessage, false);
-  // 确认不再被旧版“1-2-3 纯文本步骤”系统提示词覆盖
-  assert.doesNotMatch(cfg.ai.systemPrompt, /1-2-3 纯文本步骤/);
+  const keys = [
+    'LLM_MODEL',
+    'LLM_VERIFY_MODEL',
+    'LLM_ROUTER_MODEL',
+    'LLM_INLINE_VERIFY',
+    'VISION_MODEL',
+    'ASR_MODEL',
+    'KB_VECTOR_ENABLED',
+    'KB_CATALOG_ROUTING_ENABLED',
+    'KB_MIN_SCORE',
+    'KB_TOP_K',
+    'RPA_SEND_HANDOFF_MESSAGE',
+    'LLM_SYSTEM_PROMPT',
+    'RUNTIME_CONFIG_PATH',
+  ] as const;
+  const snapshot: Record<string, string | undefined> = {};
+  for (const k of keys) snapshot[k] = process.env[k];
+
+  try {
+    process.env.RUNTIME_CONFIG_PATH = '';
+    process.env.LLM_MODEL = 'qwen3.8-max';
+    process.env.LLM_VERIFY_MODEL = 'qwen3.8-flash';
+    process.env.LLM_ROUTER_MODEL = 'qwen3.8-flash';
+    process.env.LLM_INLINE_VERIFY = 'true';
+    process.env.VISION_MODEL = 'qwen3.8-max';
+    process.env.ASR_MODEL = 'qwen-audio-3.0-asr-flash';
+    process.env.KB_VECTOR_ENABLED = 'false';
+    process.env.KB_CATALOG_ROUTING_ENABLED = 'true';
+    process.env.KB_MIN_SCORE = '0.30';
+    process.env.KB_TOP_K = '6';
+    process.env.RPA_SEND_HANDOFF_MESSAGE = 'false';
+    process.env.LLM_SYSTEM_PROMPT = '';
+
+    const cfg = loadConfig();
+    assert.equal(cfg.ai.model, 'qwen3.8-max');
+    assert.equal(cfg.ai.verifyModel, 'qwen3.8-flash');
+    assert.equal(cfg.ai.routerModel, 'qwen3.8-flash');
+    assert.equal(cfg.ai.inlineVerify, true);
+    assert.equal(cfg.vision.model, 'qwen3.8-max');
+    assert.equal(cfg.asr.model, 'qwen-audio-3.0-asr-flash');
+    assert.equal(cfg.kb.vectorEnabled, false);
+    assert.equal(cfg.kb.catalogRoutingEnabled, true);
+    assert.equal(cfg.kb.minScore, 0.3);
+    assert.equal(cfg.kb.topK, 6);
+    assert.equal(cfg.rpa.sendHandoffMessage, false);
+    // 确认不再被旧版“1-2-3 纯文本步骤”系统提示词覆盖
+    assert.doesNotMatch(cfg.ai.systemPrompt, /1-2-3 纯文本步骤/);
+  } finally {
+    for (const k of keys) {
+      if (snapshot[k] === undefined) delete process.env[k];
+      else process.env[k] = snapshot[k];
+    }
+  }
 });
 
 test('guard.ts 放行软件处方/打印/用法用量配置，严拦真实医疗用药，精准识别客户排斥 AI', () => {

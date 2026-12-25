@@ -1406,6 +1406,7 @@
                 <span id="cfgPresetBadge" class="tag">当前：检测中</span>
               </div>
               <div class="sample-chips" style="margin:0">
+                <button class="chip-btn" type="button" data-preset="qwen38max" onclick="applyModelPreset('qwen38max')">云端高精度均衡（Qwen3.8-Max）</button>
                 <button class="chip-btn" type="button" data-preset="balanced" onclick="applyModelPreset('balanced')">异构极速均衡（推荐）</button>
                 <button class="chip-btn" type="button" data-preset="fast" onclick="applyModelPreset('fast')">全极速省额度</button>
                 <button class="chip-btn" type="button" data-preset="flagship" onclick="applyModelPreset('flagship')">旗舰高精度</button>
@@ -2500,6 +2501,13 @@
 
     // ==================== 视图 4：机器人配置 (/api/config) ====================
     const MODEL_PRESETS = {
+      qwen38max: {
+        llm: 'qwen3.8-max',
+        verify: 'qwen3.8-flash',
+        vision: 'qwen3.8-max',
+        shortLabel: '云端高精度均衡（Qwen3.8-Max）',
+        label: '云端高精度均衡（Qwen3.8-Max 主力/看图 + Qwen3.8-Flash 质检路由）',
+      },
       balanced: {
         llm: 'deepseek-v4.1-flash',
         verify: 'qwen3.8-flash',
