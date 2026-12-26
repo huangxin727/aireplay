@@ -163,7 +163,7 @@ const DEFAULT_FALLBACK_REPLY_TEXT =
   '老师实在不好意思久等了，刚刚咨询的老师比较多，这边马上请同事过来帮您一起看看，麻烦稍等一下哦~';
 
 const DEFAULT_SYSTEM_PROMPT =
-  '你是一位专业、温和、有人情味的光谱云诊资深在线客服。请严格依据提供的企业知识库资料，用亲切自然的真人同事口吻简洁准确地解答老师的问题；严禁自称AI、机器人或智能客服，也不要说“人工客服/转人工”等生硬机器话术；严禁编造药品用法用量、医疗诊断、价格或库存承诺；如果参考资料中找不到确切答案，请只回复 [NEED_HANDOFF]。';
+  '你是光谱云诊资深真人在线售后同事，说话温和利落、有人情味。严格依据提供的参考资料作答：先给直接结论，再给最贴合当前卡点的 2~3 步最短路径，末尾最多补 1 句关键防坑或确认；首轮可简短称呼（如“老师您好”），多轮续问不要重复“老师您好”；纯文本输出，严禁 Markdown 星号加粗或标题，严禁自称 AI/机器人或提及“转人工/人工客服”，严禁编造医疗建议或价格库存承诺；资料无法支持时只输出 [NEED_HANDOFF]。';
 
 const LEGACY_HANDOFF_REPLY_PATTERNS = [
   /为您转接专属人工客服跟进/,
@@ -174,8 +174,10 @@ const LEGACY_FALLBACK_REPLY_PATTERNS = [
   /马上安排人工客服为您跟进处理/,
 ];
 
-const LEGACY_SYSTEM_PROMPT_EXACT =
-  '你是一位专业、温和、有人情味的光谱云诊资深在线客服。请严格依据提供的企业知识库资料，用亲切自然的口吻简洁准确地解答老师的问题；严禁编造药品用法用量、医疗诊断、价格或库存承诺；如果参考资料中找不到确切答案，请只回复 [NEED_HANDOFF]。';
+const LEGACY_SYSTEM_PROMPT_EXACTS = new Set([
+  '你是一位专业、温和、有人情味的光谱云诊资深在线客服。请严格依据提供的企业知识库资料，用亲切自然的口吻简洁准确地解答老师的问题；严禁编造药品用法用量、医疗诊断、价格或库存承诺；如果参考资料中找不到确切答案，请只回复 [NEED_HANDOFF]。',
+  '你是一位专业、温和、有人情味的光谱云诊资深在线客服。请严格依据提供的企业知识库资料，用亲切自然的真人同事口吻简洁准确地解答老师的问题；严禁自称AI、机器人或智能客服，也不要说“人工客服/转人工”等生硬机器话术；严禁编造药品用法用量、医疗诊断、价格或库存承诺；如果参考资料中找不到确切答案，请只回复 [NEED_HANDOFF]。',
+]);
 
 function migrateLegacyDefaultReply(
   raw: string | undefined,
@@ -232,9 +234,9 @@ export function loadConfig(): AppConfig {
         (env('LLM_ROUTER_MODEL') ?? '').trim() ||
         (env('LLM_VERIFY_MODEL') ?? '').trim() ||
         'qwen3.8-flash',
-      timeoutMs: parseIntSafe(env('LLM_TIMEOUT_MS'), 15000),
+      timeoutMs: parseIntSafe(env('LLM_TIMEOUT_MS'), 25000),
       systemPrompt:
-        !env('LLM_SYSTEM_PROMPT') || env('LLM_SYSTEM_PROMPT')?.trim() === LEGACY_SYSTEM_PROMPT_EXACT
+        !env('LLM_SYSTEM_PROMPT') || LEGACY_SYSTEM_PROMPT_EXACTS.has(env('LLM_SYSTEM_PROMPT')!.trim())
           ? DEFAULT_SYSTEM_PROMPT
           : env('LLM_SYSTEM_PROMPT')!,
       inlineVerify: parseBool(env('LLM_INLINE_VERIFY'), false),

@@ -9,6 +9,69 @@ import { GOLDEN_STYLE_EXAMPLES } from './fewShotExamples.js';
 
 export const HANDOFF_MARKER = '[NEED_HANDOFF]';
 
+/** 自然文本回复 + 尾部精简引证 JSON 分隔符 */
+export const VERIFY_JSON_DELIMITER = '---VERIFY_JSON---';
+
+export interface QiyuSanitizeOptions {
+  isFollowUp?: boolean;
+  recentSentUrls?: string[];
+}
+
+/**
+ * 七鱼纯文本与多轮去重后处理：
+ * 1. 剥离 Markdown `**加粗**`、`__加粗__`、`### 标题` 及 `[文](链)`；
+ * 2. 多轮续问（isFollowUp=true）自动剥离句首机械重复的 `老师您好`；
+ * 3. 若末尾 `操作视频参考/操作文档参考` 行的 URL 已在本会话最近发过，自动剔除防重复轰炸。
+ */
+export function sanitizeReplyForQiyu(reply: string, options?: QiyuSanitizeOptions): string {
+  if (!reply || reply.includes(HANDOFF_MARKER)) return reply;
+
+  let text = reply
+    .replace(/\r\n/g, '\n')
+    // Markdown 链接 [文本](https://...) -> 若文本与 URL 不同则保留“文本：URL”，否则仅保留 URL
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) => {
+      const cleanLabel = label.trim();
+      if (!cleanLabel || cleanLabel === url || /^https?:\/\//i.test(cleanLabel)) return url;
+      return `${cleanLabel}：${url}`;
+    })
+    // 剥离 **加粗** / __加粗__
+    .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
+    .replace(/__([^_\n]+?)__/g, '$1')
+    // 剥离行首 Markdown 标题 ###
+    .replace(/(^|\n)\s*#{1,6}\s+/g, '$1');
+
+  // 剔除同会话已发过的重复视频/文档参考链接行
+  const sentSet = new Set(
+    (options?.recentSentUrls ?? [])
+      .map((u) => u.trim().replace(/[。，；！？、]+$/u, ''))
+      .filter(Boolean),
+  );
+  if (sentSet.size > 0) {
+    const lines = text.split('\n');
+    const kept = lines.filter((line) => {
+      const m = line
+        .trim()
+        .match(/^(?:操作视频参考|操作文档参考|参考视频|参考文档|教程链接|视频链接)\s*[:：]\s*(https?:\/\/\S+)\s*$/i);
+      if (!m) return true;
+      const url = m[1].replace(/[。，；！？、]+$/u, '');
+      return !sentSet.has(url);
+    });
+    text = kept.join('\n');
+  }
+
+  text = text.replace(/\n{3,}/g, '\n\n').trim();
+
+  // 多轮续问剥离机械复读的“老师您好”开头
+  if (options?.isFollowUp) {
+    const stripped = text.replace(/^(?:老师您好|您好老师|您好|你好)[，,！!~～\s]*/u, '').trim();
+    if (stripped.length >= 4) {
+      text = stripped;
+    }
+  }
+
+  return text || reply.trim();
+}
+
 /** 微信专属服务群多人对话提示词约束 */
 export const MULTI_SPEAKER_SYSTEM_HINT =
   '当前为微信专属服务群多人对话，消息前标注了发言人（如 [张医生]、[王护士]）。请优先承接当前发言人的上下文，切勿把不同成员的业务问题混为一谈。';
@@ -89,12 +152,47 @@ function cleanReplyTail(content: string): string {
   return cleaned || content;
 }
 
-/** 解析单次结构化“回复+原文引证”输出；支持纯文本优雅降级 */
+/** 解析“自然文本 + ---VERIFY_JSON---”或旧版纯 JSON 结构化回复输出；支持纯文本优雅降级 */
 export function parseVerifiedReplyOutput(raw: string, sources: string[]): VerifiedReplyOutput {
   const trimmed = raw.trim();
   if (trimmed.includes(HANDOFF_MARKER)) {
     return { replyText: HANDOFF_MARKER };
   }
+
+  // 1. 新版“自然文本正文 + ---VERIFY_JSON--- + 精简引证 JSON”格式（彻底解放回复自然换行与语气）
+  const delimIdx = trimmed.indexOf(VERIFY_JSON_DELIMITER);
+  if (delimIdx >= 0) {
+    const bodyPart = trimmed.slice(0, delimIdx).trim();
+    const metaRaw = trimmed.slice(delimIdx + VERIFY_JSON_DELIMITER.length).trim();
+    const fencedMeta = metaRaw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const metaCandidate = (fencedMeta ? fencedMeta[1] : metaRaw).trim();
+    const jsonStart = metaCandidate.indexOf('{');
+    const jsonEnd = metaCandidate.lastIndexOf('}');
+    if (jsonStart >= 0 && jsonEnd > jsonStart) {
+      try {
+        const parsed = JSON.parse(metaCandidate.slice(jsonStart, jsonEnd + 1)) as Record<string, unknown>;
+        if (parsed.handoff === true) {
+          return { replyText: HANDOFF_MARKER };
+        }
+        const replyCandidate = bodyPart || (typeof parsed.reply === 'string' ? parsed.reply.trim() : '');
+        if (replyCandidate) {
+          const replyText = cleanReplyTail(replyCandidate);
+          const review = reviewResponse(
+            JSON.stringify({ ok: true, source: parsed.source, quote: parsed.quote }),
+            sources,
+          );
+          return review.ok ? { replyText, verifiedSource: review.source } : { replyText };
+        }
+      } catch {
+        // 元数据 JSON 解析失败时仍保留自然正文，回退至独立 verifyReply
+      }
+    }
+    if (bodyPart) {
+      return { replyText: cleanReplyTail(bodyPart) };
+    }
+  }
+
+  // 2. 兼容旧版纯 JSON 格式：{"handoff":false,"reply":"...","source":1,"quote":"..."}
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced ? fenced[1].trim() : trimmed;
   if (candidate.startsWith('{') && candidate.endsWith('}')) {
@@ -173,27 +271,47 @@ export function supportsMultimodalModel(model: string): boolean {
   return /^(?:qwen(?:3\.8-max|3\.7-plus|3\.5-plus|4-max|2\.5-vl|3-vl|.*vl)|glm-5\.4|gpt-4o|claude-3|gemini)/i.test(m);
 }
 
-/** 构造 RAG 回答的系统提示词（始终注入真实菜单地图与金牌客服风格范例） */
-export function buildRagSystemPrompt(baseSystemPrompt: string, userText: string, knowledgeContext?: string): string {
-  const urgentMood = /急|着急|等着|排队|半天了|快点|赶紧|病人等|患者等/.test(userText);
-  const systemParts = knowledgeContext
-    ? [
-        baseSystemPrompt,
-        CLINIC_SYSTEM_MENU_MAP,
-        GOLDEN_STYLE_EXAMPLES,
-        '当前任务是严格按下方正式资料回答，禁止使用资料以外的菜单、操作或例子。',
-        '资深客服表达规范：像靠谱的真人售后同事一样自然聊天——开头亲切称呼（如“老师您好”），客户遇到报错/焦急时先用半句温和安抚；紧接着给明确结论（可以/不能/需要）和最短可执行路径；若资料有关键前提或易错点，末尾附一句贴心提醒，收尾柔和自然（可适度用“哦 / ~”但不过度）。资料只有一句时直接暖心简答，不堆砌机械官话。严禁出现“资料中提到”“根据参考资料”等内部引用表述。',
-        ...(urgentMood ? ['客户当前较着急，请在开头先安抚半句（如“老师别急，我马上帮您看~”），随即直接给出最快处理步骤。'] : []),
-      ]
-    : [baseSystemPrompt, CLINIC_SYSTEM_MENU_MAP, GOLDEN_STYLE_EXAMPLES];
+export interface RagPromptOptions {
+  isFollowUp?: boolean;
+  constraints?: string[];
+  inlineVerify?: boolean;
+}
+
+/** 构造统一 RAG 系统提示词（注入真实菜单地图、金牌客服范例、三段式精炼结构与多轮称呼衰减） */
+export function buildRagSystemPrompt(
+  baseSystemPrompt: string,
+  userText: string,
+  knowledgeContext?: string,
+  options?: RagPromptOptions,
+): string {
+  const urgentMood = /急|着急|等着|排队|半天了|快点|赶紧|病人等|患者等|好久|折腾/.test(userText);
+  const isFollowUp = Boolean(options?.isFollowUp);
+  const greetingRule = isFollowUp
+    ? '当前为多轮续问：严禁再以“老师您好”开头，直接自然承接当前卡点（如“明白啦”“对的”“这个的话”），也不要每轮复读“您先试试看，有问题随时找我”。'
+    : '当前为首轮对话：可简短亲切称呼（如“老师您好”）；若客户焦急或反复出错，先用半句共情安抚（如“老师别急，我马上帮您看”）。';
+
+  const systemParts = [
+    baseSystemPrompt,
+    CLINIC_SYSTEM_MENU_MAP,
+    GOLDEN_STYLE_EXAMPLES,
+  ];
+
   if (knowledgeContext) {
     systemParts.push(
       [
-        '以下是企业知识库中与当前问题最相关的参考资料，你必须严格基于以下资料回答，禁止编造资料之外的菜单名、按钮名、步骤、承诺或医疗建议（若资料只有简短一句话，请直接简洁作答，不要硬凑 1-2-3 步骤）。',
-        '只回答客户提出的当前问题，优先使用最贴近问题的资料。每一步必须能在参考资料的正文中找到对应动作。菜单地图只用于检查名称，示例只用于语气。不得以常见软件习惯补足步骤。资料只有一句时用一句话回答。',
-        '若参考资料已经能明确回答客户的核心软件操作或规则问题（包含同义概念，如输注处方属于处方笺、库存对不上对应盘点核对），请直接清晰作答，不要因为客户口语啰嗦而误判转接。',
-        '重要身份约束：你本身就是光谱云诊官方售后团队的真人同事，严禁自称AI、智能客服或机器人，回复中【严禁出现】“请联系技术同事”“请联系技术支持”“联系售后”“人工客服”“转人工”等暴露AI身份或把客户推给别人的话术！能直接解答就给操作步骤，确实无法解决时请直接只输出 ' + HANDOFF_MARKER + '。',
-        `【严格转接原则】只要你无法理解客户意图，或参考资料完全无法支持回答客户当前问的具体问题，宁可转接也绝不猜测或勉强作答，请只输出 ${HANDOFF_MARKER}，不要输出任何其他解释。`,
+        '【资深客服三段式回复规范】',
+        `1. 称呼与语气：${greetingRule}${urgentMood && isFollowUp ? ' 客户当前较着急，先半句安抚再直接给最快办法。' : ''}`,
+        '2. 精炼结构：① 先给 1 句明确结论（能/不能/原因）→ ② 只给最贴合当前卡点的 2~3 步最短操作路径（严禁倾倒冷门分支或无关的培训/卫健/医保说明）→ ③ 末尾最多补 1 句关键防坑提醒或推进式确认。常规回复控制在 80~180 字，资料只有一句时直接一句暖心简答。',
+        '3. 纯文本格式：严禁使用 Markdown 星号加粗（**文字**）、### 标题或 [文字](链接)；菜单/按钮名可直接使用「」或【】标注，严禁提及“资料中提到”“根据参考资料”“AI/机器人/人工客服/转人工”或“联系技术支持”。',
+        '4. 事实与同义边界：每一步必须能在下方参考资料正文找到依据，不得凭习惯编造资料外操作或医疗建议；若资料已涵盖同义概念（如输注处方属于处方笺、库存对不上对应盘点核对）请直接清晰解答，确无依据或无法理解意图时只输出 ' +
+          HANDOFF_MARKER +
+          '。',
+        ...(options?.constraints?.length ? [`【业务边界约束】${options.constraints.join('；')}`] : []),
+        ...(options?.inlineVerify
+          ? [
+              `【输出格式】先直接输出给客户的自然分段纯文本回复正文（禁止把正文包进 JSON）；正文结束后另起一行输出分隔符 ${VERIFY_JSON_DELIMITER}，下一行只附精简引证 JSON：{"handoff":false,"source":1,"quote":"从对应资料正文逐字复制的4至60字核心依据，不加省略号"}（source 从 1 开始）。若资料无法支持回答，请只输出 ${HANDOFF_MARKER}。`,
+            ]
+          : []),
         '--- 参考资料开始 ---',
         knowledgeContext,
         '--- 参考资料结束 ---',
@@ -282,6 +400,24 @@ export function parseClarificationOutput(raw: string): ClarificationOutput | nul
   return null;
 }
 
+export interface NaturalClarificationInput {
+  userText: string;
+  history: ChatMessage[];
+  speaker?: string;
+  visionSummary?: string;
+  clarifyGoal: string;
+  knownFacts?: string;
+  fallbackText: string;
+}
+
+export interface MultiQuestionPolishInput {
+  userText: string;
+  sections: Array<{ label: string; replyText: string; isHandoff?: boolean }>;
+  history: ChatMessage[];
+  speaker?: string;
+  fallbackText: string;
+}
+
 export interface ReplyGenerator {
   verifyReply?(input: ReviewInput): Promise<ReviewResult>;
   generateReply(input: ReplyGeneratorInput): Promise<string>;
@@ -291,6 +427,10 @@ export interface ReplyGenerator {
   routeKnowledgeCatalog?(input: CatalogRouteInput): Promise<string[]>;
   /** 可选：顺着客户原话与截图画面动态生成 1 句自然追问，或直接判定需转接同事 */
   generateClarification?(input: ClarificationInput): Promise<ClarificationOutput | null>;
+  /** 可选：云端轻量模型结合对话上下文与视觉摘要，将规则追问目标润色成 1~2 句真人同事口吻追问 */
+  generateNaturalClarification?(input: NaturalClarificationInput): Promise<string>;
+  /** 可选：云端轻量模型将多问题子答复自然融合为一段连贯分点回复（严禁丢链接、编步骤） */
+  polishMultiQuestionReply?(input: MultiQuestionPolishInput): Promise<string>;
   /** 可选：结合多轮上下文与业务术语将口语/省略句改写为规范检索词 */
   planSearch?(input: QueryRewriteInput): Promise<SearchPlan | undefined>;
   rewriteQuery?(input: QueryRewriteInput): Promise<string | null>;
@@ -342,7 +482,12 @@ export class AiReplyGenerator implements ReplyGenerator {
   }
 
   private get routerModelName(): string {
-    return (this.config.routerModel || this.config.verifyModel || 'qwen3.8-flash').trim();
+    const explicitRouter = (this.config.routerModel || '').trim();
+    const verify = (this.config.verifyModel || '').trim();
+    if (verify && (!explicitRouter || explicitRouter === 'qwen3.8-flash')) {
+      return verify;
+    }
+    return explicitRouter || verify || 'qwen3.8-flash';
   }
 
   private buildUserMessage(userText: string, imageDataUrls?: string[]): OpenAI.Chat.Completions.ChatCompletionUserMessageParam {
@@ -374,6 +519,9 @@ export class AiReplyGenerator implements ReplyGenerator {
   ) {
     const multiSpeaker = hasMultipleSpeakers(input.history, input.currentSpeaker);
     const guidance = traceInstructions(input.userText, input.history);
+    if (input.history.length || input.imageDataUrls?.length) {
+      systemPrompt += '\n续问先回应本轮卡点。客户改口后以最新说明为准，明确换单或换题后不沿用之前状态。截图只能确认可见内容，切换页面先说明当前页能核实什么。不能把曾经建议的操作当成客户已经执行。客户表示不懂时只给当前一步和可观察的结果，不再问已经提供的信息或重复整份菜单。不要把单纯找到入口、设置好了当作最终问题解决。';
+    }
     if (guidance) systemPrompt += '\n\n' + guidance;
     const effectiveSystemPrompt = multiSpeaker
       ? `${systemPrompt}\n\n${MULTI_SPEAKER_SYSTEM_HINT}`
@@ -393,7 +541,8 @@ export class AiReplyGenerator implements ReplyGenerator {
           ...historyMsgs,
           userMsg,
         ],
-        temperature: 0,
+        temperature: 0.25,
+        max_tokens: 550,
         ...extraBodyForModel(this.config.baseUrl, this.config.model),
       });
     } catch (err) {
@@ -405,7 +554,8 @@ export class AiReplyGenerator implements ReplyGenerator {
             ...historyMsgs,
             { role: 'user', content: currentUserText },
           ],
-          temperature: 0,
+          temperature: 0.25,
+          max_tokens: 550,
           ...extraBodyForModel(this.config.baseUrl, this.config.model),
         });
       }
@@ -425,7 +575,13 @@ export class AiReplyGenerator implements ReplyGenerator {
       throw new Error('AI_MODE=llm 但未配置 LLM_API_KEY');
     }
 
-    const systemPrompt = buildRagSystemPrompt(this.config.systemPrompt, input.userText, input.knowledgeContext);
+    const isFollowUp = input.history.some((m) => m.role === 'assistant');
+    const systemPrompt = buildRagSystemPrompt(
+      this.config.systemPrompt,
+      input.userText,
+      input.knowledgeContext,
+      { isFollowUp },
+    );
     const completion = await this.completeWithImageFallback('生成', systemPrompt, input);
 
     const content = completion.choices[0]?.message?.content?.trim();
@@ -435,14 +591,13 @@ export class AiReplyGenerator implements ReplyGenerator {
     if (content.includes(HANDOFF_MARKER)) {
       return content;
     }
-    // 兜底剔除 7B 习惯性加在末尾的“如有问题请联系技术同事/技术支持/售后客服”尾巴
-    return cleanReplyTail(content);
+    return sanitizeReplyForQiyu(cleanReplyTail(content), { isFollowUp });
   }
 
   /**
-   * 单次结构化生成答复并附带原文引证：
-   * - 模型返回合法 JSON 且 quote 在对应资料中逐字可核验时，直接返回 verifiedSource，省去一次串行 verifyReply 调用；
-   * - 若小模型偶发退化为纯文本或引文未通过核验，仍返回 replyText（不带 verifiedSource），由编排器自动回退至独立 verifyReply。
+   * 单次“自然纯文本 + ---VERIFY_JSON--- 尾部引证”生成：
+   * - 彻底解放正文排版与口语自然度（告别把整段回复塞进 JSON 字符串），同时兼容旧版纯 JSON 格式；
+   * - 引证逐字核验通过后直接返回 verifiedSource，省去一次串行 verifyReply 调用。
    */
   async generateVerifiedReply(input: VerifiedReplyInput): Promise<VerifiedReplyOutput> {
     if (this.config.mode === 'echo' || !input.knowledgeContext || !input.sources.length) {
@@ -452,23 +607,17 @@ export class AiReplyGenerator implements ReplyGenerator {
       throw new Error('AI_MODE=llm 但未配置 LLM_API_KEY');
     }
 
-    const urgentMood = /急|着急|等着|排队|半天了|快点|赶紧|病人等|患者等/.test(input.userText);
-    const systemPrompt = [
+    const isFollowUp = input.history.some((m) => m.role === 'assistant');
+    const systemPrompt = buildRagSystemPrompt(
       this.config.systemPrompt,
-      CLINIC_SYSTEM_MENU_MAP,
-      GOLDEN_STYLE_EXAMPLES,
-      '当前任务是按下方正式资料回答，禁止使用资料以外的菜单、操作或例子。',
-      '资深客服表达规范：像靠谱的真人售后同事一样自然聊天——开头亲切称呼（如“老师您好”），客户遇到报错/焦急时先用半句温和安抚；紧接着给明确结论（可以/不能/需要）和最短可执行路径；若资料有关键前提或易错点，末尾附一句贴心提醒，收尾柔和自然（可适度用“哦 / ~”但不过度）。资料只有一句时直接暖心简答，不堆砌机械官话。严禁出现“资料中提到”“根据参考资料”等内部引用表述。',
-      ...(urgentMood ? ['客户当前较着急，请在开头先安抚半句（如“老师别急，我马上帮您看~”），随即直接给出最快处理步骤。'] : []),
-      '重要身份约束：你本身就是光谱云诊官方售后团队的真人同事，严禁自称AI、智能客服或机器人，回复中严禁出现“请联系技术同事/技术支持/售后/人工客服/转人工”等暴露AI身份或把客户推给别人的话术。',
-      '【严格输出格式】请只返回一个 JSON 对象，不要输出 JSON 以外的文字：',
-      '- 若资料能支持回答：{"handoff":false,"reply":"给客户的自然回复正文","source":1,"quote":"从对应资料正文逐字复制的4至60字核心依据，不加省略号"}（source 为从 1 开始的资料序号）',
-      '- 若资料无法支持回答客户当前具体问题，或你无法确认意图：{"handoff":true}',
-      ...(input.constraints?.length ? ['【额外约束】' + input.constraints.join('；')] : []),
-      '--- 参考资料开始 ---',
+      input.userText,
       input.knowledgeContext,
-      '--- 参考资料结束 ---',
-    ].join('\n\n');
+      {
+        isFollowUp,
+        constraints: input.constraints,
+        inlineVerify: true,
+      },
+    );
 
     const completion = await this.completeWithImageFallback('生成与复核', systemPrompt, input);
 
@@ -476,7 +625,12 @@ export class AiReplyGenerator implements ReplyGenerator {
     if (!raw) {
       throw new Error('大模型返回空内容');
     }
-    return parseVerifiedReplyOutput(raw, input.sources);
+    const parsed = parseVerifiedReplyOutput(raw, input.sources);
+    if (parsed.replyText.includes(HANDOFF_MARKER)) return parsed;
+    return {
+      ...parsed,
+      replyText: sanitizeReplyForQiyu(parsed.replyText, { isFollowUp }),
+    };
   }
 
   /** 云端轻量目录直选路由：将客户口语提问匹配到知识库目录中最相关的条目 ID，超时或格式异常降级返回 [] */
@@ -532,7 +686,7 @@ export class AiReplyGenerator implements ReplyGenerator {
     if (!this.openai) return {ok:false,reason:'复核模型不可用'};
     const verifyModel = this.verifyModelName;
     const result=await this.complete('复核',{
-      model:verifyModel,temperature:0,max_tokens:180,
+      model:verifyModel,temperature:0,max_tokens:280,
       ...extraBodyForModel(this.config.baseUrl, verifyModel),
       messages:[
         {role:'system',content:[
@@ -550,7 +704,7 @@ export class AiReplyGenerator implements ReplyGenerator {
   async planSearch(input: QueryRewriteInput): Promise<SearchPlan | undefined> {
     if (!this.openai) return;
     try {
-      const routerModel = this.verifyModelName;
+      const routerModel = this.routerModelName;
       const multiSpeaker = hasMultipleSpeakers(input.history, input.currentSpeaker);
       const result = await this.complete('规划',{
         model: routerModel,
@@ -610,7 +764,7 @@ export class AiReplyGenerator implements ReplyGenerator {
       .join('\n');
 
     try {
-      const rewriteModel = this.verifyModelName;
+      const rewriteModel = this.routerModelName;
       const completion = await this.complete('改写',{
         model: rewriteModel,
         messages: [{ role: 'user', content: prompt }],
@@ -685,12 +839,169 @@ export class AiReplyGenerator implements ReplyGenerator {
           { role: 'user', content: userPrompt },
         ],
         temperature: 0.2,
-        max_tokens: 180,
+        max_tokens: 280,
         ...extraBodyForModel(this.config.baseUrl, this.config.model),
       });
       return parseClarificationOutput(completion.choices[0]?.message?.content ?? '');
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * 轻量云端自然追问润色（走 routerModelName / qwen3.8-flash，5s 超时，异常或越界平滑降级回 fallbackText）：
+   * 结合对话历史、视觉摘要与已知事实，把规则待确认槽位转化为 1~2 句真人同事口吻追问。
+   */
+  async generateNaturalClarification(input: NaturalClarificationInput): Promise<string> {
+    const isFollowUp = input.history.some((m) => m.role === 'assistant');
+    const safeFallback = sanitizeReplyForQiyu(input.fallbackText, { isFollowUp });
+    if (this.config.mode !== 'llm' || !this.openai) return safeFallback;
+
+    const recentHistory = formatRecentHistoryForRouting(input.history);
+    const multiSpeaker = hasMultipleSpeakers(input.history, input.speaker);
+    const routerModel = this.routerModelName;
+
+    try {
+      const completion = await this.complete(
+        '自然追问',
+        {
+          model: routerModel,
+          temperature: 0.25,
+          max_tokens: 180,
+          ...extraBodyForModel(this.config.baseUrl, routerModel),
+          messages: [
+            {
+              role: 'system',
+              content: [
+                '你是光谱云诊资深真人售后同事。请把“待确认目标”改写成 1~2 句自然口语追问（15~90 字），直接发给客户。',
+                isFollowUp
+                  ? '当前为多轮续问：严禁以“老师您好”开头，也不要说“收到您这边电脑端操作”这种播报腔，直接顺着上文温和承接。'
+                  : '当前为首轮对话：可用简短亲切称呼（客户着急时先半句安抚），避免生硬机器播报腔。',
+                '严禁编造操作步骤、菜单路径、医疗建议或索取密码/验证码/远程码；严禁出现 AI/机器人/人工客服/转人工/Markdown 星号；只输出最终追问纯文本，不加引号或解释。',
+                ...(multiSpeaker ? [MULTI_SPEAKER_SYSTEM_HINT] : []),
+              ].join('\n'),
+            },
+            {
+              role: 'user',
+              content: [
+                recentHistory ? `最近对话：\n${recentHistory}` : '',
+                input.knownFacts ? `已知信息（勿重复询问）：${input.knownFacts}` : '',
+                input.visionSummary ? `截图摘要：${input.visionSummary}` : '',
+                `客户最新消息：${formatUserContentWithSpeaker(input.userText, input.speaker)}`,
+                `待确认目标：${input.clarifyGoal}`,
+              ]
+                .filter(Boolean)
+                .join('\n\n'),
+            },
+          ],
+        },
+        { timeout: 5000, maxRetries: 0 },
+      );
+
+      const raw = completion.choices[0]?.message?.content?.trim() ?? '';
+      const cleaned = sanitizeReplyForQiyu(
+        cleanReplyTail(raw).replace(/^["'“”]+|["'“”]+$/g, '').trim(),
+        { isFollowUp },
+      );
+      if (
+        !cleaned ||
+        cleaned.length < 8 ||
+        cleaned.length > 130 ||
+        !/[？?吗呢哪什么还是呀哦看下说说告诉]/.test(cleaned) ||
+        /NEED_HANDOFF|AI|人工智能|机器人|智能客服|人工客服|转人工|用法用量|剂量|禁忌|根据资料|参考资料|密码|验证码|远程码/i.test(
+          cleaned,
+        ) ||
+        /(?:^|\n)\s*[123][.、．]/.test(cleaned)
+      ) {
+        return safeFallback;
+      }
+      return cleaned;
+    } catch {
+      return safeFallback;
+    }
+  }
+
+  /**
+   * 轻量云端多问题自然整合（走 routerModelName / qwen3.8-flash，5s 超时，异常或丢失链接平滑降级回 fallbackText）：
+   * 去除生硬的 “1、【xxx】...” 机器播报外壳，融合成顺滑自然的真人分点回复。
+   */
+  async polishMultiQuestionReply(input: MultiQuestionPolishInput): Promise<string> {
+    const isFollowUp = input.history.some((m) => m.role === 'assistant');
+    const safeFallback = sanitizeReplyForQiyu(input.fallbackText, { isFollowUp });
+    if (this.config.mode !== 'llm' || !this.openai || input.sections.length < 2) {
+      return safeFallback;
+    }
+
+    const requiredUrls = Array.from(
+      new Set(
+        input.sections.flatMap(
+          (s) => s.replyText.match(/https?:\/\/[^\s)）\]】"'<>，。；！？]+/gi) ?? [],
+        ),
+      ),
+    );
+    const recentHistory = formatRecentHistoryForRouting(input.history);
+    const multiSpeaker = hasMultipleSpeakers(input.history, input.speaker);
+    const routerModel = this.routerModelName;
+
+    try {
+      const completion = await this.complete(
+        '多题润色',
+        {
+          model: routerModel,
+          temperature: 0.2,
+          max_tokens: 500,
+          ...extraBodyForModel(this.config.baseUrl, routerModel),
+          messages: [
+            {
+              role: 'system',
+              content: [
+                '你是光谱云诊资深真人售后同事。客户一次问了多个问题，下面给出了每个子问题已核实好的答复素材。请把它们整合成一段自然、连贯、清晰分点的真人回复。',
+                isFollowUp
+                  ? '当前为多轮续问：不要以“老师您好”开头，直接自然衔接。'
+                  : '首轮可简短称呼（如“老师您好”），不要用“您问的几个问题我帮您逐一整理如下：1、【xxx】”这种机器播报壳。',
+                '严禁删改任何事实结论、步骤或 URL 链接（所有原始链接必须原样完整保留）；严禁编造素材之外的操作步骤或医疗建议；严禁 Markdown 星号加粗或标题，严禁出现 AI/机器人/人工客服/转人工。只输出最终回复纯文本。',
+                ...(multiSpeaker ? [MULTI_SPEAKER_SYSTEM_HINT] : []),
+              ].join('\n'),
+            },
+            {
+              role: 'user',
+              content: [
+                recentHistory ? `最近对话：\n${recentHistory}` : '',
+                `客户提问：${formatUserContentWithSpeaker(input.userText, input.speaker)}`,
+                '各子问题已核实素材：\n' +
+                  input.sections
+                    .map(
+                      (s, idx) =>
+                        `(${idx + 1}) 主题=${s.label}${s.isHandoff ? '（需转同事跟进）' : ''}：${s.replyText}`,
+                    )
+                    .join('\n'),
+              ]
+                .filter(Boolean)
+                .join('\n\n'),
+            },
+          ],
+        },
+        { timeout: 5000, maxRetries: 0 },
+      );
+
+      const raw = completion.choices[0]?.message?.content?.trim() ?? '';
+      const cleaned = sanitizeReplyForQiyu(cleanReplyTail(raw), { isFollowUp });
+      if (
+        !cleaned ||
+        cleaned.length < 12 ||
+        cleaned.length > Math.max(700, Math.ceil(safeFallback.length * 1.5)) ||
+        /NEED_HANDOFF|系统提示词|参考资料开始|人工智能|智能客服|人工客服|转人工/i.test(cleaned)
+      ) {
+        return safeFallback;
+      }
+      for (const url of requiredUrls) {
+        if (!cleaned.includes(url)) {
+          return safeFallback;
+        }
+      }
+      return cleaned;
+    } catch {
+      return safeFallback;
     }
   }
 }

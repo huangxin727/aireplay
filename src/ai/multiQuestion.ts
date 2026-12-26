@@ -164,9 +164,41 @@ export function splitMultiQuestions(text: string): string[] {
     return [trimmed];
   }
 
-  // 检查是否至少有 2 个分段具备不同的核心业务域（或至少一个独立业务域 + 一个明显独立疑问句）
+  // 无显式编号也无显式跨题连接词（仅靠换行/多问号拆分）时，严防同一事件/群聊接力/泛化“其他问题”误拆：
+  // 1. 含群聊接力/收尾寒暄线索的不拆；
+  // 2. 任一分段未命中明确业务域（会导致产生“其他问题”桶）或不是独立疑问句的不拆；
+  // 3. 出现重复主业务标签（如两个“库存与入库”）的不拆。
+  if (!hasExplicitNumbering && !hasExplicitConnector) {
+    if (/(?:[陈王张李刘赵孙周吴郑冯黄杨朱胡林郭何高罗]老师|已经发你|\[玫瑰\]|\[握手\]|\[抱拳\]|哦[，,]?我看看)/.test(trimmed)) {
+      return [trimmed];
+    }
+    const questionCue = /[？?]|怎么|如何|哪里|哪儿|在哪|能否|能不能|可以吗|行不行|为什么|咋|支持吗|有没有/;
+    if (cleaned.some((seg, i) => segDomains[i].size === 0 || !questionCue.test(seg))) {
+      return [trimmed];
+    }
+    const primaryLabels = cleaned.map((seg) => primaryDomainLabel(seg));
+    if (new Set(primaryLabels).size < primaryLabels.length) {
+      return [trimmed];
+    }
+  } else {
+    // 即使带编号或跨题连接词，也要剔除未命中任何业务域且不是独立提问的碎片，避免产出“其他问题”桶
+    const filtered = cleaned.filter((seg, i) => {
+      if (segDomains[i].size > 0) return true;
+      return /[？?]|怎么|如何|哪里|哪儿|在哪|能否|能不能|可以吗|为什么|支持吗/.test(seg) && seg.length >= 8;
+    });
+    if (filtered.length < 2) return [trimmed];
+    if (!hasExplicitNumbering) {
+      const filteredLabels = filtered.map((seg) => primaryDomainLabel(seg));
+      if (filteredLabels.includes('其他问题') || new Set(filteredLabels).size < filteredLabels.length) {
+        return [trimmed];
+      }
+    }
+    return filtered.slice(0, 3);
+  }
+
+  // 检查是否至少有 2 个分段具备不同的核心业务域
   const distinctSignatures = new Set(
-    segDomains.map((set, idx) => (set.size > 0 ? [...set].sort().join('+') : `other-${idx}`)),
+    segDomains.map((set) => [...set].sort().join('+')).filter(Boolean),
   );
   if (distinctSignatures.size < 2) {
     return [trimmed];

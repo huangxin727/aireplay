@@ -17,13 +17,21 @@ export function sourceText(hit:KnowledgeHit) {
   return title && content.startsWith(title+'\n') ? content.slice(title.length).trim() : content;
 }
 
+function normalizeForQuoteMatch(text: string): string {
+  return text
+    .normalize('NFKC')
+    .replace(/[\s，,。\.、；;：:！!？?（）()【】\[\]「」『』“”"'`~～—\-]+/g, '');
+}
+
 export function reviewResponse(raw:string, sources:string[]): ReviewResult {
   try {
     const value=JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi,''));
     const index=value.source-1;
     const quote=typeof value.quote==='string'?value.quote.trim():'';
+    const normQuote = normalizeForQuoteMatch(quote);
     if (value.ok===true && Number.isInteger(value.source) && index>=0 && index<sources.length
-      && quote.length>=4 && sources[index].replace(/\s/g,'').includes(quote.replace(/\s/g,'')) && quote.replace(/\s/g,'').length>=4) {
+      && quote.length>=4 && normQuote.length>=4
+      && normalizeForQuoteMatch(sources[index]).includes(normQuote)) {
       return {ok:true,source:index};
     }
     if(value.ok===false)return {ok:false,reason:'资料不支持答案或适用条件不足'};
@@ -55,7 +63,14 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
   if (saleTrace && /批次信息|库存信息/.test(plain) && /补录|补扫|补充采集|补采/.test(plain) &&
       !/未售出|仅限在库|(?:不要|不能|不可).{0,15}(?:批次|库存)/.test(plain))
     return '不能用在库补录替代已售出药品的追溯核查';
-  if (saleTrace || traceCode.test(question + plain)) {
+  if (saleTrace || rules.includes('追溯排查') || traceCode.test(question + plain)) {
+    if (/绑定.{0,48}(?:就会|一定会|肯定会|即可|已成功).{0,8}(?:自动)?(?:同步|上传)/.test(plain) &&
+      !/开启|勾选|上传设置|上传选项|核对.*记录|查看.*记录/.test(plain))
+      return '绑定和采集不能单独证明自动上传，需核对设置与记录';
+    if ((/已(?:经)?收费|收费了|收完费/.test(question) || /已(?:经)?收费/.test(plain)) &&
+      /(?:未发药|没(?:有)?发药|未出库|没出库).{0,46}(?:直接|可以|就能).{0,35}(?:补录|扫码|补采|补扫|采集)/.test(plain) &&
+      !/仍是待收|尚未收费|未收费且/.test(plain))
+      return '已收费未发药不能推断仍可按待收费单补采';
     if (/(?:只是|仅是|只在|只需).{0,12}(?:账面|冲销|数据操作)|对患者.{0,8}(?:没有|没|无|不会有).{0,5}影响|退费.{0,14}(?:自动退药|药品也会跟着)|(?:不需要|不用)打扰患者/.test(plain))
       return '不能假设退费不产生影响或自动退药';
     if (/(?:可以|直接|就用|请用).{0,8}(?:同批|另一盒|剩下|其他药盒).{0,14}(?:代替|补扫|补录|补采)/.test(plain))
@@ -80,14 +95,21 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
   const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const stripNegatedAction = (text: string, action: string) =>
     text
-      .replace(new RegExp(`(?:不要|不要用|不应|不能|不可|不得|无法|切勿|请勿|无需|不用|并非|不是|禁止|不支持|不允许|避免)[^，。；！？\\n]{0,14}${escapeRe(action)}`, 'g'), '')
+      .replace(
+        new RegExp(
+          `(?:不要用|不要|不应|不可以|不能|不可|不得|无法|没法儿|没办法|没法|切勿|请勿|无需|不用|并非|不是|禁止|不支持|不允许|不提供|避免)[^，,。；;！？!\\n]{0,16}${escapeRe(action)}`,
+          'g',
+        ),
+        '',
+      )
+      .replace(new RegExp(`(?:没有|暂无)(?:办法|法|可|提供)?${escapeRe(action)}`, 'g'), '')
       .replace(new RegExp(`${escapeRe(action)}(?:不了|不行|不能|不可|无效|失败)`, 'g'), '');
 
   // 分层动作核对：仅对破坏性/资金/数据写操作保留严格正式资料字面依据校验；
   // 释放无害只读/基础排查建议词（如预览/右键/双击/重启/刷新），消除大量合理排查回复被字面误杀。
   for (const action of destructiveOrWriteActions) {
     if (!plain.includes(action)) continue;
-    for (const clause of plain.split(/[，。；！？\n]/)) {
+    for (const clause of plain.split(/[，,。；;！？!\n]/)) {
       if (!stripNegatedAction(clause, action).includes(action)) continue;
       const object = action==='删除' && /病历|就诊记录|接诊记录/.test(clause) ? /病历|就诊记录|接诊记录/ : undefined;
       const supported = docs.some(doc => doc.split(/[。；！？\n]/).some(line=>
@@ -98,10 +120,18 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
   for(const url of answer.match(/https?:\/\/[^\s，。；！？）】<>]+/gi)??[]) {
     if (!sources.some(s=>s.match(/https?:\/\/[^\s，。；！？）】<>]+/gi)?.includes(url))) return '链接未出现在正式资料中';
   }
+  const stripUiSuffix = (step: string): string => {
+    const stripped = step.replace(/(?:按钮|页面|菜单|选项|模块|入口|功能|界面)$/u, '');
+    return stripped.length >= 2 ? stripped : step;
+  };
   for(const [,label] of plain.matchAll(/[【「]([^】」]+)[】」]/g)) {
     if (/^(注意|温馨提示|提示|操作步骤|注意事项|操作路径|处理步骤|排查建议|结论|提醒)$/.test(label)) continue;
     for(const step of label.split(/→|>|-|\/|—/).filter(Boolean)){
-      if(!docs.some(s=>s.includes(step)))return '菜单或按钮缺少资料依据';
+      const core = stripUiSuffix(step);
+      const supported = docs.some(
+        (s) => s.includes(step) || s.includes(core) || (core === '库存管理' && s.includes('库存')),
+      );
+      if(!supported)return '菜单或按钮缺少资料依据';
     }
   }
   if (rules.includes('GSP验收') && /手机[^,。;]{0,14}(?:会自动|可以自动|也能|可自动|支持自动)(?:生成|产生)/.test(plain.replace(/不会自动|不能自动|不支持自动/g,''))) return '手机入库验收条件与资料矛盾';

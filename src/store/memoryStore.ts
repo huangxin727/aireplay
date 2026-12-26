@@ -1,3 +1,4 @@
+import { cleanTraceProgress, type TraceProgress } from '../domain/traceProgress.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sanitizeVisionText } from '../ai/vision.js';
@@ -241,6 +242,7 @@ function sanitizeVisualTrail(
 }
 
 export interface SessionDiagnosisState {
+  trace?: TraceProgress;
   startedAt?: number;
   /** 仅记录七鱼已确认发送的问题，按首次发送日期归属。 */
   outcome?: { date:string; sent:number; confirmed:boolean; lastClarified:boolean; answered:boolean };
@@ -298,6 +300,7 @@ export function mergeDiagnosis(
         ? undefined
         : sanitizeAskedSlots([...(prev?.askedSlots ?? []), ...patch.askedSlots]);
   const next: SessionDiagnosisState = { ...prev, ...patch, updatedAt: now };
+  if (next.trace) next.trace=cleanTraceProgress(next.trace);
   if (mergedAskedSlots?.length) next.askedSlots = mergedAskedSlots;
   else delete next.askedSlots;
   if (next.printerModel !== undefined) {
@@ -799,6 +802,7 @@ export class FileBackedSessionStore extends InMemorySessionStore {
         const safeMuteReason = sanitizeMuteReason(compact.muteReason);
         return {
           ...compact,
+          trace:cleanTraceProgress(compact.trace),
           docType: safeDocType,
           actionGoal: safeActionGoal,
           billStatus: safeBillStatus,

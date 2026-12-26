@@ -84,38 +84,38 @@ export function ambiguousOperation(text: string, page?: string) {
   if (split.test(action)) {
     if (prescription || printPreview) {
       return {action, printSplit:true, needsContext:false, question:prescription ? splitQuestion :
-        '老师您好，您是想分成几张纸打印，还是在同一张纸上把内容分开显示？'};
+        '您是想分成几张纸打印，还是在同一张纸上把内容分开显示呢？'};
     }
     if (known) {
-      return {action, needsContext:false, question:`老师您好，看您发的是【${known}】页面，请问您想把里面的哪一项内容分开呢？`};
+      return {action, needsContext:false, question:`看到您当前在【${known}】页面，您是想把里面的哪一项内容分开呢？`};
     }
-    return {action, needsContext:true, question:'老师您好，请问您具体想分开什么内容呢？方便说一下对应的页面或场景，也可以顺手发张截图给我看看~'};
+    return {action, needsContext:true, question:'请问您具体想分开什么内容呢？方便说一下对应的页面或场景~'};
   }
   if (/去掉|隐藏|移除|删/.test(action)) {
     if (prescription || printPreview) {
-      return {action, needsContext:false, question:'老师您好，您想让哪一项在打印时不显示？只改打印样式，还是还想修改原记录？'};
+      return {action, needsContext:false, question:'您想让哪一项在打印时不显示呀？只改打印样式，还是还想修改原记录？'};
     }
     if (known) {
-      return {action, needsContext:false, question:`老师您好，看您发的是【${known}】页面，请问您想去掉或删除里面的哪一项呢？`};
+      return {action, needsContext:false, question:`看到您当前在【${known}】页面，您是想去掉或删除里面的哪一项呢？`};
     }
-    return {action, needsContext:true, question:'老师您好，请问您具体想去掉或删除哪一项内容呢？方便说一下对应的页面或场景，也可以顺手发张截图给我看看~'};
+    return {action, needsContext:true, question:'请问您具体想去掉或删除哪一项内容呢？方便说一下对应的页面或场景~'};
   }
   if (action === '合并') {
     if (known) {
-      return {action, needsContext:false, question:`老师您好，看您发的是【${known}】页面，请问您想合并里面的哪两项内容呢？`};
+      return {action, needsContext:false, question:`看到您当前在【${known}】页面，您是想合并里面的哪两项内容呢？`};
     }
-    return {action, needsContext:true, question:'老师您好，请问您具体想合并哪两项内容呢？方便说一下对应的页面或场景，也可以顺手发张截图给我看看~'};
+    return {action, needsContext:true, question:'请问您具体想合并哪两项内容呢？方便说一下对应的页面或场景~'};
   }
   if (action === '取消') {
     if (known) {
-      return {action, needsContext:false, question:`老师您好，看您发的是【${known}】页面，请问您具体想取消里面的哪一项操作呢？`};
+      return {action, needsContext:false, question:`看到您当前在【${known}】页面，您是想取消里面的哪一项操作呢？`};
     }
-    return {action, needsContext:true, question:'老师您好，请问您具体想取消哪一项操作呢？方便说一下对应的页面或场景，也可以顺手发张截图给我看看~'};
+    return {action, needsContext:true, question:'请问您具体想取消哪一项操作呢？方便说一下对应的页面或场景~'};
   }
   if (known) {
-    return {action, needsContext:false, question:`老师您好，看您发的是【${known}】页面，请问您想调整哪一项内容，调整后希望是什么效果呢？`};
+    return {action, needsContext:false, question:`看到您当前在【${known}】页面，您是想调整哪一项内容，调整后希望是什么效果呢？`};
   }
-  return {action, needsContext:true, question:'老师您好，请问您具体想处理或调整哪一项内容、希望改完是什么效果呢？方便说一下对应的页面或场景，也可以顺手发张截图给我看看~'};
+  return {action, needsContext:true, question:'请问您具体想处理或调整哪一项内容、希望改完是什么效果呢？方便说一下对应的页面或场景~'};
 }
 
 export function focusedQuestion(

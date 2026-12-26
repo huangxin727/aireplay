@@ -36,6 +36,8 @@ export function classifyResolutionFeedback(text: string): ResolutionFeedbackKind
   const cleaned = (text ?? '').trim();
   if (!cleaned) return 'neutral';
   if (EXPLICIT_UNRESOLVED_RE.test(cleaned)) return 'explicit_unresolved';
+  // 有结果、有明确解决措辞且没有新问题。只找到入口或仅致谢不满足条件。
+  if (/^(?:有(?:这笔|这条)?(?:出库)?记录|看到(?:这笔)?出库明细了?|查到了)[，,。 ]*(?:数量)?(?:也|都)?(?:对上了|一致|相符)[，,。 ]*(?:已解决|解决了)[。！!，, ]*(?:谢谢)?[。！! ]*$/.test(cleaned)) return 'explicit_confirmed';
   if (EXPLICIT_CONFIRMED_RE.test(cleaned) || TOPIC_SWITCH_CONFIRMED_RE.test(cleaned)) {
     return 'explicit_confirmed';
   }

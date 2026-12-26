@@ -60,7 +60,7 @@ export function hasSlot(state: SessionDiagnosisState | undefined, slot: SlotKey)
     case 'module':
       return Boolean(state.module || lastVisual?.module);
     case 'page':
-      return Boolean(state.page || lastVisual?.page);
+      return Boolean(state.page || lastVisual?.page || lastVisual?.pageTitle);
     case 'docType':
       return Boolean(state.docType);
     case 'actionGoal':
@@ -82,7 +82,7 @@ export function hasSlot(state: SessionDiagnosisState | undefined, slot: SlotKey)
     case 'billStatus':
       return Boolean(state.billStatus);
     case 'errorText':
-      return Boolean(state.errorText || lastVisual?.errorText);
+      return Boolean(state.errorText || lastVisual?.errorText || lastVisual?.popupErrorText);
     case 'preview':
       return Boolean(state.preview);
     case 'printerModel':
@@ -92,7 +92,10 @@ export function hasSlot(state: SessionDiagnosisState | undefined, slot: SlotKey)
     case 'account':
       return Boolean(state.account);
     case 'screenshot':
-      return Boolean(lastVisual && (lastVisual.page || lastVisual.errorText || lastVisual.state));
+      return Boolean(
+        lastVisual &&
+          (lastVisual.page || lastVisual.pageTitle || lastVisual.errorText || lastVisual.popupErrorText || lastVisual.state),
+      );
     default:
       return false;
   }
@@ -134,6 +137,13 @@ export function isSearchPlanMissingSuppressed(
       hasAskedSlot(state, 'billStatus')
     );
   }
+  if (missing === 'action') {
+    return (
+      hasSlot(state, 'actionGoal') ||
+      hasAskedSlot(state, 'actionGoal') ||
+      Boolean(state.workflowId || state.goal || state.lastReply || state.visualTrail?.length)
+    );
+  }
   const slot = mapSearchPlanMissingToSlot(missing);
   if (!slot) return false;
   return hasSlot(state, slot) || hasAskedSlot(state, slot);
@@ -153,7 +163,7 @@ export function buildConfirmedAck(
   if (state.account && excludeSlot !== 'account') items.push(`${state.account}账号`);
   if (state.docType && excludeSlot !== 'docType') items.push(`打印${state.docType}`);
   if (state.printerModel && excludeSlot !== 'printerModel') items.push(`机型${state.printerModel}`);
-  const page = state.page ?? lastVisual?.page;
+  const page = state.page ?? lastVisual?.page ?? lastVisual?.pageTitle;
   if (page && excludeSlot !== 'page' && !state.orderOpened) items.push(`当前在【${page}】页面`);
   if (state.connectionType && excludeSlot !== 'connectionType') items.push(`${state.connectionType}连接`);
   if (state.orderStatus && excludeSlot !== 'orderStatus') items.push(`单据状态为${state.orderStatus}`);
@@ -161,17 +171,19 @@ export function buildConfirmedAck(
   if (state.preview && excludeSlot !== 'preview') items.push(`打印预览${state.preview}`);
 
   const picked = items.slice(0, 2);
-  return picked.length ? `收到您这边${picked.join('、')}` : undefined;
+  return picked.length ? `明白啦，您这边${picked.join('、')}` : undefined;
 }
 
 export function buildSlotSummary(state: SessionDiagnosisState | undefined): string {
   if (!state) return '';
   const lastVisual = state.visualTrail?.at(-1);
   const base = taskSummary(state);
+  const page = state.page || lastVisual?.page || lastVisual?.pageTitle;
+  const error = state.errorText || lastVisual?.popupErrorText || lastVisual?.errorText;
   const extras = [
     state.module ? `模块：${state.module}` : lastVisual?.module ? `模块：${lastVisual.module}` : '',
-    state.page ? `页面：${state.page}` : lastVisual?.page ? `页面：${lastVisual.page}` : '',
-    state.errorText ? `报错：${state.errorText}` : lastVisual?.errorText ? `报错：${lastVisual.errorText}` : '',
+    page ? `页面：${page}` : '',
+    error ? `报错：${error}` : '',
   ].filter(Boolean);
   return [base, ...extras].filter(Boolean).join('，');
 }
@@ -199,7 +211,7 @@ export function inferSlotsFromQuestion(question: string): SlotKey[] {
   if (/有线扫码枪还是无线扫码枪|蓝牙还是同一个网络/.test(question)) add('connectionType');
   if (/弹出什么提示|报错文字|有什么提示/.test(question)) add('errorText');
   if (/在哪个页面/.test(question)) add('page');
-  if (/具体想完成什么操作/.test(question)) add('actionGoal');
+  if (/具体想完成什么操作|比如新增录入/.test(question)) add('actionGoal');
   return slots;
 }
 
@@ -317,9 +329,39 @@ export function planNextQuestion(
   const clean = text.replace(/\s+/g, '');
   const isGsp = /验收记录|gsp/i.test(clean);
   const candidateSlots = candidateAsk ? inferSlotsFromQuestion(candidateAsk) : [];
+  const lastVisual = state?.visualTrail?.at(-1);
+  const hasRealError = Boolean(
+    (state?.errorText && !/^无报错/.test(state.errorText)) ||
+      lastVisual?.errorText ||
+      lastVisual?.popupErrorText,
+  );
+  const isFollowUpTurn = Boolean(state?.lastReply || state?.askedSlots?.length || state?.visualTrail?.length);
+
+  // 已有明确上文主题时，客户发“怎么弄呢/怎么操作呀”类短句，绝不落入泛化 actionGoal 反问
+  if (
+    candidateSlots.includes('actionGoal') &&
+    Boolean(state?.workflowId || state?.goal || state?.module || state?.page || state?.lastReply || state?.visualTrail?.length) &&
+    /^(?:那|这个|这|请问|老师)?(?:怎么|咋|如何)(?:弄|操作|办|处理|搞|设置|用)(?:呢|呀|啊|吗|嘛)?[？?。！!]*$/.test(clean)
+  ) {
+    return {
+      action: 'skip',
+      reason: '已有明确上文主题，抑制泛化 actionGoal 反问',
+      suppressedSlot: 'actionGoal',
+    };
+  }
 
   const matchedRule = slotRules.find((rule) => rule.matches(clean, state));
   if (matchedRule) {
+    // 视觉或文本已识别明确报错（如“没找到可用的打印机”）时，跳过机械单据类型/打印预览盘问，直接交回主流程按报错排障
+    if (matchedRule.sceneId === '打印异常排查' && hasRealError) {
+      return {
+        action: 'skip',
+        reason: '视觉或文本已识别明确打印报错，跳过机械单据/预览追问直接排障',
+        suppressedSlot: 'docType',
+        sceneId: matchedRule.sceneId,
+      };
+    }
+
     const anySlotAlreadyKnownOrAsked = matchedRule.requiredSlots.some(
       (s) => hasSlot(state, s) || hasAskedSlot(state, s),
     );
@@ -353,7 +395,7 @@ export function planNextQuestion(
     const body = matchedRule.prompts[nextSlot]?.(state) ?? GENERIC_SLOT_PROMPTS[nextSlot];
     if (body) {
       const ack = buildConfirmedAck(state, nextSlot);
-      const question = ack ? `老师您好，${ack}。${body}` : `老师您好，${body}`;
+      const question = ack ? `${ack}，${body}` : isFollowUpTurn ? body : `老师您好，${body}`;
       return { action: 'ask', question, slot: nextSlot, sceneId: matchedRule.sceneId, ackPrefix: ack };
     }
   }
@@ -376,7 +418,7 @@ export function planNextQuestion(
       const body = GENERIC_SLOT_PROMPTS[nextSlot];
       if (body) {
         const ack = buildConfirmedAck(state, nextSlot);
-        const question = ack ? `老师您好，${ack}。${body}` : `老师您好，${body}`;
+        const question = ack ? `${ack}，${body}` : isFollowUpTurn ? body : `老师您好，${body}`;
         return { action: 'ask', question, slot: nextSlot, ackPrefix: ack };
       }
     }

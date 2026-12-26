@@ -8,6 +8,7 @@ import Fastify from 'fastify';
 import {loadConfig} from '../src/config/env.js';
 import {checkAnswer} from '../src/ai/answerCheck.js';
 import {traceScreenStep,stockSupport} from '../src/ai/stockSupport.js';
+import {traceFacts, cleanTraceProgress, traceSummary} from '../src/domain/traceProgress.js';
 import {soldTraceQuery} from '../src/domain/traceability.js';
 import {KnowledgeBaseRetriever} from '../src/kb/retriever.js';
 import {InMemorySessionStore} from '../src/store/memoryStore.js';
@@ -697,6 +698,87 @@ test('已发药继续查变动记录，库存不足已核对规格和厂家则�
  await ask('stock','我输入药名能找到，但是提示库存不足');
  const blocked=await ask('stock','规格厂家都一致，还是不足');
  assert.equal(blocked.action,'handoff');assert.match(blocked.reason,/已核对规格和生产厂家一致/);
+});
+
+test('同样的退药进展不依赖上一次引导措辞，补扫成功后核对发药',async()=>{
+ const ask=serviceConversation();
+ for(const id of ['direct','detail']){
+  await ask(id,'我卖了一盒药，没扫追溯码，库存会少吗');
+  await ask(id,'那怎么补扫');
+  if(id==='detail')await ask(id,'怎么退费退药，我不会');
+  const ret=await ask(id,'已经退药了');
+  assert.match(ret.replyText,/尚未退费.*退费/);
+  assert.match((await ask(id,'已退费成功')).replyText,/重新收费.*追溯码/);
+  assert.match((await ask(id,'扫好了')).replyText,/核对.*发药状态/);
+  assert.match((await ask(id,'已完成发药')).replyText,/先不要再次收费或出库/);
+ }
+});
+
+test('含糊退回先问清，否定、假设和更正不能当作已完成',async()=>{
+ const ask=serviceConversation();
+ await ask('unclear','药已经卖出去了，漏扫追溯码怎么补扫');
+ assert.match((await ask('unclear','退了')).replyText,/退药、退费，还是两项/);
+ const sale={task:'sale'} as const;
+ for(const q of ['退了','退药退费了吗','退药退费了没','如果已经退药','已退费失败','怎么退费','已退费吗'])
+  assert.deepEqual(traceFacts(sale,q),sale,q);
+ const some=traceFacts(sale,'已退药还没退费');
+ assert.deepEqual(some,{...sale,returned:true,refunded:false});
+ const done=traceFacts(some,'两项都完成了');
+ assert.deepEqual(traceFacts({...done!,scanned:true},'更正，还没退费'),some);
+ assert.equal(traceFacts(done,'换一张单'),undefined);
+ assert.equal(traceFacts(done,'说错了，还没发药')?.task,'pending');
+ assert.equal(traceFacts(done,'另外问打印'),undefined);
+});
+
+test('客户确认才更新，切换发言人隔离原单进度及截图',async()=>{
+ const store=new InMemorySessionStore();
+ const bot=new ReplyOrchestrator({...serviceSetup(),store,
+  replyGenerator:{async generateReply(){return '[NEED_HANDOFF]'}},
+  visionAnalyzer:{async analyze(){throw Error('无需视觉')}}});
+ const userText='我卖了一盒药，没扫追溯码，怎么补扫';
+ const d=await bot.decide({sessionId:'s',uid:'unit',userText,deferState:true});
+ assert.equal(d.action,'reply');
+ assert.equal(store.getDiagnosisState('s')?.trace,undefined);
+ bot.recordExchange('s',userText,d.replyText,undefined,false,undefined,{speaker:'小张',workflowIds:d.workflowIds});
+ assert.equal(store.getDiagnosisState('s')?.trace?.task,'sale');
+ assert.equal(store.getDiagnosisState('s')?.trace?.returned,undefined);
+ bot.recordExchange('s','已经退药了','请核对退费',undefined,false,undefined,{speaker:'小张'});
+ assert.equal(store.getDiagnosisState('s')?.trace?.returned,true);
+ store.setRecentImages('s',['data:image/jpeg;base64,AAAA'],Date.now());
+ bot.recordExchange('s','下一步呢','请说明问题',undefined,false,undefined,{speaker:'小王'});
+ assert.equal(store.getDiagnosisState('s')?.trace,undefined);
+ assert.ok(!store.getRecentImages('s')?.length);
+});
+
+test('追溯进度只保存枚举与真假，原码和无关字段不能进入摘要',()=>{
+ const code='12345678901234567890';
+ const value=traceFacts({task:'sale'},'有原码'+code);
+ assert.equal(value?.original,true);
+ const extra={...value!,raw:code};
+ assert.deepEqual(cleanTraceProgress(extra),{task:'sale',original:true});
+ assert.ok(!traceSummary(extra).includes(code));
+});
+
+test('库存明确核对完成的同义回答结束，数量不符继续处理',async()=>{
+ const ask=serviceConversation();
+ for(const [id,last] of [['a','有记录，数量也对上了，解决了'],['b','有这笔记录，数量也对上了，解决了'],['c','有这笔记录，数量不对，还没解决']]){
+  await ask(id,'收费了库存没变');
+  await ask(id,'已发药');
+  assert.ok(!(await ask(id,'找到了')).resolved);
+  const d=await ask(id,last);
+  assert.equal(d.resolved===true,id!=='c');
+  assert.equal(d.action,id==='c'?'handoff':'silent');
+ }
+});
+
+test('退费资金影响和原包装无法核实留给人工，拦截绑定即上传与已收费直接补采',async()=>{
+ const ask=serviceConversation();
+ for(const q of ['会不会真的给患者退钱？','没有原码，联系不上患者','其实还没发药']){
+  await ask(q,'我卖了一盒药，没扫追溯码，怎么补扫');
+  assert.equal((await ask(q,q)).action,'handoff',q);
+ }
+ assert.ok(checkAnswer('绑定之后就会自动上传',[],['追溯排查'],'已经绑定了吗'));
+ assert.ok(checkAnswer('已收费未发药可以直接补扫',[],[],'追溯码已收费没发药'));
 });
 
 test('复诊、打印和医保追问按上一次的实际操作继续核对',async()=>{

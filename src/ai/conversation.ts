@@ -1,3 +1,4 @@
+import {traceTaskChanged,traceSummary} from '../domain/traceProgress.js';
 import {confirmsThenSwitches} from './resolutionFeedback.js';
 import {leavesPrompt,revisedOperation} from './targetedQuestions.js';
 import {taskTtlMs, type ChatMessage, type SessionDiagnosisState} from '../store/memoryStore.js';
@@ -26,7 +27,7 @@ export function correctedIntent(text: string) {
 export function startsNewTask(messages: ChatMessage[], current: string, now = Date.now()) {
   const staff = messages.at(-1);
   const previous = messages.at(-2);
-  if (switchesTask(current) || correctedIntent(current) || correctedOrder(current) || rejectsScreenshot(current)) return true;
+  if (traceTaskChanged(current) || switchesTask(current) || correctedIntent(current) || correctedOrder(current) || rejectsScreenshot(current)) return true;
   if (!staff) return false;
   if (now - staff.timestamp >= taskTtlMs || staff.timestamp > now) return true;
   if(staff.role==='assistant'&&leavesPrompt(staff.content,current))return true;
@@ -148,6 +149,7 @@ export function customerFacts(text: string): Partial<SessionDiagnosisState> {
 export function taskSummary(state?: SessionDiagnosisState) {
   if (!state) return '';
   return [
+    traceSummary(state.trace),
     state.goal && '目标关键词：'+state.goal,
     state.terminal && '终端：'+state.terminal,
     state.account && '自述账号：'+state.account,

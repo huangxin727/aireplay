@@ -1,3 +1,4 @@
+import { traceFacts, traceTaskChanged, type TraceProgress } from '../domain/traceProgress.js';
 import { missedCode as missed, soldMedicine } from '../domain/traceability.js';
 import type { VisionAnalysis } from './vision.js';
 import { isScreenGuide } from './stockScreenGuide.js';
@@ -207,6 +208,89 @@ export function declinedTraceHelp(prior: string, current: string) {
   );
 }
 
+// 进度只取自客户的确认。步骤变更与模型重写不会导致上一动作被当成已完成。
+export function traceContinuation(text: string, prior?: TraceProgress): SupportStep | undefined {
+  if (!prior || traceTaskChanged(text) || text.length > 120) return;
+  const t = text.trim().replace(/[，,。！!\s]/g, '');
+  if (
+    !t ||
+    /删除|删掉|换绑|处方|医保|监管|另外|顺便|发票|打印|盘点|报损|作废|远程|上传|登录|权限|投诉|部分|重复扣|点不动|失败|报错|不能保存/.test(
+      t,
+    )
+  )
+    return;
+  const guide = (reply: string) => explain('已售追溯补采', reply, '已售追溯补采');
+  if (prior.task === 'lookup' && /查|找|之前|上次|已采集/.test(t) && !/找不到|查不到|没有|没采/.test(t))
+    return explain(
+      batch,
+      '查已采集的码，先在【库存信息】打开药品，进【批次信息】，点对应批次的【追溯码】数量。请只查看记录，不用重新采集。现在看得到这一批的记录吗？',
+    );
+  if (prior.task === 'batch' && /采过|已经采|已扫|有记录|已经录/.test(t) && /再扫|重复|还要|还需要/.test(t))
+    return explain(
+      batch,
+      '已采过的同一盒不用再扫。请在【批次信息】核对该批次【追溯码】的记录，只补仍在库且确实缺少的码。',
+    );
+  if (prior.task !== 'sale') return;
+  if (/未发药|没(?:有)?发药|没(?:有)?出库|未出库/.test(t))
+    return {
+      reason: '客户更正了原单发药状态，请核实原单',
+      notice: '先不要退药或重新收费。请保留原单，我请同事确认未发药状态下的采集入口。',
+    };
+  if (/(?:另一|剩|其他|同批).{0,10}(?:代替|补扫|替代|扫)|代扫/.test(t)) return guide(prompts.traceSubstitute);
+  const next = traceFacts(prior, text);
+  if (next?.task !== 'sale') return;
+  if (
+    /联系不上|没找回来|没办法拿到|原码拿不到|无法取得原码/.test(t) ||
+    (prior.original === false &&
+      /^(?:没有|没有了|没留|没拍|找不到|没有照片|还是没有|拿不到|没有原码)(了)?$/.test(t))
+  )
+    return {
+      reason: '无法核对原包装码，请保留原单核实',
+      notice: '先保留原单，不要用其他药盒代扫或再出库。我请同事核对原单和采集记录。',
+    };
+  if (/原包装.{0,5}(?:找不到|没有了|不在|丢)|找不到原包装|没有原码|药盒不在/.test(t))
+    return guide(prompts.traceMissing);
+  if (/^(?:我|刚|刚刚|已|已经|都)*(?:退了|退好了|退完了|退成功了)(?:下一步呢|然后呢|怎么办)?[？?]?$/.test(t))
+    return guide('请看一下原单，您完成的是退药、退费，还是两项都完成了？先不要重复提交。');
+  const follow =
+    /^(?:然后呢|下一步呢?|接下来呢|怎么办|怎么弄|我不会|找到原单了|找到了|好了|都好了|两项都完成了|两个都退了|是的)[？?]?$/.test(
+      t,
+    );
+  if (
+    !follow &&
+    !/退药|退费|扫好了|补扫完|采集好了|重新收费|重新发药|已(?:经)?(?:完成)?发药|收费成功|收完费/.test(t)
+  )
+    return;
+  if (next.original === false)
+    return guide('请先确认能否取得已售原包装的追溯码或清晰照片。拿不到原码时请保留原单，先不要办理退药退费。');
+  if (/没反应|不成功|不能|不了|无法|灰色|异常|没完成|没有完成|没成功|未成功/.test(t)) return;
+  if (next.returned && next.refunded) {
+    if (next.issuedAgain)
+      return guide('请在原单核对本次发药数量和已采集的追溯码是否对应。都对上了吗？先不要再次收费或出库。');
+    if (next.chargedAgain)
+      return guide(
+        '已重新收费，先核对原单是否已采集对应的原包装码，并查看发药状态。已发药的不要再出库，原单现在显示已发药吗？',
+      );
+    if (next.scanned)
+      return guide(
+        '请核对原单的药品、数量和刚采集的原包装码。确认无误且尚未结算时完成收费，再核实发药状态，避免重复发药。',
+      );
+    return guide(prompts.traceRecharged);
+  }
+  if (next.returned)
+    return guide(
+      '您已退药。先确认有对应的原包装码，再在【收费】找到同一笔原单。核对退费状态和金额，尚未退费才点【退费】。确认成功后再点【重新收费】，不要重复退药。',
+    );
+  if (next.refunded)
+    return guide(
+      '原单已退费，请先确认这笔药的退药状态。退费不代表一定退药成功，先不要重新收费。原单是否也已退药？',
+    );
+  if (/^(?:扫好了|已经扫了|重新收费了|补扫完了)$/.test(t))
+    return guide('请先核对原单是否已完成退药和退费，以及本次采集是否对应原包装。暂时不要再次提交或出库。');
+  if (/^(?:我|已经|我已经)?(?:找到了|找到原单了|好了|保存好了|设置好了|弄完了)$/.test(t))
+    return guide('请核对原包装码和这笔单的退药、退费状态。已经办理了哪一步？');
+}
+
 // 正常扣库、在售前采集和已售后补采是三个不同的问题。只根据客户确认的状态推进。
 function saleTraceStep(t: string, step: Step | undefined, wasSold: boolean): SupportStep | undefined {
   const stockAnswer = step === 'traceStock' || step === 'traceMovement' || step === 'traceDisplayed';
@@ -262,13 +346,9 @@ function saleTraceStep(t: string, step: Step | undefined, wasSold: boolean): Sup
   if (/码上放心|平台|上传|同步|补传|凭证/.test(t)) return;
   if (stage && /已收费|收费了/.test(t) && /没发药|未发药|未出库|没出库/.test(t))
     return transfer('原单已收费但未发药，请核对采集入口与原单状态，不要重复收费');
-  if (
-    (step === 'traceRefundHelp' || step === 'traceOrder') &&
-    /^(?:已经|已)?退药了?(?:还没退费|然后呢|下一步呢)?[？?]?$/.test(t)
-  )
+  // 兼容升级前未保存结构化进度的会话。
+  if (afterSale && /^(?:已经|已)退药了?(?:还没退费|然后呢|下一步呢)?$/.test(t))
     return saleGuide('traceRefundNext');
-  if (step === 'traceRefundNext' && /^(?:已经|已)?退费(?:完成|成功|好了|了)[？?]?$/.test(t))
-    return saleGuide('traceRecharged');
   if (
     (inBatch || step === 'batch' || (explicit && /入库/.test(t))) &&
     !wasSold &&
@@ -451,8 +531,27 @@ export function stockSupport(
     return transfer('涉及已有关联或原单上的追溯码，请核对原单和药品档案，避免删除后重录');
   if (/医保|社保|两定/.test(t) && /追溯码/.test(t) && /上传|同步/.test(t))
     return transfer('需核实当地医保平台上传记录及回执');
+  if (
+    /没(?:有)?入库|尚未入库|还未入库/.test(t) &&
+    /采购入库单|草稿/.test(t) &&
+    /未保存|没(?:有)?保存|尚未保存/.test(t)
+  )
+    return explain(
+      '新到货入库',
+      '先在【采购入库】核对这笔单是否仍是草稿，暂时不要新建第二张入库单。原单还在列表里吗？',
+    );
   const step = stockStep(prior);
   const wasSold = soldMedicine(t);
+  if (
+    /追溯码/.test(t) &&
+    /已收费|收费了|已收款/.test(t) &&
+    /没(?:有)?发药|未发药|未出库|没(?:有)?出库/.test(t) &&
+    /扫|补采|补录/.test(t)
+  )
+    return {
+      reason: '已收费未发药的采集入口需要核实',
+      notice: '先保留原单，不要重复收费或退药。我请同事核实已收费未发药时能否补采。',
+    };
   const sale = saleTraceStep(t, step, wasSold);
   if (sale) return sale;
   if (
