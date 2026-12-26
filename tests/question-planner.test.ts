@@ -557,7 +557,9 @@ test('Item 2 契约：扩大解决确认语料、纯感谢静默防误转、换�
   // 1. 扩展的显式确认语料（含“找到了”“搞定了”“弄完了”“改好了”“打出来了”“成功了”）
   for (const phrase of ['搞定了', '弄完了谢谢', '改好了', '打出来了', '成功了', '找到了']) {
     const { bot } = makeBot();
-    bot.recordExchange('s-ok', '处方不显示医嘱怎么弄', '请在打印设置勾选医嘱并保存。');
+    if (phrase==='找到了') bot.recordExchange('s-ok','哪里能找打印设置','请到管理里找打印设置。');
+    else if (phrase==='改好了') bot.recordExchange('s-ok','怎么改名称','请核对名称后保存。');
+    else bot.recordExchange('s-ok', '处方不显示医嘱怎么弄', '请在打印设置勾选医嘱并保存。');
     const d = await bot.decide({ sessionId: 's-ok', uid: 'u', userText: phrase });
     assert.equal(d.action, 'silent', phrase);
     if (d.action === 'silent') {
@@ -580,12 +582,15 @@ test('Item 2 契约：扩大解决确认语料、纯感谢静默防误转、换�
 
   // 3. 追问态下发“好的谢谢”不应误判为已解决
   {
-    const { bot } = makeBot();
+    const { bot, store } = makeBot();
     bot.recordExchange('s-clarify', '打印机打不了', '请问打印的是处方还是收费单？', undefined, false, undefined, {
       clarification: true,
     });
     const d = await bot.decide({ sessionId: 's-clarify', uid: 'u', userText: '好的谢谢' });
-    assert.notEqual(d.action, 'silent');
+    assert.equal(d.action, 'silent');
+    assert.equal(d.resolved, false);
+    assert.equal(d.feedbackKind, 'thanks');
+    assert.equal(store.getClarificationCount('s-clarify'), 1);
   }
 
   // 4. 换题附带确认（“好了，另外问…” / “解决了，再问…”）携带 prevResolved: true 并继续处理新问题

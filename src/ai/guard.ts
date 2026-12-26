@@ -127,6 +127,14 @@ export function evaluateMessageGuard(
   }
 
   const compact = normalized.replace(/\s/g, '');
+  // 原单被删除后，收费与发药状态不确定，不能直接让客户重开处方。
+  if (/库存不足|缺货|没有库存/.test(compact) && /删掉了|删了|删除了|已删除|已经删除/.test(compact) &&
+      /新增处方|修改处方|重新开|再开处方|重开处方/.test(compact)) {
+    return {shouldHandoff:true,reason:'库存不足后已删除原记录，需先核实原处方、收费和发药状态，避免重复开单'};
+  }
+  if (/药监局|监管局|监管平台/.test(compact) && /追[溯索朔]码|码上放心/.test(compact) && /看不到|查不到|收不到|没有记录/.test(compact)) {
+    return {shouldHandoff:true,reason:'涉及监管端记录缺失，请核对上报平台、上传流水和接收回执'};
+  }
   const softwareUi = isSoftwarePrescriptionOrUsageUi(compact);
 
   if (

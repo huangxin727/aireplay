@@ -1,3 +1,6 @@
+import { stockScreenGuide, mobileExampleQuestion, mobileStockGuide, stockIntegrityRisk, stockVisualCheck } from './stockScreenGuide.js';
+import { stockEvidence } from './stockEvidence.js';
+import {declinedTraceHelp, traceScreenStep, stockSupport, editStatusQuestion, isStockPrompt, stockProgressQuestion, locateMovementQuestion, scannerConnectionQuestion} from './stockSupport.js';
 import {classifyResolutionFeedback,confirmsThenSwitches,questionAfterConfirmation} from './resolutionFeedback.js';
 import { businessContext, businessOptions, compatibleCase, supportedChoice } from '../domain/business.js';
 import {readRules,resolveRule} from '../learning/guideRules.js';
@@ -6,7 +9,7 @@ import type { KnowledgeBaseRetriever, KnowledgeHit } from '../kb/retriever.js';
 import { buildGreetingReply, isGreetingQuery, isVagueUserQuery } from '../kb/synonyms.js';
 import {workflowProgress} from './workflowProgress.js';
 import {matchFieldGuide,withFieldImages} from '../learning/fieldGuides.js';
-import {conversationRevision, correctedOrder, customerFacts, goalTerms, startsNewTask, switchesTask, taskSummary} from './conversation.js';
+import {correctedIntent, conversationRevision, correctedOrder, customerFacts, goalTerms, startsNewTask, switchesTask, taskSummary} from './conversation.js';
 import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQuestion.js';
 import { FOLLOW_UP_WINDOW_MS, InMemorySessionStore, mergeDiagnosis, sanitizeSpeaker, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
 import { buildContextualScreenshotFallback, interpretScreenshot, screenshotData } from './screenshot.js';
@@ -18,8 +21,8 @@ import { concernQuestion, confirmsStep, impactQuery, isOperationConcern, solutio
 import {checkOperationContext} from './clinicIntent.js';
 import {reviewKey} from '../kb/corrections.js';
 import {matchedManual,stepIndex} from '../kb/manual.js';
-import { checkAnswer, sourceText } from './answerCheck.js';
-import { type Workflow, expiryField, printerFault, printerFaultReply, printerHardware, confirmedStockQuestion, freshStock, stockReply, planWorkflow, workflowHit, resolveWorkflowGuideLink, stockEditGuide } from '../domain/workflows.js';
+import { checkAnswer, sourceText, requiresIndependentReview } from './answerCheck.js';
+import { getAllWorkflows, type Workflow, expiryField, printerFault, printerFaultReply, printerHardware, confirmedStockQuestion, freshStock, stockReply, planWorkflow, workflowHit, resolveWorkflowGuideLink, stockEditGuide } from '../domain/workflows.js';
 import {
   findWorkflowSpecs,
   formatWorkflowSpecContext,
@@ -43,10 +46,10 @@ import {
 import {briefProgress,type TaskBrief} from '../store/taskBrief.js';
 import {askedDetails,briefText,canResume,needsDifferentQuestion,nextProgressQuestion,observeProgress,requestedRepeat,stuckFollowUp,suggestedSteps} from './taskProgress.js';
 import { HANDOFF_MARKER, type ReplyGenerator } from './llm.js';
-import { runReadOnlyLookups, type ReadOnlyLookupTool } from './readOnlyTools.js';
+import { mentionsRegion, regionApplicable, runReadOnlyLookups, type ReadOnlyLookupTool } from './readOnlyTools.js';
 import { formatImageSummary, type VisionAnalysis, type VisionAnalyzer } from './vision.js';
 import {
-  hasSubmittedMaterials,
+  collectProgress,
   loadCollectHandoffFlows,
   matchCollectHandoffFlow,
   type CollectHandoffFlow,
@@ -80,35 +83,9 @@ function formatVisualEvidenceSummary(v: VisualEvidence): string {
     .join(' | ');
 }
 
-const SPEAKER_DOMAIN_KEYWORDS = [
-  '医保', '打印', '打印机', '入库', '库存', '盘点', '报损', '退费', '退药', '收费',
-  '挂号', '排班', '扫码枪', '码上放心', '药师帮', '发票', '模板', '病历', '处方',
-  '次卡', '账号', '权限', '密码', '导出', '报表',
-];
-
-function isDirectResponseToLastAssistant(
-  userText: string,
-  lastAssistantText: string | undefined,
-  previousUserText: string | undefined,
-): boolean {
-  if (!lastAssistantText) return false;
-  const clean = userText.trim();
-  if (!clean || clean.length > 32) return false;
-  if (/怎么|如何|在哪里|在哪儿|为啥|为什么|请问|能帮|想问|顺便|另外|换个/.test(clean)) {
-    return false;
-  }
-  const priorContext = `${previousUserText ?? ''} ${lastAssistantText}`;
-  for (const kw of SPEAKER_DOMAIN_KEYWORDS) {
-    if (clean.includes(kw) && !priorContext.includes(kw)) return false;
-  }
-  if (
-    /^(?:是|用的|我们用|电脑|手机|网页|有线|无线|蓝牙|已审核|未审核|已完成|已入库|管理员|店员|医生|已收费|未收费|已发药|未发药|已退药|能看到|看不到|没有|没看到|是的?|对|不是|A4|A5|小票|处方单|收费单)/i.test(
-      clean,
-    )
-  ) {
-    return true;
-  }
-  return /[？?吗呢]$/.test(lastAssistantText.trim()) && clean.length <= 16;
+// 即使短答形式像在回答上一问，也不能代其他成员确认单据、资料或操作状态。
+function changedSpeaker(previous: string | undefined, current: string | undefined, hasPrior: boolean) {
+  return hasPrior && previous !== current;
 }
 
 export interface HandoffTicket {
@@ -541,6 +518,7 @@ function canBenefitFromScreenshot(text: string): boolean {
  * 5. 若大模型主动输出 [NEED_HANDOFF] -> 标记人工接管并转人工
  */
 export class ReplyOrchestrator {
+  private readonly pendingImages = new WeakMap<VisionAnalysis, string[]>();
   private cachedCollectFlows?: CollectHandoffFlow[];
 
   constructor(private readonly deps: OrchestratorDeps) {}
@@ -571,19 +549,16 @@ export class ReplyOrchestrator {
     /** 内部复合问题拆解子调用标记，避免递归拆分 */
     subCall?: boolean;
   }): Promise<OrchestratorDecision> {
+    const corrected = correctedIntent(input.userText);
+    if (corrected && !evaluateMessageGuard(input.userText).shouldHandoff && !detectUserRejectsAi(input.userText)) {
+      input = {...input, userText:corrected, priorSolution:{steps:[],reopened:true}};
+    }
     const messages = this.deps.store.getHistory(input.sessionId);
     const saved = this.deps.store.getDiagnosisState?.(input.sessionId);
     const currentSpeaker = sanitizeSpeaker(input.speaker);
     const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
     const lastUserSpeaker = sanitizeSpeaker(lastUserMsg?.speaker);
-    const isDifferentSpeaker = Boolean(currentSpeaker && lastUserSpeaker && currentSpeaker !== lastUserSpeaker);
-    const speakerSwitched =
-      isDifferentSpeaker &&
-      !isDirectResponseToLastAssistant(
-        input.userText,
-        messages.at(-1)?.role === 'assistant' ? messages.at(-1)!.content : undefined,
-        lastUserMsg?.content,
-      );
+    const speakerSwitched = changedSpeaker(lastUserSpeaker, currentSpeaker, !!lastUserMsg);
     const revision =
       !speakerSwitched && !input.images?.length && !input.expectedImages
         ? conversationRevision(messages, saved, input.userText)
@@ -667,26 +642,18 @@ export class ReplyOrchestrator {
     const currentSpeaker = sanitizeSpeaker(input.speaker);
     const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
     const lastUserSpeaker = sanitizeSpeaker(lastUserMsg?.speaker);
-    const isDifferentSpeaker = Boolean(currentSpeaker && lastUserSpeaker && currentSpeaker !== lastUserSpeaker);
-    const speakerSwitched =
-      isDifferentSpeaker &&
-      !isDirectResponseToLastAssistant(
-        input.userText,
-        messages.at(-1)?.role === 'assistant' ? messages.at(-1)!.content : undefined,
-        lastUserMsg?.content,
-      );
+    const speakerSwitched = changedSpeaker(lastUserSpeaker, currentSpeaker, !!lastUserMsg);
     const revision=!speakerSwitched&&!input.priorSolution?.reopened&&!images?.length&&!input.expectedImages ? conversationRevision(messages,saved,input.userText) : undefined;
     const rawTopicReset = !!input.priorSolution?.reopened || !!revision || startsNewTask(messages, input.userText);
     const clearHistoryForTopicReset = rawTopicReset && !speakerSwitched;
     const topicReset = rawTopicReset || speakerSwitched;
     const history = clearHistoryForTopicReset
       ? []
-      : messages.map(({ role, content, timestamp, speaker }) => ({
-          role,
-          content,
-          timestamp,
-          ...(speaker ? { speaker } : {}),
-        }));
+      : messages.map(({ role, content, timestamp, speaker },i) => {
+          const owner = role==='user' ? speaker : messages[i-1]?.speaker;
+          return {role, timestamp, ...(speaker ? {speaker} : {}),
+            content: sanitizeSpeaker(owner)===currentSpeaker ? content : '（其他成员的独立问题已隔离）'};
+        });
     const lastCustomer = topicReset ? undefined : messages.at(-2);
     const previous = topicReset ? undefined : history.at(-2);
     const lastStaff = topicReset ? undefined : history.at(-1);
@@ -884,7 +851,8 @@ export class ReplyOrchestrator {
         ...(options?.silentHandoff ? { silentHandoff: true } : {}),
         ...(options?.sendHandoffReply ? { sendHandoffReply: true } : {}),
         ...(options?.muteDurationMs ? { muteDurationMs: options.muteDurationMs } : {}),
-        handoffSummary: buildHandoffSummary(reason, matchedHits, v),
+        handoffSummary: handoffTicket.collectedFacts?.some(f=>f.startsWith('前置收料流程')) ?
+          [reason,...handoffTicket.collectedFacts].join(' | ') : buildHandoffSummary(reason, matchedHits, v),
         handoffTicket,
         replyText: options?.silentHandoff ? '' : (options?.replyText ?? config.session.handoffReplyText),
         hits: matchedHits,
@@ -911,6 +879,11 @@ export class ReplyOrchestrator {
       });
     }
 
+    if (/(?:密码|验证码|远程码|设备代码|连接码|ToDesk|向日葵)[:：\s]*[a-zA-Z0-9-]{4,}/i.test(input.userText)) {
+      const reason='收到可能的访问凭据，请通过授权渠道核实远程协助需求';
+      return {...handoff(reason),handoffSummary:reason,handoffTicket:{category:'远程协助',reason,customerQuery:'敏感内容已隐藏'}};
+    }
+
     if (
       !topicReset &&
       !images?.length &&
@@ -919,17 +892,43 @@ export class ReplyOrchestrator {
       Date.now() - lastStaff.timestamp < FOLLOW_UP_WINDOW_MS
     ) {
       const trimmedInput = input.userText.trim();
-      const feedback = classifyResolutionFeedback(trimmedInput);
-      const explicitConfirmed = feedback==='explicit_confirmed' && !confirmsThenSwitches(trimmedInput);
-      const pureThanks = !followUp && feedback==='ack_thanks';
+      const stockConfirmed = isStockPrompt(lastStaff.content) &&
+        /^(?:有记录|看到出库明细了|查到了)[，,。 ]*(?:数量)?(?:也|都)?(?:对上了|一致|相符)[，,。 ]*(?:已解决|解决了)[。！!，, ]*(?:谢谢)?$/.test(trimmedInput);
+      const feedback = stockConfirmed ? 'explicit_confirmed' : classifyResolutionFeedback(trimmedInput);
+      const progressOnly = /^(?:我|已经|我已经|刚刚|现在)?(?:找到了|设置好了|保存好了|勾选好了|改好了)(?:[，,。！!\s]|谢谢|老师)*$|^弄完了$/.test(trimmedInput);
+      if (progressOnly && !prevDiagnosis?.collectHandoffId) {
+        const last = lastStaff.content;
+        const goal = prevDiagnosis?.goal ?? previous?.content ?? '';
+        const verify = stockProgressQuestion(last) ?? (/打印|医嘱/.test(goal+last) && /勾选|预览|保存/.test(last) ?
+          '请再看一下打印预览，之前缺少的内容现在能正常显示了吗？' :
+          /入库|效期/.test(goal) && /修改|铅笔/.test(last) && /找到了/.test(trimmedInput) ?
+            editStatusQuestion :
+          /变动记录/.test(last) && /找到了/.test(trimmedInput) ?
+            locateMovementQuestion :
+          /发货单/.test(last) && /找到了/.test(trimmedInput) ? '您是找到了导入入口，还是已经看到了这批药的发货单？' :
+          /批次信息/.test(last) && /追溯码/.test(last) ? '该批次的追溯码数量现在能和实际采集数量对上吗？' :
+          followUp && /入口|按钮|详情|发货单|发药记录|标识码/.test(last) ?
+            '现在页面上能看到哪些操作或提示？我根据您看到的内容接着指引。' : undefined);
+        if (verify && !pendingList.length) {
+          if (exhaustedClarifications || last===verify) return handoff('已找到入口，操作结果仍待核实');
+          recordClarifySlot();
+          return {action:'reply',source:'clarify',replyText:verify,hits:[],
+            workflowIds:prevDiagnosis?.workflowId?[prevDiagnosis.workflowId]:undefined};
+        }
+      }
+      const explicitConfirmed = !prevDiagnosis?.collectHandoffId && !pendingList.length && feedback==='explicit_confirmed' && !confirmsThenSwitches(trimmedInput);
+      const pureThanks = feedback==='ack_thanks';
+      if (!pendingList.length && !prevDiagnosis?.collectHandoffId && declinedTraceHelp(lastStaff.content, trimmedInput))
+        return {action:'silent',reason:'客户暂不需要继续引导，保留补录进度'};
       const checkingSelf =
+        (!pendingList.length && !prevDiagnosis?.collectHandoffId && /^(?:好[的哒嘞]?|收到|明白了)(?:[。！!~～\s]|👌|👍)*$/u.test(trimmedInput)) ||
         /^(?:我看看啊|我先看看|我看一下)(?:[，,。！!\s]|谢谢|好的)*$/.test(trimmedInput) ||
         /^(?:我(?:先)?(?:看看|看一下|看下|去看看|去看下|查一下|查下)|稍等(?:一下|会|哈)?|等一下)(?:.{0,12}(?:上面|单据|状态|页面|写了啥字?|写了什么|什么字|什么状态|怎么样|再说|哈|啊|哦))?[，,。！!\s]*$/.test(
           trimmedInput,
         );
       if (explicitConfirmed || pureThanks || checkingSelf) {
-        const resolved = explicitConfirmed || pureThanks;
-        if (resolved && !input.deferState) {
+        const resolved = explicitConfirmed || (pureThanks && !followUp);
+        if (explicitConfirmed && !input.deferState) {
           store.clearTask(sessionId);
         }
         return {
@@ -939,7 +938,7 @@ export class ReplyOrchestrator {
           reason: explicitConfirmed
             ? '客户已自行解决'
             : pureThanks
-              ? '客户致谢确认，结束本轮'
+              ? '客户致谢，保留进度等待续问'
               : '客户正在自行查看，等待补充',
         };
       }
@@ -977,7 +976,7 @@ export class ReplyOrchestrator {
       if (guard.shouldHandoff) {
         if (activeCollectFlow && /转人工|人工客服|找人工|真人客服/.test(guard.reason ?? '')) {
           if (!input.deferState) store.mergeDiagnosisState?.(sessionId, { collectHandoffId: undefined });
-          const missingText = activeCollectFlow.requiredMaterials.join('、');
+          const missingText = collectProgress(activeCollectFlow,'',false,prevDiagnosis?.collectedFields).missing.join('、');
           return handoff(`前置收料中止（${activeCollectFlow.title}），客户要求直接转人工，缺少资料：${missingText}`, [], undefined, {
             ticketOverride: {
               category: activeCollectFlow.title,
@@ -1028,142 +1027,59 @@ export class ReplyOrchestrator {
       };
     }
 
-    // 1.7 前置收料转人工两轮状态机（collect_then_handoff）：
-    // 位于反感退出、合规红线与「新群1」直发之后，通用视觉/RAG 之前，确保证件图片/文件/税号等资料秒收秒转。
-    if (!input.subCall && collectFlows.length > 0) {
-      const hasAnyImages = Boolean(images?.length || (input.expectedImages ?? 0) > 0);
-      const buildCollectImageSummary = () =>
-        hasAnyImages ? `客户已上传 ${images?.length || input.expectedImages || 1} 张资料图片` : undefined;
-      const clearCollectState = () => {
-        activeDiagnosis = { ...activeDiagnosis, collectHandoffId: undefined };
-        if (!input.deferState) {
-          store.mergeDiagnosisState?.(sessionId, { collectHandoffId: undefined });
-        }
-      };
-
-      // A. 续接态：上一轮已告知客户需提供的资料
-      if (activeCollectFlow) {
-        const compactTurn = input.userText.replace(/\s+/g, '');
-        const hasFileMarker = /\[客户发送了文件\]/.test(input.userText);
-        if (!hasAnyImages && !hasFileMarker && COLLECT_REFUSAL_RE.test(compactTurn)) {
-          clearCollectState();
-          const missingText = activeCollectFlow.requiredMaterials.join('、');
-          return handoff(`客户暂无法提供前置资料（${activeCollectFlow.title}），转人工协助处理`, [], undefined, {
-            ticketOverride: {
-              category: activeCollectFlow.title,
-              customerQuery: input.userText.replace(/\s+/g, ' ').trim().slice(0, 300),
-              collectedFacts: [
-                `前置收料流程: ${activeCollectFlow.title}`,
-                `缺少项: ${missingText}`,
-              ],
-              reason: `客户无法自行提供全部资料，缺少项：${missingText}`,
-            },
-          });
-        }
-
-        const submitted = hasSubmittedMaterials({
-          text: input.userText,
-          hasImages: hasAnyImages,
-          flow: activeCollectFlow,
-        });
-        if (submitted) {
-          clearCollectState();
-          const imgSummary = buildCollectImageSummary();
-          const factsList = [
-            `前置收料流程: ${activeCollectFlow.title}`,
-            `要求资料: ${activeCollectFlow.requiredMaterials.join('、')}`,
-            ...(imgSummary ? [imgSummary] : []),
-            ...(input.userText.trim() ? [`客户提交内容: ${input.userText.replace(/\s+/g, ' ').trim().slice(0, 180)}`] : []),
-          ];
-          return handoff('前置资料已收齐，转人工代办处理', [], undefined, {
-            sendHandoffReply: true,
-            replyText: activeCollectFlow.handoffConfirmReply,
-            ticketOverride: {
-              category: activeCollectFlow.title,
-              customerQuery: (input.userText || `[${activeCollectFlow.title}资料图片]`).replace(/\s+/g, ' ').trim().slice(0, 300),
-              collectedFacts: factsList,
-              ...(imgSummary ? { imageSummary: imgSummary } : {}),
-              reason: '前置资料已收齐，转人工代办处理',
-            },
-          });
-        }
-
-        if (isUnrelatedTopicDuringCollect(input.userText, activeCollectFlow, collectFlows)) {
-          // 客户已切换到完全无关的新业务问题：立即清除收料态并平滑落入正常排障流程
-          clearCollectState();
-          if (!input.deferState) store.resetClarificationCount?.(sessionId);
-        } else if (exhaustedClarifications) {
-          clearCollectState();
-          const missingText = activeCollectFlow.requiredMaterials.join('、');
-          return handoff(`多轮引导后仍未收到完整资料（${activeCollectFlow.title}），转人工协助`, [], undefined, {
-            ticketOverride: {
-              category: activeCollectFlow.title,
-              customerQuery: input.userText.replace(/\s+/g, ' ').trim().slice(0, 300),
-              collectedFacts: [
-                `前置收料流程: ${activeCollectFlow.title}`,
-                `待补齐项: ${missingText}`,
-              ],
-              reason: `多轮引导后仍缺少前置资料：${missingText}`,
-            },
-          });
-        } else {
-          if (!input.deferState) {
-            store.mergeDiagnosisState?.(sessionId, { collectHandoffId: activeCollectFlow.id });
-            store.incrementClarificationCount?.(sessionId);
-          }
-          return {
-            action: 'reply',
-            source: 'clarify',
-            replyText: activeCollectFlow.collectPrompt,
-            collectHandoffId: activeCollectFlow.id,
-            hits: [],
-          };
-        }
+    // 先识别换题，再逐项累计收料。附件只能证明已上传，不能证明内容完整。
+    if (!input.subCall && collectFlows.length) {
+      const switched = activeCollectFlow && isUnrelatedTopicDuringCollect(input.userText,activeCollectFlow,collectFlows);
+      if (switched && !input.deferState) {
+        store.mergeDiagnosisState?.(sessionId,{collectHandoffId:undefined});
+        store.resetClarificationCount?.(sessionId);
       }
-
-      // B. 触发态：当前未处于收料态（或刚退出旧收料态且命中了新的收料流程）
-      const matchedCollectFlow = !activeDiagnosis.collectHandoffId
-        ? matchCollectHandoffFlow(input.userText, collectFlows)
-        : null;
-      if (matchedCollectFlow) {
-        const submittedNow = hasSubmittedMaterials({
-          text: input.userText,
-          hasImages: hasAnyImages,
-          flow: matchedCollectFlow,
-        });
-        if (submittedNow) {
-          const imgSummary = buildCollectImageSummary();
-          const factsList = [
-            `前置收料流程: ${matchedCollectFlow.title}`,
-            `要求资料: ${matchedCollectFlow.requiredMaterials.join('、')}`,
-            ...(imgSummary ? [imgSummary] : []),
-            ...(input.userText.trim() ? [`客户首轮提交内容: ${input.userText.replace(/\s+/g, ' ').trim().slice(0, 180)}`] : []),
-          ];
-          return handoff('前置资料已收齐，转人工代办处理', [], undefined, {
-            sendHandoffReply: true,
-            replyText: matchedCollectFlow.handoffConfirmReply,
-            ticketOverride: {
-              category: matchedCollectFlow.title,
-              customerQuery: input.userText.replace(/\s+/g, ' ').trim().slice(0, 300),
-              collectedFacts: factsList,
-              ...(imgSummary ? { imageSummary: imgSummary } : {}),
-              reason: '前置资料已收齐，转人工代办处理',
+      const matched = matchCollectHandoffFlow(input.userText,collectFlows);
+      const flow = switched ? (matched?.id!==activeCollectFlow.id ? matched : null) : activeCollectFlow ?? matched;
+      if (flow) {
+        const continuing = flow===activeCollectFlow && !switched;
+        const count = Math.max(input.expectedImages ?? 0, images?.length ?? 0);
+        const data = collectProgress(flow,input.userText,count>0,continuing ? prevDiagnosis?.collectedFields : []);
+        const complete = data.missing.length===0 && !data.pending;
+        const refusal = continuing && COLLECT_REFUSAL_RE.test(input.userText);
+        const stuck = continuing && exhaustedClarifications && data.fields.length <= (prevDiagnosis?.collectedFields?.length ?? 0);
+        if (complete || data.pending || refusal || stuck) {
+          if (!input.deferState) store.mergeDiagnosisState?.(sessionId,{collectHandoffId:undefined});
+          const reason = complete ? '前置资料已收齐，转人工代办处理' :
+            data.pending ? '资料待核验，需人工确认附件内容及缺项' : '暂无法补齐资料，需人工协助';
+          return handoff(reason,[],undefined,{
+            sendHandoffReply: complete || data.pending,
+            replyText:complete ? flow.handoffConfirmReply : data.pending ?
+              '我会请同事核对已提交的资料，暂时不用重复发送。' : undefined,
+            ticketOverride:{
+              category:flow.title, customerQuery:flow.title, reason,
+              collectedFacts:[
+                '前置收料流程: '+flow.title,
+                ...(data.received.length ? ['已提供项: '+data.received.join('、')] : []),
+                ...(data.missing.length ? ['缺少项或待核验: '+data.missing.join('、')] : []),
+              ],
+              imageSummary:count ? '客户已上传 '+count+' 张资料图片，内容待核验' : undefined,
             },
           });
         }
         if (!input.deferState) {
-          store.mergeDiagnosisState?.(sessionId, { collectHandoffId: matchedCollectFlow.id });
+          store.mergeDiagnosisState?.(sessionId,{collectHandoffId:flow.id,collectedFields:data.fields});
+          store.incrementClarificationCount?.(sessionId);
         }
-        return {
-          action: 'reply',
-          source: 'clarify',
-          replyText: matchedCollectFlow.collectPrompt,
-          collectHandoffId: matchedCollectFlow.id,
-          hits: [],
-        };
+        const help = /抬头.{0,6}(?:怎么|如何|填什么)/.test(input.userText) ? '抬头填写开票单位的完整名称。' : '';
+        const prompt = data.fields.length || currentSpeaker || help || /身份证|银行卡|证件/.test(flow.collectPrompt) ?
+          '还需核对以下资料：'+data.missing.join('、')+'。' : flow.collectPrompt;
+        return {action:'reply',source:'clarify',collectHandoffId:flow.id,hits:[],
+          replyText:help+prompt+'\n请通过私密渠道提交，群里请勿发送证件、账号或联系方式。'};
       }
     }
 
+    if (/服务商(?:代码|识别码)/.test(userText) && !regionApplicable('重庆',userText)) {
+      if (followUp || mentionsRegion(input.userText) || /省|市|县/.test(input.userText))
+        return handoff('该地区的医保服务商参数尚未核实，需按当地配置确认');
+      recordClarifySlot();
+      return {action:'reply',source:'clarify',hits:[],replyText:'不同地区参数可能不同，请问诊所所在的省市是哪里？'};
+    }
     if (config.kb.enabled && config.kb.strictMode && !kbRetriever?.size) {
       return handoff('严格模式下知识库不可用或为空');
     }
@@ -1282,6 +1198,43 @@ export class ReplyOrchestrator {
       recordClarifySlot('operationImpact');
       return {action:'reply',source:'clarify',askedSlot:'operationImpact',hits:[],
         replyText:concernQuestion(input.userText, referencedSteps ? solution : undefined)};
+    }
+    const integrityRisk = stockIntegrityRisk(input.userText,previous?.content);
+    if (integrityRisk && !hasImages && !input.expectedImages)
+      return handoff(integrityRisk.reason,[],undefined,{replyText:integrityRisk.notice});
+    // 文本与结构化截图走同一套步骤。只给有正式依据的指引，保持人工纠正优先。
+    const supportDecision = (query:string, screenshot?:VisionAnalysis, screenOnly=false): OrchestratorDecision|undefined => {
+      if (!config.kb.enabled || !kbRetriever?.size || pendingList.length || input.subCall || revision ||
+          isOperationConcern(input.userText) || kbRetriever.correctionFor?.(input.userText) ||
+          (previous && lastStaff && kbRetriever.exchangeFor?.(reviewKey(input.userText,{previous:previous.content,prior:lastStaff.content,clarification:followUp})))) return;
+      const mobile = /手机|移动端|安卓|小程序/.test(screenshot?.terminal ?? prevDiagnosis?.terminal ?? '');
+      const step = (screenshot && !input.userText.trim() ? traceScreenStep(lastStaff?.content ?? '',screenshot) : undefined) ?? stockVisualCheck(input.userText,lastStaff?.content,screenshot) ??
+        mobileStockGuide(input.userText,lastStaff?.content,screenshot) ??
+        (mobile ? undefined : stockScreenGuide(input.userText,lastStaff?.content,screenshot) ??
+        (screenOnly ? undefined : stockSupport(query,prevDiagnosis,lastStaff?.content,previous?.content)));
+      if (step && 'reason' in step) return handoff(step.reason,[],screenshot,{replyText:step.notice});
+      if (step) {
+        const rule=getAllWorkflows().find(r=>r.id===step.id);
+        const hit=step.chapter ? stockEvidence(kbRetriever,step.chapter,config.kb.minScore)
+          : rule && workflowHit(kbRetriever,rule,config.kb.minScore);
+        if (!hit && step.chapter) return handoff('当前排查步骤缺少可核实的正式资料：'+step.chapter,[],screenshot);
+        const relatedRule = step.related && getAllWorkflows().find(r=>r.id===step.related);
+        const relatedHit = relatedRule && workflowHit(kbRetriever,relatedRule,config.kb.minScore);
+        const evidence = relatedHit && hit ? [hit,relatedHit] : hit ? [hit] : [];
+        if (hit && (!step.related || relatedHit) && !checkAnswer(step.text,evidence.map(sourceText),[step.id])) {
+          if (step.text===lastStaff?.content || (step.question && exhaustedClarifications && (!isStockPrompt(lastStaff?.content) || asked > MAX_CLARIFICATION_ROUNDS))) {
+            return handoff('已核对当前步骤，仍未解决，请接续排查：'+step.text,[hit],screenshot);
+          }
+          if (step.question) recordClarifySlot();
+          else if (!input.deferState) store.resetClarificationCount?.(sessionId);
+          return {action:'reply',source:step.question?'clarify':'kb_faq_direct',replyText:step.text,
+            workflowIds:[step.id],hits:evidence,vision:screenshot};
+        }
+      }
+    };
+    if (!hasImages && !input.expectedImages && (!prevDiagnosis?.visualTrail?.length || isStockPrompt(lastStaff?.content))) {
+      const result=supportDecision(input.userText);
+      if (result) return result;
     }
     if(brief && !hasImages && !input.expectedImages && !pendingList.length &&
        !isOperationConcern(input.userText) && (!prevDiagnosis?.module || prevDiagnosis.module===activeDiagnosis.module)){
@@ -1516,7 +1469,9 @@ export class ReplyOrchestrator {
         // 视觉模型异常时保守转人工，不盲目乱答
         return handoff(`截图视觉分析失败: ${err instanceof Error ? err.message : String(err)}`);
       }
-      if (vision.conflict || vision.stepTransition === 'unrelated') {
+      if (input.deferState) {
+        if (!vision.conflict && vision.stepTransition!=='unrelated') this.pendingImages.set(vision, images);
+      } else if (vision.conflict || vision.stepTransition === 'unrelated') {
         store.clearRecentImages?.(sessionId);
       } else {
         store.setRecentImages?.(sessionId, images);
@@ -1546,8 +1501,16 @@ export class ReplyOrchestrator {
         };
       }
 
+      if (/标识码已绑定|标识码已经绑定/.test(vision.popupErrorText || vision.errorText) &&
+          /追[朔溯索]码|扫码|换绑/.test(input.userText + (previous?.content ?? ''))) {
+        return handoff('标识码已有绑定，需核对药盒和已有档案，不能仅凭同名自动换绑',[],vision,
+          {replyText:'这个提示说明标识码已有绑定。先不要换绑，也不要按回车确认。请保留药盒，我请同事对照药品名称、厂家和规格核实已有档案。'});
+      }
+      if (integrityRisk) return handoff(integrityRisk.reason,[],vision,{replyText:integrityRisk.notice});
       if (vision.issueType === 'system_bug') {
         const detail = `【疑似系统Bug】模块:${vision.module}${vision.errorText ? ` | 报错:${vision.errorText}` : ''} | ${vision.summary}`;
+        if(vision.page==='采购入库'&&/没.*反应|点击不了|点不了|无响应/.test(input.userText))
+          return handoff(detail, [], vision,{replyText:'先不要反复点入库或关闭未保存的单据。我请同事核对按钮无响应的情况和这笔单据的实际状态，避免重复入库。'});
         return handoff(detail, [], vision);
       }
 
@@ -1567,11 +1530,37 @@ export class ReplyOrchestrator {
       visual = interpretScreenshot(userText, vision, images.length);
       if (visual.conflict && visual.question) {
         vision = {...vision,conflict:true};
+        if (/手机|APP/i.test(input.userText) && /码上放心/.test(input.userText) &&
+            /码上放心/.test(vision.summary) && /可见|显示.*入口|有.*入口/.test(vision.summary))
+          return clarifyImage(mobileExampleQuestion);
         return clarifyImage(visual.question);
       }
 
+      const traceAttachment = !input.userText.trim() && !!traceScreenStep(lastStaff?.content ?? '',vision);
+      if ((images.length===1 || traceAttachment) && !checkingEdit && !vision.conflict && vision.stepTransition!=='unrelated') {
+        const guide=supportDecision(input.userText,vision,true);
+        if(guide) return guide;
+      }
+      if (images.length===1 && vision.issueType==='user_operation' && !vision.conflict &&
+          vision.stepTransition!=='unrelated' && !checkingEdit && !/删除|退费|退药|报损|盘点|医保|权限|能否|影响/.test(input.userText)) {
+        const message = vision.popupErrorText || vision.errorText;
+        const salePage = vision.page==='零售收费' || vision.page==='收费单' || vision.page==='药房';
+        let query: string|undefined;
+        if (salePage && /库存不足/.test(message)) query='提示库存不足';
+        else if (salePage && /追溯码.{0,6}不存在/.test(message)) query='零售收费追溯码不存在';
+        else if (vision.page==='码上放心' && /发货单/.test(message) && /没有|找不到|查不到|未找到/.test(message))
+          query='码上放心发货单找不到';
+        if (query) {
+          const result=supportDecision(query,vision);
+          if (result) return result;
+        }
+      }
       // 采购入库列表页截图（仅有查看/打印、尚未进入详情页且无系统报错）：引导点进详情页核对，方便次轮跨图对比
-      const isOrderListPage =
+      const wantsEdit = checkingEdit || /修改|改错|编辑|录错|填错|怎么改|改不了/.test(userText) ||
+        (/^(?:点进|进入|打开|这|看|就是|没有|还是|$)/.test(input.userText.trim()) &&
+          /修改|编辑|改错|改不了/.test((previous?.content ?? '')+(lastStaff?.content ?? '')));
+      const isOrderListPage = wantsEdit &&
+        !/追溯码|码上放心|药师帮|发货单/.test(userText) &&
         vision.issueType === 'user_operation' && vision.page === '采购入库' &&
         /列表/.test(vision.state ?? '') &&
         !/详情/.test(vision.state ?? '') &&
@@ -1586,7 +1575,7 @@ export class ReplyOrchestrator {
       }
 
       // 跨轮采购入库单递进核对：从列表页进入详情页后已审核且可见按钮中确无「修改/编辑」，直接带演进摘要转人工核实权限
-      const isOrderDetailNoEdit =
+      const isOrderDetailNoEdit = wantsEdit &&
         vision.page === '采购入库' &&
         (prevVisual?.page === '采购入库' || /详情/.test(vision.state ?? '')) &&
         (vision.stepTransition === 'next_step' || /详情/.test(vision.state ?? '')) &&
@@ -1708,8 +1697,8 @@ export class ReplyOrchestrator {
       /\b\d{6,12}\b/.test(input.userText) ||
       /(?:todesk|向日葵|远程码|设备代码|连接码|密码)/i.test(input.userText) && (/\d{4,}/.test(input.userText) || hasImages);
     if (recentStaffReply && /远程码/.test(recentStaffReply)) {
-      if (hasRemoteCodePayload || hasImages || /发了|给你|连吧|可以连|远程|好了/i.test(input.userText)) {
-        return handoff('客户已提供远程信息，需同事远程协助处理码上放心 API 绑定', [], vision);
+      if (hasRemoteCodePayload || hasImages || /需要协助|需要帮助|^需要$|^可以$|发了|给你|连吧|可以连|远程|好了/i.test(input.userText)) {
+        return handoff('需要同事远程协助处理码上放心 API 绑定，请通过授权渠道确认', [], vision);
       }
     }
     if (
@@ -1729,7 +1718,7 @@ export class ReplyOrchestrator {
         hits: [],
         workflowIds: ['码上放心绑定核对'],
         replyText:
-          '没关系的老师~ 您把电脑的远程码发我一下（比如 ToDesk 或向日葵的设备代码和密码），这边马上安排同事帮您远程处理哦~',
+          '需要同事协助您核对绑定步骤吗？回复“需要协助”就可以，请勿在聊天里发送远程码、密码或验证码。',
       };
     }
     const short=input.userText.trim().replace(/[！!。？?]+$/,'');
@@ -1948,7 +1937,8 @@ export class ReplyOrchestrator {
     }
     // 只有刚刚明确追问扫码枪连接类型时，才把短句解释为设备类型。
     if (followUp && !vision && !guided && !workflow.question && config.kb.enabled && kbRetriever &&
-        /扫[描码]枪/.test(previous!.content) && /连|安装/.test(previous!.content) &&
+        /扫[描码]枪/.test(previous!.content) &&
+        (/连|安装/.test(previous!.content) || lastStaff?.content===scannerConnectionQuestion) &&
         !/打印|医保|无线|蓝牙|报错|退费|库存|收费/.test(previous!.content) &&
         /有线.{0,10}无线|无线.{0,10}有线/.test(history.at(-1)!.content) &&
         !/打印机/.test(history.at(-1)!.content) &&
@@ -2083,7 +2073,7 @@ export class ReplyOrchestrator {
       replyGenerator.routeKnowledgeCatalog &&
       searchQuery
     ) {
-      const catalogText = catalogKb.buildCatalogSummary(260);
+      const catalogText = catalogKb.buildCatalogSummary(260,searchQuery,initialHits);
       if (catalogText) {
         const routedIds = await replyGenerator
           .routeKnowledgeCatalog({
@@ -2219,6 +2209,7 @@ export class ReplyOrchestrator {
       }
       hits = [...merged.values()];
     }
+    hits = hits.filter(h=>regionApplicable(h.item.question ?? '',userText));
     const exactAnswers = new Set(hits.filter(h=>h.item.isFaq && exactQuestion(userText,h)).map(sourceText));
     if (exactAnswers.size>1) return handoff('同一问题存在多条不同的标准答案，需人工核对');
     if (!guided) {
@@ -2255,6 +2246,8 @@ export class ReplyOrchestrator {
     // 模型推荐也必须遵守所选章节的操作限制，但不能把推荐写成客户已确认的会话状态。
     const constraints=rankedBusiness?[rankedBusiness.rule]:workflow.rules;
     const businessIds=constraints.map(r=>r.id);
+    const reviewIds = prevDiagnosis?.workflowId==='已售追溯补采' && isStockPrompt(lastStaff?.content)
+      ? [...businessIds,prevDiagnosis.workflowId] : businessIds;
     const specLookupIds =
       businessIds.length > 0
         ? businessIds
@@ -2268,10 +2261,10 @@ export class ReplyOrchestrator {
       !fieldGuide && !vision && !hasImages && !complex && !queries.size &&
       topHit && topHit === originalTop && exactQuestion(userText,topHit) && exactAnswers.size===1 &&
       topHit.item.isFaq &&
-      topHit.item.answer &&
+      topHit.item.answer && !requiresIndependentReview(topHit.item.answer) &&
       topHit.score >= config.kb.directFaqThreshold
     ) {
-      const problem = checkAnswer(topHit.item.answer,[sourceText(topHit)],ruleIds);
+      const problem = checkAnswer(topHit.item.answer,[sourceText(topHit)],ruleIds,input.userText);
       if (problem) return reject(problem);
       if (!input.deferState) store.resetClarificationCount?.(sessionId);
       return {
@@ -2376,7 +2369,7 @@ export class ReplyOrchestrator {
         : kbRetriever.searchCases(searchQuery, config.kb.minScore,5);
       const example=cases.find(({item})=>compatibleCase(searchQuery,businessIds,
         item.question??'',item.content.match(/^适用条件 (.+)$/m)?.[1]??'') &&
-        !checkAnswer(item.content,sources,businessIds));
+        !checkAnswer(item.content,sources,businessIds,input.userText));
       if (example) {
         this.deps.onCaseIncluded?.(example.item.id);
         contextParts.push('【辅助排查案例】仅参考排查思路，不得当作当前客户事实。只使用上述正式资料支持且适用条件一致的步骤。冲突时忽略案例。\n'+example.item.content);
@@ -2446,7 +2439,7 @@ export class ReplyOrchestrator {
       );
     }
 
-    let problem = checkAnswer(replyText, sources, businessIds);
+    let problem = checkAnswer(replyText, sources, reviewIds, input.userText);
     // 若本地规则校验发现明确偏差（非空回复或内部标记泄露），给大模型 1 次定向纠偏机会，再重新校验
     if (
       problem &&
@@ -2479,12 +2472,17 @@ export class ReplyOrchestrator {
         }
         replyText = retried;
         inlineVerifiedSource = undefined; // 纠偏后文本已变，需重新核验
-        problem = checkAnswer(replyText, sources, businessIds);
+        problem = checkAnswer(replyText, sources, reviewIds, input.userText);
       } catch {
         // 纠偏请求异常时保持原校验结果并转人工
       }
     }
     if (problem) return reject(problem);
+    const highImpact = requiresIndependentReview(replyText);
+    if (highImpact && config.ai.mode==='llm') {
+      inlineVerifiedSource = undefined;
+      if (!replyGenerator.verifyReply || !hits.length) return reject('高影响操作缺少独立复核');
+    }
     let supportingIndex = inlineVerifiedSource ?? 0;
     if (config.ai.mode==='llm' && hits.length && inlineVerifiedSource === undefined && replyGenerator.verifyReply) {
       try {
@@ -2496,9 +2494,9 @@ export class ReplyOrchestrator {
         if (!review.ok) return reject(review.reason);
         if (!hits[review.source]) return reject('复核来源无效');
         supportingIndex=review.source;
-        if (sources.length === 1) {
-          const unsupported = checkAnswer(replyText,[sources[supportingIndex]],businessIds);
-          if (unsupported && workflow.rules.length<=1) return reject(unsupported);
+        if (sources.length === 1 || highImpact) {
+          const unsupported = checkAnswer(replyText,[sources[supportingIndex]],reviewIds,input.userText);
+          if (unsupported && (highImpact || workflow.rules.length<=1)) return reject(unsupported);
         }
       } catch {
         return reject('模型复核失败或超时');
@@ -2587,15 +2585,9 @@ export class ReplyOrchestrator {
     const cleanSpeaker = sanitizeSpeaker(meta?.speaker);
     const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
     const lastUserSpeaker = sanitizeSpeaker(lastUserMsg?.speaker);
-    const isDifferentSpeaker = Boolean(cleanSpeaker && lastUserSpeaker && cleanSpeaker !== lastUserSpeaker);
-    const speakerSwitched =
-      isDifferentSpeaker &&
-      !isDirectResponseToLastAssistant(
-        userText,
-        messages.at(-1)?.role === 'assistant' ? messages.at(-1)!.content : undefined,
-        lastUserMsg?.content,
-      );
-    const cachedTurnImages = hadImage ? store.getRecentImages?.(sessionId, now) : undefined;
+    const speakerSwitched = changedSpeaker(lastUserSpeaker, cleanSpeaker, !!lastUserMsg);
+    const cachedTurnImages = hadImage && vision ? this.pendingImages.get(vision) : undefined;
+    if (vision) this.pendingImages.delete(vision);
     const hasExplicitCollectMeta = Boolean(meta && 'collectHandoffId' in meta);
     const resolvedCollectHandoffId = hasExplicitCollectMeta
       ? (meta!.collectHandoffId || undefined)
@@ -2605,7 +2597,7 @@ export class ReplyOrchestrator {
     const brief=store.getTaskBrief?.(sessionId,now);
     const resume=!speakerSwitched&&!hadImage&&!vision&&canResume(brief,userText,now);
     const revision=!speakerSwitched&&!hadImage&&!vision ? conversationRevision(messages,before,userText,now) : undefined;
-    const current = revision ?? correctedOrder(userText) ?? userText;
+    const current = correctedIntent(userText) ?? revision ?? correctedOrder(userText) ?? userText;
     const patch = {...(hadImage ? {page:undefined,errorText:undefined} : {}), ...extractDiagnosisPatch(current,vision), ...orderReplyFacts(current,!speakerSwitched&&!hadImage&&!vision&&!revision&&before?.workflowId==='采购入库纠错'&&!startsNewTask(messages,userText,now)?messages.at(-1)?.content:undefined)};
     const shouldResetTask = Boolean(
       revision ||
@@ -2630,9 +2622,8 @@ export class ReplyOrchestrator {
           ? meta.recentImages
           : (screenshotUrls?.filter((u) => /^data:image\//i.test(u)) ?? []);
         const imagesToCache = explicitImages.length ? explicitImages : (cachedTurnImages ?? []);
-        if (imagesToCache.length) {
-          store.setRecentImages?.(sessionId, imagesToCache, now);
-        }
+        if (imagesToCache.length) store.setRecentImages?.(sessionId, imagesToCache, now);
+        else if (speakerSwitched || !vision) store.clearRecentImages?.(sessionId);
       }
     }
     if(resume&&brief&&!meta?.pendingTopics?.length)store.mergeDiagnosisState?.(sessionId,brief.facts,now);
@@ -2681,7 +2672,11 @@ export class ReplyOrchestrator {
     }
     // 复合问句只消费本轮主问题，客户只回答第一项时，可单独核对尚未回答的第二项。
     const askedSlot=meta?.askedSlot??(meta?.clarification || /[？?]|请问/.test(assistantText)?askedDetails(assistantText)[0]:undefined);
+    const collectFlow = resolvedCollectHandoffId && this.getCollectHandoffFlows().find(f=>f.id===resolvedCollectHandoffId);
+    const collectedFields = collectFlow ? collectProgress(collectFlow,userText,hadImage,
+      !speakerSwitched && before?.collectHandoffId===resolvedCollectHandoffId ? before?.collectedFields : []).fields : undefined;
     const committed=store.mergeDiagnosisState?.(sessionId, {
+      collectedFields,
       ...patch, progress, fromStaff:false,
       ...(askedSlot ? { askedSlots:[askedSlot] } : {}),
       ...(hasExplicitCollectMeta
@@ -2695,7 +2690,7 @@ export class ReplyOrchestrator {
       pendingTopics: nextPending,
       ...(nextTrail ? { visualTrail: nextTrail } : {}),
       ...(workflowId ? {workflowId} : {}),
-      ...(current.trim() ? {lastQuestion:current.trim().slice(0,120)} : {}),
+      ...(current.trim() ? {lastQuestion:collectFlow ? collectFlow.title : current.trim().slice(0,120)} : {}),
       lastReply:assistantText.trim().slice(0,240),
     },now);
     if(committed && !nextPending){
@@ -2709,7 +2704,7 @@ export class ReplyOrchestrator {
     if (meta?.clarification !== undefined || nextPending?.some((t) => t.status === 'clarifying')) {
       if (meta?.clarification || nextPending?.some((t) => t.status === 'clarifying')) {
         let priorClarifyTurns = 0;
-        if (!changed) {
+        if (!changed && !speakerSwitched && !shouldResetTask) {
           for (let i = messages.length - 1; i >= 0; i -= 1) {
             const msg = messages[i];
             if (msg.role === 'assistant') {
@@ -2732,7 +2727,7 @@ export class ReplyOrchestrator {
       sessionId,
       {
         role: 'user',
-        content: current,
+        content: collectFlow && collectedFields?.length ? '客户已补充办理资料（内容已隐藏）' : current,
         timestamp: now,
         screenshotUrls,
         hadImage,

@@ -239,11 +239,11 @@ test('AlertNotifier.notifyHandoffTicket 未配置或非法 URL 安全返回 fals
   const wecomBody = sentPayloads[1].body as { msgtype: string; markdown: { content: string } };
   assert.equal(wecomBody.msgtype, 'markdown');
   assert.match(wecomBody.markdown.content, /《AI客服预诊断交接单》/);
-  assert.match(wecomBody.markdown.content, /康宁诊所（sess-100）/);
+  assert.match(wecomBody.markdown.content, /sess-100/);
+  assert.doesNotMatch(wecomBody.markdown.content, /康宁诊所|医保结算报错 502/);
   assert.match(wecomBody.markdown.content, /医保与追溯码/);
   assert.match(wecomBody.markdown.content, /终端:电脑；模块:收费/);
-  assert.match(wecomBody.markdown.content, /弹窗提示医保接口超时/);
-  assert.match(wecomBody.markdown.content, /已核对电脑端收费页报错/);
+  assert.doesNotMatch(wecomBody.markdown.content, /弹窗提示医保接口超时|已核对电脑端收费页报错/);
 
   // 同一 sessionId 60 秒内去重，不重复推
   const dup = await notifier.notifyHandoffTicket(
@@ -533,6 +533,12 @@ test('sendHandoffMessage=false 时普通 handoff 静默不发话术，而 sendHa
   assert.deepEqual(timeline, ['reply', 'ticket', 'transfer']);
   assert.equal(pushedTickets.length, 2);
   assert.equal(pushedTickets[1].category, '申请开具发票');
+
+  timeline.length = 0;
+  activeSessionId = 'session-handoff-notice-failed';
+  Object.assign(rpa,{fillAndOptionallySend:async()=>{throw Error('发送失败')}});
+  await (rpa as any).processActiveSession({}, {}, {}, true);
+  assert.deepEqual(timeline,['ticket','transfer'],'提示语失败仍应转组');
 
   // 场景 3：即使 sendHandoffReply=true，只要 silentHandoff=true 仍绝对静默不发话术
   timeline.length = 0;

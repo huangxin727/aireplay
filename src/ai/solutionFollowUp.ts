@@ -19,6 +19,13 @@ export function solutionSteps(text: string): string[] {
 
 export function isOperationConcern(text: string) {
   const compact = text.replace(/\s/g, '');
+  // 漏扫对正常扣库的影响有明确业务规则。仍保留改码、退款和数据风险的核实流程。
+  if (/追[溯索朔]码/.test(compact) && /漏扫|漏采|忘.{0,3}(?:扫|采)|没(?:有)?(?:扫|采集)/.test(compact) &&
+      /影响.{0,4}库存|库存.{0,4}受影响/.test(compact) &&
+      !/退|改|删|撤销|重复|覆盖|清空|数据|丢|风险|权限|上传|同步|不敢/.test(compact)) return false;
+  // 问追溯码是否自动上报库存变动时，“变动”是记录名称，不是顾虑数据被改动。
+  if (/追[溯索朔]码/.test(compact) && /自动上传|自动同步/.test(compact) && /库存变动/.test(compact) &&
+      !/影响|清空|覆盖|丢失|删除|风险|不敢|误操作|重复/.test(compact)) return false;
   return !switchesTask(compact) && (
     /(?:影响|改动|覆盖|清掉|清空|删掉|丢失).{0,8}(?:数据|记录|库存|账目|单据)|(?:数据|记录|库存|账目|单据).{0,8}(?:受影响|丢失|没了|被删|被清|覆盖|变动)/.test(compact) ||
     /不敢(?:再)?(?:点|按|操作)|(?:这样|这么|再点|多点|重复点|点一次|点了).{0,8}(?:有影响|有问题|有风险|安全吗|有关系吗)/.test(compact)

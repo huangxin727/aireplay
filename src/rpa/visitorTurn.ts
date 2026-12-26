@@ -4,6 +4,8 @@ import type { SolutionHint } from '../ai/solutionFollowUp.js';
 
 export interface VisitorBubble {
   messageId?: string;
+  speaker?: string;
+  audioUrls?: string[];
   staffAnchor?: string;
   priorSolution?: SolutionHint;
   text: string;
@@ -25,7 +27,10 @@ export function visitorTurn(messages: VisitorBubble[]) {
   const latest = messages.at(-1);
   if (!latest) return { text: '', imageUrls: [], fingerprint: '' };
   const current = messages.filter(m => m.afterStaff);
-  const recent = current.length ? current : [latest];
+  const all = current.length ? current : [latest];
+  const speaker = latest.speaker?.trim();
+  const recent = all.filter(m=>m.speaker?.trim()===speaker);
+  const mixedSpeakers = recent.length !== all.length;
   const parts: string[] = [];
   for (const bubble of recent) {
     const text = bubble.text.trim();
@@ -38,9 +43,9 @@ export function visitorTurn(messages: VisitorBubble[]) {
   const imageUrls = recent.flatMap(m => m.imageUrls);
   const fingerprint = createHash('sha256').update(JSON.stringify([
     current.length > 0, latest.staffAnchor,
-    recent.map(m => [m.messageId, m.text, m.imageUrls.map(imageIdentity)]),
+    all.map(m => [m.messageId, m.speaker, m.text, m.imageUrls.map(imageIdentity), m.audioUrls?.map(imageIdentity)]),
   ])).digest('hex');
-  return { text, imageUrls, fingerprint };
+  return { text, imageUrls, fingerprint, speaker, mixedSpeakers };
 }
 
 export function computeEffectiveDebounceMs(
@@ -101,12 +106,12 @@ export class TurnDebounce {
 }
 
 export function resolveTurnImages(
-  turn: {text:string; imageUrls:string[]},
+  turn: {text:string; imageUrls:string[]; speaker?:string; mixedSpeakers?:boolean},
   previous: import('../store/memoryStore.js').ChatMessage | undefined,
   pending: boolean,
   now = Date.now(),
 ) {
-  if (turn.imageUrls.length || !pending || previous?.role!=='user' || now-previous.timestamp>=15*60_000
+  if (turn.mixedSpeakers || turn.speaker!==previous?.speaker || turn.imageUrls.length || !pending || previous?.role!=='user' || now-previous.timestamp>=15*60_000
     || switchesTask(turn.text) || correctedOrder(turn.text) || rejectsScreenshot(turn.text) || /已解决/.test(turn.text)) return turn.imageUrls;
   return previous.screenshotUrls ?? [];
 }

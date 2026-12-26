@@ -11,7 +11,7 @@ const CLINIC_DOMAINS: DomainTag[] = [
   { id: 'stock', label: '库存与入库', pattern: /入库|新到货|新货|库存|盘点|报损|药师帮|补货|效期|有效期|进价|建档/ },
   { id: 'print', label: '打印与小票', pattern: /打印|小票|处方单|纸张|驱动|蓝牙打印|模板/ },
   { id: 'medicare', label: '医保与追溯码', pattern: /医保|对码|追溯码|码上放心|国家医保|统筹/ },
-  { id: 'billing', label: '收费与退费', pattern: /收费|退费|退药|挂单|结账|结算|次卡|发票|收款/ },
+  { id: 'billing', label: '收费与退费', pattern: /收费|退费|退药|挂单|结账|结算|次卡|发票|开票|收款/ },
   { id: 'clinical', label: '问诊与处方', pattern: /问诊|接诊|病历|处方|发药|医嘱|挂号|排班|预约/ },
   { id: 'device', label: '扫码枪设备', pattern: /扫[描码]枪|扫码不出|条形码/ },
   { id: 'account', label: '账号与权限', pattern: /账号|密码|权限|登录|店员|管理员|微诊所/ },
@@ -141,6 +141,16 @@ export function splitMultiQuestions(text: string): string[] {
   }
 
   const hasExplicitConnector = /(?:另外(?:想?问|再问|还有)|顺便(?:想?问|帮我|查一下)|还有一个问题|再问一个)/.test(trimmed);
+  // 进货方式、库存现象与收费结果常分几个气泡发送。合在一起才能判断实际发生的环节。
+  if (!hasExplicitNumbering && !hasExplicitConnector && !/顺便|另外|再问|还有个|同时想|打印|退款|退费|退药|开票|医保|登录|安装|账号|挂号|药师帮|权限/.test(trimmed)) {
+    const compact = trimmed.replace(/\s/g,'');
+    const stockChain = /库存不足/.test(compact) && /发药记录|影响收费|发不了|发出去|发不出去|扫码发药|没有库存|显示是0|开不了/.test(compact)
+      || /库存.{0,5}(?:没减|没有扣|没扣|没变)/.test(compact) && /收费|发药|销售/.test(compact)
+      || /码上放心|马上放心|发货单/.test(compact) && /单据|导入|未验证|扫不|识别不到|上传|发货单|查不到|看不到/.test(compact)
+      || /追[溯索朔]码/.test(compact) && /未绑定|未关联|扫不|识别不|没有扫|没扫|录不|码.{0,3}错|自动上传|自动采集/.test(compact);
+    const separateDeviceQuestion=/扫码枪/.test(compact) && /买|安装|连接|连电脑/.test(compact);
+    if (!separateDeviceQuestion && stockChain && cleaned.every(s=>!/怎么|如何|哪里|能不能|请问/.test(s) || /发药|收费|开方|库存|入库|出库|追[溯索朔]码|扫|发货单|码上放心|绑定|上传|单据/.test(s) || /^(?:你看看)?怎么操作[？?]?$/.test(s))) return [trimmed];
+  }
   if (unionDomains.size <= 1 && !hasExplicitNumbering) {
     return [trimmed];
   }

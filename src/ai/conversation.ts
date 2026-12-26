@@ -17,10 +17,16 @@ export function correctedOrder(text: string) {
     return match[1].replace(/原单|原来的单子/, '采购入库单');
 }
 
+// 仅接受明确的“否定旧操作 + 指明新操作”，安全检查仍使用完整输入。
+export function correctedIntent(text: string) {
+  const m=text.trim().match(/^(?:我|我们)?(?:不是|并非|不需要|不想|不要|不用)(?:要|想)?[^，,。！？\n]{0,20}(?:删除|删掉|退费|退药|打印|盘点|入库|上传|绑定|解绑|医保|开票)[^，,。！？\n]{0,15}[，,。！\s]+(?:我|我们)?(?:而是|是要|是想|是|想要|想|要)(.{2,100})$/);
+  return m && /修改|更改|时间|接诊|打印|入库|库存|扫码|追溯|发货单|对码|绑定|退药|退费|收费|医保|开票/.test(m[1]) ? m[1] : undefined;
+}
+
 export function startsNewTask(messages: ChatMessage[], current: string, now = Date.now()) {
   const staff = messages.at(-1);
   const previous = messages.at(-2);
-  if (switchesTask(current) || correctedOrder(current) || rejectsScreenshot(current)) return true;
+  if (switchesTask(current) || correctedIntent(current) || correctedOrder(current) || rejectsScreenshot(current)) return true;
   if (!staff) return false;
   if (now - staff.timestamp >= taskTtlMs || staff.timestamp > now) return true;
   if(staff.role==='assistant'&&leavesPrompt(staff.content,current))return true;

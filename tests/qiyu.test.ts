@@ -140,6 +140,13 @@ test('Webhook matches official CLIENT_MESSAGE / STAFF_MESSAGE / echostr spec wit
     store,
   });
 
+  // 同一会话多人连发，挂起交给人工处理，不向任何一方发送拼接答案。
+  debouncer.enqueue({sessionId:'multi',uid:'a',text:'开票资料'});
+  debouncer.enqueue({sessionId:'multi',uid:'b',text:'库存不足'});
+  await new Promise(resolve=>setTimeout(resolve,60));
+  assert.equal(store.isHumanTakeover('multi'),true);
+  assert.equal(sent.length,0);
+
   // 1. Official echostr URL verification with real SHA1 signature
   const encrypted = encryptQiyuEchostrForTest('hello_qiyu_exact', secret, appKey);
   const time = '1700000000';

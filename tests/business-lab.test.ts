@@ -6,6 +6,9 @@ import os from 'node:os';
 import {createServer} from 'node:http';
 import Fastify from 'fastify';
 import {loadConfig} from '../src/config/env.js';
+import {checkAnswer} from '../src/ai/answerCheck.js';
+import {traceScreenStep,stockSupport} from '../src/ai/stockSupport.js';
+import {soldTraceQuery} from '../src/domain/traceability.js';
 import {KnowledgeBaseRetriever} from '../src/kb/retriever.js';
 import {InMemorySessionStore} from '../src/store/memoryStore.js';
 import {ReplyOrchestrator} from '../src/ai/orchestrator.js';
@@ -146,16 +149,23 @@ function serviceSetup(){
  const config=cfg();
  config.vision.enabled=true;
  const sources:Record<string,string>={
+  采购入库纠错:'进入采购入库，打开原采购入库单，点击修改，核对后保存。',
   重复入库退货:'重复入库时进入采购入库，打开单据，在右下角选择退货。',
   重新收费:'在收费页面的右下角点击重新收费即可。',
   收费与药房:'退费同时进行退药，也可在药房退药后返回收费页面点击退费，已执行项目先撤销执行。',
   收费扫码识别药品:'先核对追溯码标识码和条形码，也可以直接输入药品名称查找。',
+  药房分次发药:'药房支持分次发药，可以按单个药品核实。',
   收费后库存未变化:'先在药房查看发药记录，已经发药请到库存信息查看变动记录中的出入库明细。',
   处方医嘱打印:'在管理的打印设置，处方打印配置勾选医嘱后保存。',
   复诊未生成新记录:'右下角显示保存说明还在编辑历史处方，显示编辑时再点复诊。',
   医保对码入口:'按规格和两定核对医保码，点击名称输入框选择档案。',
   医保对码提醒:'先核对药品规格，再核对生产厂家。',
-  有库存提示库存不足:'请核对规格和生产厂家是否一致。',
+  有库存提示库存不足:'请在库存信息核对规格和生产厂家是否一致。',
+  入库追溯码:'在库存信息的批次信息中补充追溯码，切换在库或已销售出库，选择包装层级，回车后保存。标识码是前7位。',
+  零售扫码:'核对追溯码标识码，在零售收费时扫码。',
+  扫码提示不存在:'在库存信息打开库存详情检查追溯码标识码。',
+  码上放心发货单:'请向供应商确认是否上传了发货单。',
+  码上放心自动上传:'先完成入驻绑定，再在入库和销售时采集追溯码，自动同步上传。',
   补录历史处方:'接诊时间实时生成，无法修改，补录历史处方是不可以的。',
   零售选择接诊人:'零售收费时选择接诊人。',
   医疗收费票据打印:'使用专门的票据纸和针式打印机。',
@@ -165,7 +175,17 @@ function serviceSetup(){
   return {id,source:w.source??'光谱云诊标准常见回复库(图文版).docx > '+w.title,
     isFaq:!!w.source,question:w.title,answer,content:w.title+'\n'+answer};
  });
- return {config,kbRetriever:new KnowledgeBaseRetriever([doc,...items])};
+ const title='扫码枪连接后无法扫码或扫码不出数据，应如何排查？';
+ const scanner={id:'scanner',isFaq:false,question:title,source:'光谱云诊标准常见回复库(图文版).docx > '+title,
+   content:title+'\n打开记事本，扫描条形码，确认能否录入字符。不能则联系扫码枪商家。'};
+ const settings={id:'settings',isFaq:false,question:'出库设置',source:'光谱云诊系统操作手册.docx > 出库设置',
+   content:'出库设置\n管理→库存设置→出库设置，开出设置可允许开出并提示或不允许开出。收费页面查看批次。'};
+ const upload={id:'record',isFaq:true,question:'[追溯码] 变动记录查看',source:'七鱼官方常用语知识库.xlsx[七鱼官方常用语]',
+   answer:'商品盘存对应入库环节，商品销售对应销售环节。',content:'[追溯码] 变动记录查看\n商品盘存对应入库环节，商品销售对应销售环节。'};
+ const saleTitle='药品发货后如何补录追溯码';
+ const sale={id:'trace-sale',isFaq:false,question:saleTitle,source:'Playbook(医保追溯码) > '+saleTitle,
+  content:saleTitle+'\n在【药房】对该药品退药处理后，在【收费】找到原单点击【退费】，再点【重新收费】，点【追溯码】采集，完成发药操作。'};
+ return {config,kbRetriever:new KnowledgeBaseRetriever([doc,scanner,settings,upload,sale,...items])};
 }
 
 function serviceConversation(){
@@ -181,6 +201,232 @@ function serviceConversation(){
  };
 }
 
+test('漏扫后保留实际数量和原单语境，客户求助时解释流程，不能代办',async()=>{
+ const ask=serviceConversation();
+ const stock=await ask('help','我卖了12瓶，没扫追朔码，库存也减了12瓶');
+ assert.match(stock.replyText,/出库12瓶.*少12瓶/);
+ const next=await ask('help','还能再扫一次吗，帮我弄一下');
+ assert.match(next.replyText,/不能替您.*原药盒.*退药.*退费.*重新收费/);
+ assert.match((await ask('help','怎么退费退药，我不会')).replyText,/药房.*退药.*收费.*退费/);
+ assert.match((await ask('help','这样扫码收费就行了吗')).replyText,/重新收费.*追溯码.*发药出库/);
+ const nums=await ask('ambiguous','卖了2瓶和5盒，漏扫追溯码，库存会减少吗');
+ assert.doesNotMatch(nums.replyText,/比如|少2瓶|少5盒/);
+});
+
+test('复述补采顺序时提醒重新收费，能分步接续退药和退费',async()=>{
+ const ask=serviceConversation();
+ await ask('order','出库时追溯码漏扫了');
+ const d=await ask('order','在药房退药，再到收费退款，再扫码发药对吗？');
+ assert.match(d.replyText,/退药.*退费.*重新收费.*追溯码/);
+ assert.doesNotMatch(d.replyText,/手机端|电脑端/);
+ assert.match((await ask('order','已经退药了')).replyText,/原单.*退费/);
+ assert.match((await ask('order','已退费成功')).replyText,/重新收费.*追溯码.*发药出库/);
+});
+
+test('已售原药拿走后禁止同批代扫，原码无法核实再升级',async()=>{
+ const ask=serviceConversation();
+ await ask('pack','药已卖出，漏扫追溯码怎么办');
+ const gone=await ask('pack','患者都拿走了');
+ assert.match(gone.replyText,/不能.*同批.*原包装/);
+ const other=await ask('pack','可以用剩下那盒的码代替吗');
+ assert.match(other.replyText,/不能.*代替.*不要.*出库/);
+ const stop=await ask('pack','没有原码了，联系不上患者');
+ assert.equal(stop.action,'handoff');
+ assert.doesNotMatch(stop.replyText,/重新收费/);
+});
+
+test('入库漏扫时先回答能否补，再按客户理解程度分步引导',async()=>{
+ const ask=serviceConversation();
+ await ask('ib','我入库忘扫追溯码了');
+ assert.match((await ask('ib','不用退货直接补录可以吗')).replyText,/可以.*还在库.*不用退货/);
+ assert.match((await ask('ib','啥意思，不能补录吗')).replyText,/可以补.*先做一步/);
+ assert.match((await ask('ib','手动录入的')).replyText,/手动.*批次信息.*保存/);
+ const end=await ask('ib','不需要');
+ assert.equal(end.action,'silent');
+ assert.ok(!end.resolved);
+});
+
+test('库存追溯查询与补录分开，平台设置连续截图不当作发药凭证',async()=>{
+ const ask=serviceConversation();
+ await ask('lookup','忘记扫追溯码，已经收费了');
+ const result=await ask('lookup','以前的追溯码还能找到吗？');
+ assert.match(result.replyText,/采集过.*批次信息.*不能凭批次/);
+ const first=stockSupport('出库时忘了扫追溯码');
+ assert.ok(first && 'text' in first);
+ const v={page:'码上放心',terminal:'电脑',module:'医保与追溯码',issueType:'user_operation',summary:'设置',errorText:'',reason:''} as const;
+ const pic=traceScreenStep(first.text,v);
+ assert.ok(pic && 'text' in pic && pic.related==='收费后库存未变化');
+ assert.match(pic.text,/不能.*原单.*发药/);
+ const second=traceScreenStep(pic.text,v);
+ assert.ok(second && 'text' in second && second.text.includes('先不要改设置'));
+ assert.equal(traceScreenStep(first.text,{...v,conflict:true}),undefined);
+ assert.equal(traceScreenStep(first.text,{...v,errorText:'上传失败'}),undefined);
+});
+
+test('普通检索和混合检索都置顶已售补采手册，状态未确认不强推',async()=>{
+ const {kbRetriever}=serviceSetup();
+ const platform='入库没扫追溯码，马上放心就没有数据吗';
+ assert.equal(kbRetriever.search(platform,1)[0]?.item.id,'record');
+ assert.ok(checkAnswer('没扫就不会有对应数据',[],[],platform));
+ for(const q of ['现金卖了一盒没扫追朔码','药已经发药，漏采追溯码','没扫追溯码直接出库了']){
+   assert.equal(kbRetriever.search(q,1)[0]?.item.id,'trace-sale');
+   assert.equal((await kbRetriever.searchAsync(q,1))[0]?.item.id,'trace-sale');
+ }
+ for(const q of ['没有卖出去，入库忘了扫追溯码','已收费还没发药，漏扫追溯码','追溯码漏扫已售出能删除吗']){
+   assert.ok(!soldTraceQuery(q));
+ }
+ for(const answer of ['库存信息里手动补录','只是在系统里做账面冲销','直接用同批的码代替','退费后自动退药','请新建零售单']){
+   assert.ok(checkAnswer(answer,[],[],'药已经卖出去但没扫追朔码'),answer);
+ }
+});
+
+test('单位填不了先定位页面，问自动上传库存变动先确认平台',async()=>{
+ const ask=serviceConversation();
+ const first=await ask('unit','这个是库存不足？单位不能填写，提交不了');
+ assert.match(first.replyText,/采购入库.*档案.*收费/);
+ assert.doesNotMatch(first.replyText,/勾选|修改.*保存/);
+ assert.match((await ask('unit','采购入库')).replyText,/灰色.*下拉/);
+ assert.equal((await ask('unit','灰色不能点')).action,'handoff');
+ assert.match((await ask('auto','现在不需要手动上传追溯码是吗？它会自动上传？库存变动之类的？')).replyText,/码上放心.*医保/);
+});
+
+test('库存不足影响收费要看原单，找到入口之后继续核实，不套用调价或直接收费',async()=>{
+ const ask=serviceConversation();
+ const first=await ask('pay','可能库存不足发不了\n那会不会影响收费');
+ assert.equal(first.source,'clarify');
+ assert.match(first.replyText,/原单.*待收/);
+ assert.doesNotMatch(first.replyText,/改价|调价|继续收费|不影响收费/);
+ assert.match((await ask('pay','找到了')).replyText,/原收费单/);
+ assert.match((await ask('pay','待收')).replyText,/完整提示/);
+ assert.match((await ask('pay','只提示库存不足')).replyText,/规格.*厂家/);
+ assert.match((await ask('rule','为什么库存不足也让开方子')).replyText,/库存设置.*出库设置.*开出设置/);
+});
+test('库存扣减与追溯上传分别查证，平台记录不能当作发药明细',async()=>{
+ const ask=serviceConversation();
+ const answer=await ask('sale','我卖出去一盒药，忘记扫追溯码了，库存会少吗？');
+ assert.equal(answer.source,'kb_faq_direct');
+ assert.match(answer.replyText,/正常发药出库.*库存.*减少.*不影响正常出入库/);
+ assert.doesNotMatch(answer.replyText,/变动记录|退费|人工/);
+ const confirmed=await ask('sale','有这笔。');
+ assert.match(confirmed.replyText,/扣减库存.*退费.*退药.*重新收费.*追溯码.*发药出库/);
+ assert.doesNotMatch(confirmed.replyText,/已上传|交由售后/);
+ assert.match((await ask('upload','没有扫追溯码，码上放心平台没有数据吗')).replyText,/商品盘存.*商品销售/);
+ assert.match((await ask('upload','找到了')).replyText,/商品盘存.*商品销售/);
+ const end=await ask('upload','没有');
+ assert.equal(end.action,'handoff');
+ assert.match(end.reason,/平台回执/);
+ assert.doesNotMatch(end.reason,/已确认发药/);
+});
+test('已售漏扫按原单补采，已收费但发药状态不明时先核实',async()=>{
+ const ask=serviceConversation();
+ for(const [i,q] of ['没扫追溯码会影响库存吗','我刚才现金卖了一盒，没扫追朔码，现在看库存也减掉了一盒呢','10盒药品卖出去后，我没有扫追溯码，药房库里的药少了吗'].entries()){
+  assert.match((await ask('stock'+i,q)).replyText,/库存会按实际出库数量减少/);
+ }
+ assert.match((await ask('flow','漏扫追溯码，不会影响正常出入库吧？')).replyText,/不影响正常出入库.*入库后库存会增加/);
+ assert.match((await ask('combined','卖出一盒药漏扫追溯码，库存会少吗，怎么补？')).replyText,/库存.*减少.*退费.*退药.*重新收费/);
+ const anomaly=await ask('actual','已经发药，忘扫追溯码，库存没有减少');
+ assert.match(anomaly.replyText,/变动记录/);
+ assert.doesNotMatch(anomaly.replyText,/退费|重新收费/);
+ assert.match((await ask('stock0','那怎么补采？')).replyText,/原单.*退费.*退药.*重新收费/);
+ assert.match((await ask('stock0','已经退费退药了')).replyText,/重新收费.*采集.*收费.*发药出库/);
+ assert.equal((await ask('stock0','重新收费报错了')).action,'handoff');
+ assert.match((await ask('charged','我忘记扫追溯码，已经收费了，怎么办？')).replyText,/发药状态/);
+ assert.match((await ask('charged','已发药')).replyText,/原单.*退费.*退药.*重新收费/);
+ await ask('notyet','已收费没扫追溯码');
+ const unissued=await ask('notyet','还没发药');
+ assert.equal(unissued.action,'handoff');
+ assert.doesNotMatch(unissued.replyText,/重新收费/);
+});
+test('进货量和已采集数量分开核实，销售后改码转人工',async()=>{
+ const ask=serviceConversation();
+ const d=await ask('qty','进货量8盒，追溯码7个，在库2个，已销售出库5个');
+ assert.match(d.replyText,/在库.*已销售出库.*合计/);
+ assert.match((await ask('qty','不一致')).reason,/合计.*不符/);
+ assert.match((await ask('fix','药已经卖掉，当时没扫追溯码，怎么补录')).replyText,/退费.*退药.*重新收费.*追溯码.*发药出库/);
+ for(const [i,text] of ['已销售出库漏扫追溯码，能把码删掉吗','追溯码录错了，在另一种药上'].entries()){
+   const end=await ask('c'+i,text);
+   assert.equal(end.action,'handoff',text);
+   assert.doesNotMatch(end.replyText,/点击.*保存|点.*退药/);
+ }
+});
+test('分次发药按明细核对，扫码出库没有档案先核对标识码',async()=>{
+ const ask=serviceConversation();
+ const d=await ask('partial','库存不足的情况下，系统会把有库存的先发\n下面的发药记录里有');
+ assert.match(d.replyText,/分次发药.*发药记录/);
+ assert.match((await ask('partial','已发药')).replyText,/变动记录/);
+ const first=await ask('archive','通过码上放心入库的药品扫码出库没有药品的信息，库存里是在呢');
+ assert.match(first.replyText,/标识码.*前 7 位/);
+ assert.equal((await ask('archive','不一致')).action,'handoff');
+});
+
+test('追溯码无反应连续补充扫码设备后使用已核实的有线排查方法',async()=>{
+ const ask=serviceConversation();
+ for (const t of ['追溯码扫不上','出库','没反应','扫码枪']) {
+   assert.equal((await ask('wired',t)).source,'clarify');
+ }
+ assert.match((await ask('wired','有线')).replyText,/记事本.*录入字符/);
+});
+
+test('入库有效期错填先核实原单，审核后不指导改写',async()=>{
+ const ask=serviceConversation();
+ for(const id of ['locked','draft']) assert.match((await ask(id,'入库有效期填错了')).replyText,/审核.*出库/);
+ assert.equal((await ask('locked','已审核')).action,'handoff');
+ assert.match((await ask('draft','未审核，也没出库')).replyText,/采购入库单.*修改.*保存/);
+});
+
+test('发货单缺失时核对平台、上游上传和名称，避免误判绑定失败',async()=>{
+ const ask=serviceConversation();
+ assert.match((await ask('ship','发货单找不到')).replyText,/码上放心.*药师帮/);
+ assert.match((await ask('ship','码上放心')).replyText,/供应商.*上传/);
+ assert.match((await ask('ship','供应商已经上传了')).replyText,/供应商名称/);
+ const end=await ask('ship','一样');
+ assert.equal(end.action,'handoff');
+ assert.match(end.handoffSummary,/供应商已确认上传.*名称一致/);
+});
+test('库存不足截图接客户短答，不重复索图',async()=>{
+ const store=new InMemorySessionStore();
+ const bot=new ReplyOrchestrator({...serviceSetup(),store,
+  replyGenerator:{async generateReply(){throw Error('不需要生成模型')}},
+  visionAnalyzer:{async analyze(){return {page:'零售收费',terminal:'电脑',module:'收费',errorText:'库存不足',issueType:'user_operation',summary:'库存不足',reason:'页面提示'}}}});
+ const first=await bot.decide({sessionId:'s',uid:'u',userText:'怎么办',images:['data:image/png;base64,AAAA'],deferState:true});
+ assert.equal(first.action,'reply');
+ assert.match(first.replyText,/规格.*厂家/);
+ bot.recordExchange('s','怎么办',first.replyText,undefined,true,first.vision,{workflowIds:first.workflowIds,clarification:first.source==='clarify'});
+ const end=await bot.decide({sessionId:'s',uid:'u',userText:'厂家规格都一致',deferState:true});
+ assert.equal(end.action,'handoff');
+ assert.match(end.reason,/规格和生产厂家一致/);
+});
+test('追溯码未上传与扫码不存在分流，追问能接住短答',async()=>{
+ const ask=serviceConversation();
+ assert.match((await ask('sync','追溯码未上传')).replyText,/码上放心.*医保/);
+ assert.match((await ask('sync','码上放心')).replyText,/已绑定/);
+ assert.match((await ask('sync','已绑定')).replyText,/入库和销售/);
+ assert.match((await ask('sync','都采集了')).reason,/回执/);
+ assert.match((await ask('scan','追溯码扫不上')).replyText,/入库.*收费/);
+ assert.match((await ask('scan','出库')).replyText,/没反应.*提示/);
+ assert.match((await ask('scan','提示不存在')).replyText,/标识码.*前 7 位/);
+ assert.match((await ask('scan','一致')).reason,/核对.*一致/);
+});
+test('漏采先区分在库和已销售，在库给出批次入口，已售不指导重复发药',async()=>{
+ const ask=serviceConversation();
+ for(const id of ['sold','batch']) assert.match((await ask(id,'入库忘扫追溯码')).replyText,/在库.*出库/);
+ assert.match((await ask('sold','已售出')).replyText,/退费.*退药.*重新收费.*追溯码.*发药出库/);
+ assert.match((await ask('batch','还在库里')).replyText,/库存信息.*批次信息.*追溯码/);
+ assert.match((await ask('batch','还是不行')).reason,/批次/);
+ await ask('unsold','入库漏扫追溯码');
+ assert.match((await ask('unsold','还未售出')).replyText,/批次信息/);
+ assert.equal((await ask('mixed','追溯码漏扫了，部分已售出部分还在库')).action,'handoff');
+ assert.equal((await ask('deleted','药卖出去了追溯码没有扫码，怎么把追溯码删掉')).action,'handoff');
+});
+test('否定旧意图、跨地区医保参数及已核对的库存条件',async()=>{
+ const ask=serviceConversation();
+ assert.doesNotMatch((await ask('edit','我不是要删除病历，我是想修改接诊时间')).replyText,/想删除|删除的是/);
+ assert.equal((await ask('region','四川医保服务商代码填什么')).action,'handoff');
+ assert.match((await ask('unknown','怎么查医保服务商代码')).replyText,/省市/);
+ assert.equal((await ask('unknown','四川')).action,'handoff');
+ assert.match((await ask('stock-edit','有库存但是提示库存不足')).replyText,/规格.*厂家/);
+ assert.match((await ask('stock-edit','规格和厂家都一致')).reason,/核对.*厂家一致/);
+});
 test('信息不足时问业务分歧，不猜具体原因，也不默认索要截图',async()=>{
  const ask=serviceConversation();
  const prompts:[string,RegExp][]=[
@@ -439,6 +685,12 @@ test('已发药继续查变动记录，库存不足已核对规格和厂家则�
  assert.match(d.replyText,/发药记录/);assert.doesNotMatch(d.replyText,/扫码/);
  const next=await ask('s','药房显示已发药，下一步呢');
  assert.match(next.replyText,/库存信息.*变动记录/);assert.doesNotMatch(next.replyText,/是否.*发药/);
+ await ask('ok','收费后库存没变');
+ await ask('ok','已发药');
+ assert.match((await ask('ok','找到了')).replyText,/入口.*明细/);
+ const closed=await ask('ok','有记录，数量也对上了，解决了。');
+ assert.equal(closed.action,'silent');
+ assert.equal(closed.resolved,true);
  const end=await ask('s','变动记录里也没有');
  assert.equal(end.action,'handoff');assert.match(end.reason,/变动记录/);
  await ask('stock','库存有药收费选不到');

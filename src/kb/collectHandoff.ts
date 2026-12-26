@@ -178,46 +178,45 @@ export function matchCollectHandoffFlow(text: string, flows: CollectHandoffFlow[
 
 const FILE_PLACEHOLDER_RE = /\[客户发送了文件\]|\[客户发送了图片|\[发送了文件\]/;
 const PHONE_RE = /(?<!\d)1[3-9]\d(?:[\s-]?\d{4}){2}(?!\d)/;
-const TAX_ID_RE = /(?<![a-z0-9])(?:9[123]\d{15,16}[0-9a-z]|\d{15,20})(?![a-z0-9])/i;
-const ID_CARD_RE = /(?<!\d)[1-9]\d{5}(?:(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dxX])(?!\d)/;
-const BANK_OR_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?:开户行|银行账号|账号)[：:\s]*\S{4,}/;
-const SUBMIT_PHRASE_RE =
-  /发过去了|发给您了|发给你了|已经?发了?|发好了|这是资料|资料如下|信息如下|开票信息[：:\s]|麻烦提交|帮我开一下|请查收|附件已发|表格发了|文件发了|这是表格|发过来了|发完了/;
+// 仅保存匹配到的字段名，凭据值及原件留在七鱼。附件内容一律待人工核验。
+export function collectProgress(flow: CollectHandoffFlow, input: string, hasImage: boolean, previous: string[] = []) {
+  const text = input.normalize('NFKC').trim();
+  const attachment = hasImage || FILE_PLACEHOLDER_RE.test(text);
+  const fields = new Set(previous);
+  const labelled = (field: RegExp) => {
+    const value=text.match(field)?.[1]?.trim();
+    return value && !/怎么|如何|哪个|什么|哪里|需要|没有|不知道|[?吗呢]|^(?:是|填|写|发|要|找)/.test(value);
+  };
+  if (attachment) fields.add('attachment');
+  if (PHONE_RE.test(text) && !/(?:错了|不是这个|别用)/.test(text)) fields.add('mobile');
+  if (/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(text)) fields.add('email');
+  if (labelled(/(?:抬头|公司名称|诊所名称|单位名称|名称)[:\s]*(?:是|为)?([^,;。\n]{2,60})/))
+    fields.add('title');
+  if (/(?:税号|纳税人识别号|信用代码)[:\s]*(?:是|为)?[A-Z0-9]{15,20}(?![A-Z0-9])/i.test(text)) fields.add('tax');
+  if (labelled(/(?:注册地址|地址)[:\s]*([^,;。\n]{4,80})/)) fields.add('address');
+  if (/(?:地址电话|单位电话|联系电话|电话|座机)[:\s]*[\d-]{7,16}/.test(text)) fields.add('phone');
+  if (labelled(/开户行[:\s]*([^,;。\n]{3,60})/)) fields.add('bank');
+  if (/(?:银行账号|账号|卡号)[:\s]*\d{8,24}(?!\d)/.test(text)) fields.add('account');
+  if (attachment && /营业执照|许可证|备案证|证件/.test(text)) fields.add('certificate');
+  const confirmed = (label: string) => {
+    if (/开户行|银行账号/.test(label)) return fields.has('bank') && fields.has('account');
+    if (/地址/.test(label)) return fields.has('address') && fields.has('phone');
+    if (/税号|识别号/.test(label)) return fields.has('tax');
+    if (/公司|诊所名称|抬头/.test(label)) return fields.has('title');
+    if (/邮箱/.test(label)) return fields.has('email') || (/手机/.test(label) && fields.has('mobile'));
+    if (/手机/.test(label)) return fields.has('mobile');
+    if (/证件|许可证|备案证/.test(label)) return fields.has('certificate');
+    return false;
+  };
+  return {
+    fields:[...fields],
+    received:flow.requiredMaterials.filter(confirmed),
+    missing:flow.requiredMaterials.filter(m=>!confirmed(m)),
+    pending:fields.has('attachment') || /(?:资料|文件|表格|附件)(?:已经|已)?发(?:了|完|过去)|请查收|已发齐|发完了/.test(text),
+  };
+}
 
-/**
- * 判断客户当前轮次是否已提交办理所需资料。
- */
-export function hasSubmittedMaterials(params: {
-  text: string;
-  hasImages?: boolean;
-  flow: CollectHandoffFlow;
-}): boolean {
-  if (params.hasImages === true) return true;
-
-  const raw = (params.text ?? '').normalize('NFKC').trim();
-  if (!raw) return false;
-  const lower = raw.toLowerCase();
-
-  if (FILE_PLACEHOLDER_RE.test(raw)) return true;
-  if (PHONE_RE.test(raw)) return true;
-  if (ID_CARD_RE.test(raw)) return true;
-  if (TAX_ID_RE.test(raw)) return true;
-  if (BANK_OR_EMAIL_RE.test(raw)) return true;
-  if (SUBMIT_PHRASE_RE.test(raw)) return true;
-
-  if (Array.isArray(params.flow?.materialSignals) && params.flow.materialSignals.length > 0) {
-    // 命中专属资料信号词时，避免把首轮纯提问“开发票需要开票信息吗”误判为已提交：
-    // 若同时带有冒号/换行/实体长度信息，或非纯疑问句，即视为已提交资料
-    const hitSignal = params.flow.materialSignals.some((sig) => {
-      const s = sig.trim().toLowerCase();
-      return Boolean(s) && lower.includes(s);
-    });
-    if (hitSignal) {
-      const isPureAsk =
-        /[?？吗呢]$/.test(raw) && !/[:：\n\d]/.test(raw) && raw.length <= 24;
-      if (!isPureAsk) return true;
-    }
-  }
-
-  return false;
+export function hasSubmittedMaterials(params:{text:string;hasImages?:boolean;flow:CollectHandoffFlow}) {
+  const result=collectProgress(params.flow,params.text,Boolean(params.hasImages));
+  return !result.pending && !result.missing.length;
 }

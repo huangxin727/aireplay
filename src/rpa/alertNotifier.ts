@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+import {redactSensitiveText} from '../learning/handoffLearner.js';
 export type AlertSeverity = 'warn' | 'error' | 'info';
 
 export interface AlertEvent {
@@ -92,29 +94,33 @@ function buildWebhookPayload(url: string, event: AlertEvent): Record<string, unk
   };
 }
 
+function privateTicket(ticket:HandoffTicketInput):HandoffTicketInput {
+  const clean=(value:string)=>redactSensitiveText(value).replace(/[\r\n<>]/g,' ').slice(0,180);
+  const material=ticket.collectedFacts?.some(f=>f.startsWith('前置收料流程'));
+  return {
+    sessionId:/^[a-z0-9_-]{1,64}$/i.test(ticket.sessionId) && !/(?:^|\D)1[3-9]\d{9}(?!\d)/.test(ticket.sessionId)
+      ? ticket.sessionId : 'ref-'+createHash('sha256').update(ticket.sessionId).digest('hex').slice(0,12),
+    category:ticket.category && clean(ticket.category),
+    reason:material ? clean(ticket.reason) : '请在授权工作台查看问题及排查记录',
+    customerQuery:'原始对话仅在工作台可见',
+    collectedFacts:ticket.collectedFacts?.filter(f=>/^(?:前置收料流程|已提供项|缺少项或待核验|缺少项|终端|模块|流程)[:：]/.test(f)).map(clean),
+  };
+}
+
 export function formatHandoffTicketMarkdown(ticket: HandoffTicketInput, now = Date.now()): string {
+  ticket=privateTicket(ticket);
   const timeStr = new Date(now).toLocaleString('zh-CN', { hour12: false });
-  const visitorLabel = ticket.visitorName?.trim()
-    ? `${ticket.visitorName.trim()}（${ticket.sessionId}）`
-    : ticket.sessionId;
   const lines = [
     '### 📋 《AI客服预诊断交接单》',
-    `- **客户/会话**：${visitorLabel}`,
+    `- **客户/会话**：${ticket.sessionId}`,
   ];
   if (ticket.category?.trim()) {
     lines.push(`- **业务分类**：${ticket.category.trim()}`);
   }
   lines.push(`- **转人工原因**：${ticket.reason.trim() || '需人工介入核实'}`);
-  lines.push(`- **客户原问**：${ticket.customerQuery.trim() || '（无文字内容）'}`);
   const facts = (ticket.collectedFacts ?? []).map((f) => f.trim()).filter(Boolean);
   if (facts.length > 0) {
     lines.push(`- **已收集事实**：${facts.join('；')}`);
-  }
-  if (ticket.imageSummary?.trim()) {
-    lines.push(`- **截图预诊断**：${ticket.imageSummary.trim()}`);
-  }
-  if (ticket.handoffSummary?.trim()) {
-    lines.push(`- **AI预诊断摘要**：${ticket.handoffSummary.trim()}`);
   }
   lines.push(`- **触发时间**：${timeStr}`);
   return lines.join('\n');
@@ -164,6 +170,7 @@ function buildHandoffTicketPayload(
  */
 export class AlertNotifier {
   private readonly lastSentByCode = new Map<string, number>();
+  private readonly handoffInFlight = new Set<string>();
   private readonly lastHandoffSentBySession = new Map<string, number>();
   private readonly activeAlertCodes = new Set<string>();
   private readonly recent: Array<AlertEvent & { delivered: boolean; error?: string }> = [];
@@ -281,8 +288,10 @@ export class AlertNotifier {
     }
 
     const now = options?.now ?? Date.now();
+    ticket=privateTicket(ticket);
     const dedupMs = Math.max(0, options?.dedupWindowMs ?? HANDOFF_TICKET_DEDUP_MS);
     const sid = (ticket.sessionId || '').trim() || 'unknown-session';
+    if (this.handoffInFlight.has(sid)) return false;
     const prevAt = this.lastHandoffSentBySession.get(sid) ?? 0;
     if (dedupMs > 0 && prevAt > 0 && now - prevAt < dedupMs) {
       return false;
@@ -298,13 +307,21 @@ export class AlertNotifier {
     };
 
     try {
+      this.handoffInFlight.add(sid);
       const payload = buildHandoffTicketPayload(url, ticket, now);
-      const res = await this.fetchImpl(url, {
+      const send = () => this.fetchImpl(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(8000),
       });
+      // 仅对明确的网关失败补发一次。超时可能已经送达，交由待办超时提醒兜底。
+      let res = await send();
+      if ([502, 503, 504].includes(res.status)) {
+        await res.body?.cancel().catch(() => undefined);
+        await new Promise(resolve => setTimeout(resolve, 500));
+        res = await send();
+      }
       if (!res.ok) {
         const err = `Handoff Webhook HTTP ${res.status}`;
         this.lastError = err;
@@ -324,11 +341,13 @@ export class AlertNotifier {
       this.lastError = '';
       this.record({ ...event, delivered: true });
       return true;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+    } catch {
+      const msg = '交接通知发送异常，需核对待办';
       this.lastError = msg;
       this.record({ ...event, delivered: false, error: msg });
       return false;
+    } finally {
+      this.handoffInFlight.delete(sid);
     }
   }
 

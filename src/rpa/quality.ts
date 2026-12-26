@@ -1,3 +1,4 @@
+import {loadLocalLookupTools} from '../ai/readOnlyTools.js';
 import {benchmark} from '../evaluation/benchmark.js';
 import {reviewSignal} from '../learning/reviewSignals.js';
 import {conflicts} from '../learning/conflicts.js';
@@ -453,6 +454,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
       replyGenerator:generator,
       visionAnalyzer:effectiveVision,
       kbRetriever:index,
+      lookupTools:config.kb.enabled ? await loadLocalLookupTools(config.kb.dir) : [],
     });
     if(previous&&prior) bot.recordExchange('test',previous,prior,undefined,false,undefined,{clarification});
     for (const t of turns) {

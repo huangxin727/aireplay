@@ -9,11 +9,13 @@ type FlushHandler = (batch: {
   sessionId: string;
   combinedText: string;
   count: number;
+  mixedSpeakers?: boolean;
 }) => Promise<void> | void;
 
 interface PendingBucket {
   uid: string;
   messages: string[];
+  mixedSpeakers?: boolean;
   timer: NodeJS.Timeout;
 }
 
@@ -43,8 +45,9 @@ export class SessionMessageDebouncer {
     const existing = this.buckets.get(item.sessionId);
     if (existing) {
       clearTimeout(existing.timer);
-      existing.uid = item.uid;
-      existing.messages.push(item.text);
+      if (existing.uid !== item.uid) existing.mixedSpeakers = true;
+      // 群聊同一窗口多人发言时只通知人工核对，不拼接跨人的问题和资料。
+      existing.messages.push(existing.mixedSpeakers ? '' : item.text);
       existing.timer = this.schedule(item.sessionId);
       return;
     }
@@ -77,12 +80,13 @@ export class SessionMessageDebouncer {
       if (!bucket) return;
       this.buckets.delete(sessionId);
 
-      const combinedText = bucket.messages.join('\n');
+      const combinedText = bucket.mixedSpeakers ? '' : bucket.messages.join('\n');
       void this.onFlush({
         uid: bucket.uid,
         sessionId,
         combinedText,
         count: bucket.messages.length,
+        ...(bucket.mixedSpeakers ? {mixedSpeakers:true} : {}),
       });
     }, this.windowMs);
   }

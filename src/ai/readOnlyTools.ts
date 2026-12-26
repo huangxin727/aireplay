@@ -77,6 +77,20 @@ export async function runReadOnlyLookups(
   return results.filter((r): r is LookupFact => Boolean(r));
 }
 
+// 地区专用参数不允许由“服务商代码”等通用词单独触发。
+export function regionApplicable(title: string, text: string) {
+  const region = title.match(/^(重庆|惠州)/)?.[1];
+  if (!region) return true;
+  const positive = text.replace(/(?:不是|并非|不在|不属于|不是在|非)(?:重庆|惠州)/g, '');
+  if (!positive.includes(region)) return false;
+  const rest = positive.replaceAll(region,'');
+  return !mentionsRegion(region==='惠州' ? rest.replaceAll('广东','') : rest);
+}
+
+export function mentionsRegion(text:string) {
+  return /(?:四川|广东|北京|上海|浙江|江苏|湖南|湖北|山东|河北|河南|贵州|云南|陕西|广西|福建|江西|安徽|新疆|甘肃|海南|辽宁|山西|吉林|黑龙江|青海|宁夏|内蒙古|天津|西藏|重庆|惠州)/.test(text);
+}
+
 export interface LocalLookupRow {
   /** 触发匹配关键词（命中任一即命中该行，如 ["重庆", "开州"] 或 ["ERR_501"]） */
   keys: string[];
@@ -138,13 +152,13 @@ export async function loadLocalLookupTools(kbDir: string): Promise<ReadOnlyLooku
         if (triggers.length > 0 && !triggers.some((t) => lower.includes(t))) {
           return false;
         }
-        return validRows.some((row) =>
+        return validRows.some((row) => regionApplicable(row.title, text) &&
           row.keys.some((k) => k.trim() && lower.includes(k.trim().toLowerCase())),
         );
       },
       async lookup(input: LookupInput) {
         const lower = input.userText.toLowerCase();
-        const hit = validRows.find((row) =>
+        const hit = validRows.find((row) => regionApplicable(row.title, input.userText) &&
           row.keys.some((k) => k.trim() && lower.includes(k.trim().toLowerCase())),
         );
         if (!hit) return undefined;

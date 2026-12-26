@@ -326,7 +326,7 @@ export class QiyuWorkbenchRpa {
     return prev.length;
   }
 
-  private isAntiSpamTriggered(sessionId: string, now = Date.now()): boolean {
+  private isAntiSpamTriggered(sessionId: string, now = Date.now(), allowance = 0): boolean {
     const list = this.recentAutoReplyTimestamps.get(sessionId);
     if (!list?.length) return false;
     const cutoff = now - ANTI_SPAM_WINDOW_MS;
@@ -336,7 +336,28 @@ export class QiyuWorkbenchRpa {
       return false;
     }
     this.recentAutoReplyTimestamps.set(sessionId, fresh);
-    return fresh.length >= ANTI_SPAM_MAX_REPLIES_IN_WINDOW;
+    return fresh.length >= ANTI_SPAM_MAX_REPLIES_IN_WINDOW + allowance;
+  }
+
+  private async tryAutoTransfer(page:Page, frame:Frame, id:string, title:string) {
+    if (!this.deps.config.rpa.autoTransfer || this.deps.runtime.getMode()!=='auto') return;
+    try {
+      if (await this.readActiveSessionId(page,frame)!==id) throw Error('当前会话已变化');
+      const result=await this.transferSessionToGroup(frame,id,title);
+      if (result && !result.ok) throw Error(result.error || '转接未确认');
+    } catch {
+      this.deps.runtime.setSessionAiStage(id,title,'error','待人工接手，自动转接未确认，请在七鱼核对',true);
+      this.deps.runtime.addLog('warn','自动转接未确认，已保留人工待办',id);
+    }
+  }
+
+  private async sendHandoffNotice(frame:Frame, input:Locator, id:string, message:string, fingerprint:string) {
+    try {
+      const sent=await this.fillAndOptionallySend(frame,input,id,message,true,false,fingerprint);
+      if (sent) await frame.waitForTimeout?.(450);
+    } catch {
+      this.deps.runtime.addLog('warn','交接提示未确认发送，继续通知人工处理',id);
+    }
   }
 
   private dispatchHandoffTicket(ticket: HandoffTicketInput): void {
@@ -1610,7 +1631,6 @@ export class QiyuWorkbenchRpa {
     const lastBubbleIsVisitor = await this.isLastMessageFromVisitor(frame);
     if (!lastBubbleIsVisitor) {
       this.decisions.cancel(sessionId);
-      const latestStaffPreview = (staffMsgs[staffMsgs.length - 1] ?? '').replace(/\s+/g, ' ').slice(0, 24);
       this.lastVisitorFingerprint.set(sessionId, fingerprint);
       this.deps.runtime.upsertSession(sessionId, {
         title: sessionTitle,
@@ -1620,12 +1640,12 @@ export class QiyuWorkbenchRpa {
         sessionId,
         sessionTitle,
         'skipped',
-        `未处理：聊天末尾已是客服消息${latestStaffPreview ? `「${latestStaffPreview}」` : ''}`,
+        `未处理：聊天末尾已是客服消息`,
         false,
       );
       this.deps.runtime.addLog(
         'info',
-        `跳过会话 [${sessionTitle}]：聊天区最后一条已是客服消息${latestStaffPreview ? `（${latestStaffPreview}）` : ''}`,
+        `跳过会话 [${sessionTitle}]：聊天区最后一条已是客服消息`,
         sessionId,
       );
       return false;
@@ -1670,7 +1690,15 @@ export class QiyuWorkbenchRpa {
     }
 
     // 单会话/单群防刷屏频率冷却：60 秒内连续自动回复 ≥3 次后主动静默退让并静音 10 分钟
-    if (this.isAntiSpamTriggered(sessionId)) {
+    const isProgress = /^(?:已发药|未发药|已审核|未审核|已入库|未入库|一致|不一致|找到了|设置好了|已上传|没上传|已绑定|没绑定|已解决|解决了|谢谢|还是不行|已采集|未采集)[了。！!，,\s]*$/.test(turn.text.trim());
+    const continuingCheck = /^(?:供应商|已经|已|还没|没有|没|提示|规格|厂家|两边|都|是的|确认|药房|入库|出库|收费|在库|转人工|需要协助)/.test(turn.text.trim())
+      && Boolean(this.deps.store.getClarificationCount?.(sessionId));
+    const history = this.deps.store.getHistory(sessionId);
+    const sameSpeaker = turn.speaker===history.at(-2)?.speaker;
+    // 同一客户按步骤补充时，最多再允许两次回复。明确结束语仍交给编排器静默处理。
+    const allowance = sameSpeaker && (isProgress || continuingCheck || /^(扫码枪|有线|蓝牙|无线)$/.test(turn.text.trim())) ? 2 : 0;
+    const closing = /^(?:已解决|解决了|谢谢|好的谢谢)[。！!\s]*$/.test(turn.text.trim());
+    if (!turn.mixedSpeakers && !closing && this.isAntiSpamTriggered(sessionId,Date.now(),allowance)) {
       this.decisions.cancel(sessionId);
       this.lastVisitorFingerprint.set(sessionId, fingerprint);
       const reason = '60秒内高频连发防刷屏退让';
@@ -1709,6 +1737,7 @@ export class QiyuWorkbenchRpa {
         reason,
         handoffSummary: '60秒内高频连发≥3次，AI自动静默退让并开启10分钟冷却，建议人工跟进',
       });
+      await this.tryAutoTransfer(page,frame,sessionId,sessionTitle);
       return false;
     }
 
@@ -1738,13 +1767,24 @@ export class QiyuWorkbenchRpa {
       );
       return true;
     }
+    if (turn.mixedSpeakers) {
+      // 不能只处理最后一位，也不能把不同人的图片与文字合并提交。整组留给同事逐条接续。
+      const reason = '同一轮有多位发言人，请按七鱼原始消息分别跟进';
+      this.lastVisitorFingerprint.set(sessionId,fingerprint);
+      this.decisions.cancel(sessionId);
+      this.pendingDraftMeta.delete(sessionId);
+      this.deps.runtime.setSessionTakeover(sessionId,true,reason,reason);
+      this.deps.runtime.setSessionAiStage(sessionId,sessionTitle,'handoff',reason,true);
+      this.dispatchHandoffTicket({sessionId,category:'群聊多位客户待跟进',reason,customerQuery:reason});
+      await this.tryAutoTransfer(page,frame,sessionId,sessionTitle);
+      return true;
+    }
     const combinedText = turn.text;
     const cleanText = stripLeadingMention(combinedText);
-    const history = this.deps.store.getHistory(sessionId);
     const diagnosis = this.deps.store.getDiagnosisState?.(sessionId);
     const evidence = diagnosis?.visualTrail?.at(-1);
     // 已识别页面的旧图不能作为本轮新截图再次判断“连续两次报错”。
-    const pending = !latestMsg.priorSolution?.reopened && Boolean(this.deps.store.getClarificationCount?.(sessionId)) &&
+    const pending = sameSpeaker && !latestMsg.priorSolution?.reopened && Boolean(this.deps.store.getClarificationCount?.(sessionId)) &&
       !startsNewTask(history, cleanText) && !diagnosis?.pendingTopics?.length &&
       !evidence?.page && !evidence?.errorText;
     const rawImageUrls = resolveTurnImages(turn, history.at(-2), pending);
@@ -1764,7 +1804,7 @@ export class QiyuWorkbenchRpa {
     });
     if (!work) this.deps.runtime.addLog(
       'info',
-      `收到新访客消息 | 会话=${sessionTitle}(${sessionId}) | 内容="${displayVisitorText}"`,
+      `收到访客消息（文字 ${cleanText.length} 字，图片 ${turn.imageUrls.length} 张）`,
       sessionId,
     );
 
@@ -1784,7 +1824,7 @@ export class QiyuWorkbenchRpa {
     // 若语音气泡抓到了音频链接且已开启云端 ASR，优先尝试语音转文字；失败或无音频流时 100% 无缝降级回原引导/转人工逻辑
     const currentBubbles = visitorMsgs.filter((m) => m.afterStaff);
     const turnBubbles = currentBubbles.length ? currentBubbles : [latestMsg];
-    const latestSpeaker = [...turnBubbles].reverse().find((b) => b.speaker)?.speaker || latestMsg.speaker;
+    const latestSpeaker = turn.speaker;
     let effectiveCleanText = cleanText;
     const turnAudioUrls = Array.from(
       new Set(turnBubbles.flatMap((b) => b.audioUrls ?? []).filter(Boolean)),
@@ -1805,17 +1845,17 @@ export class QiyuWorkbenchRpa {
         });
         this.deps.runtime.addLog(
           'info',
-          `已通过云端 ASR 转写客户语音 (${transcripts.length}条): "${asrSegment.slice(0, 80)}"`,
+          `已通过云端 ASR 转写客户语音 (${transcripts.length}条)`,
           sessionId,
         );
       }
     }
 
     // 若会话正处于前置收料状态（collectHandoffId），纯文件附件需透传给编排器以触发收齐秒转人工
-    const hasPendingCollectHandoff = Boolean(
+    const hasPendingCollectHandoff = sameSpeaker && Boolean(
       (diagnosis as { collectHandoffId?: string } | undefined)?.collectHandoffId,
     );
-    const recentUserTexts = history.filter((m) => m.role === 'user').map((m) => m.content);
+    const recentUserTexts = history.filter((m) => m.role === 'user' && m.speaker===latestSpeaker).map((m) => m.content);
     const mediaFallback =
       hasPendingCollectHandoff && effectiveCleanText.includes(FILE_MEDIA_PLACEHOLDER)
         ? null
@@ -1848,16 +1888,9 @@ export class QiyuWorkbenchRpa {
           handoffSummary: mediaFallback.reason,
         });
         if (this.deps.config.rpa.sendHandoffMessage && mediaFallback.replyText) {
-          await this.fillAndOptionallySend(frame, inputLocator, sessionId, mediaFallback.replyText, true);
-          await frame.waitForTimeout?.(450);
+          await this.sendHandoffNotice(frame,inputLocator,sessionId,mediaFallback.replyText,fingerprint);
         }
-        if (
-          this.deps.config.rpa.autoTransfer &&
-          this.deps.runtime.getMode() === 'auto' &&
-          (await this.readActiveSessionId(page, frame)) === sessionId
-        ) {
-          await this.transferSessionToGroup(frame, sessionId, sessionTitle);
-        }
+        await this.tryAutoTransfer(page,frame,sessionId,sessionTitle);
         return true;
       }
 
@@ -1918,7 +1951,7 @@ export class QiyuWorkbenchRpa {
         uid: sessionId,
         userText: effectiveCleanText,
         speaker: latestSpeaker,
-        priorSolution: latestMsg.priorSolution,
+        priorSolution: !turn.speaker && sameSpeaker ? latestMsg.priorSolution : undefined,
         images: imageDataUrls,
         expectedImages: visionImageUrls.length,
         deferState: true,
@@ -2004,7 +2037,7 @@ export class QiyuWorkbenchRpa {
               ? 'explicit_confirmed'
               : undefined;
         this.deps.runtime.recordCustomerConfirmation(sessionId,cleanText,forceKind);
-        this.deps.store.clearTask(sessionId);
+        if (forceKind!=='ack_thanks') this.deps.store.clearTask(sessionId);
       }
       this.deps.runtime.clearPendingDraft(sessionId);
       this.pendingDraftMeta.delete(sessionId);
@@ -2052,21 +2085,19 @@ export class QiyuWorkbenchRpa {
       );
       this.deps.runtime.appendSessionMessage(sessionId, sessionTitle, {
         role: 'system',
-        text: `${isSilentHandoff ? '触发 0 延迟静默转人工' : '触发转人工'}：${decision.reason}${shouldSendHandoffMsg ? `（已发${extDecision.sendHandoffReply ? '确认' : '安抚'}话术：“${decision.replyText}”）` : ''}`,
+        text: `${isSilentHandoff ? '触发 0 延迟静默转人工' : '触发转人工'}：${decision.reason}`,
         meta: diagnosisText,
       });
       this.deps.runtime.setSessionTakeover(sessionId, true, decision.reason, decision.handoffSummary);
 
       if (shouldSendHandoffMsg) {
-        await this.fillAndOptionallySend(frame, inputLocator, sessionId, decision.replyText, true);
-        // 留出 450ms 确保确认/安抚话术发出后再执行转接
-        await frame.waitForTimeout?.(450);
+        await this.sendHandoffNotice(frame,inputLocator,sessionId,decision.replyText,fingerprint);
       }
 
       const collectedFacts: string[] = [];
       if (extDecision.handoffTicket?.collectedFacts?.length) {
         collectedFacts.push(...extDecision.handoffTicket.collectedFacts);
-      } else if (diagnosis) {
+      } else if (sameSpeaker && diagnosis) {
         if (diagnosis.module) collectedFacts.push(`模块:${diagnosis.module}`);
         if (diagnosis.terminal) collectedFacts.push(`终端:${diagnosis.terminal}`);
         if (diagnosis.workflowId) collectedFacts.push(`流程:${diagnosis.workflowId}`);
@@ -2075,7 +2106,7 @@ export class QiyuWorkbenchRpa {
       this.dispatchHandoffTicket({
         sessionId,
         visitorName: sessionTitle,
-        category: extDecision.handoffTicket?.category || diagnosis?.module,
+        category: extDecision.handoffTicket?.category || (sameSpeaker ? diagnosis?.module : undefined),
         customerQuery: extDecision.handoffTicket?.customerQuery || effectiveCleanText,
         collectedFacts: collectedFacts.length > 0 ? collectedFacts : undefined,
         imageSummary: extDecision.handoffTicket?.imageSummary || decision.vision?.summary,
@@ -2083,16 +2114,13 @@ export class QiyuWorkbenchRpa {
         handoffSummary: decision.handoffSummary,
       });
 
-      if (this.deps.config.rpa.autoTransfer && this.deps.runtime.getMode() === 'auto'
-        && await this.readActiveSessionId(page, frame) === sessionId) {
-        await this.transferSessionToGroup(frame, sessionId, sessionTitle);
-      }
+      await this.tryAutoTransfer(page,frame,sessionId,sessionTitle);
       return true;
     }
 
     this.deps.runtime.addLog(
       'info',
-      `准备回复 [${sessionTitle}] (来源=${decision.source}, 命中=${decision.hits.length}条${decision.replyImages?.length ? `, 附带手册截图=${decision.replyImages.length}张` : ''}): "${decision.replyText}"`,
+      `准备回复（来源 ${decision.source}，命中 ${decision.hits.length} 条）`,
       sessionId,
     );
     const carry = decision.source==='clarify' && decision.vision?.issueType==='user_operation'

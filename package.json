@@ -21,6 +21,8 @@
     "cases:compare": "tsx src/learning/compare.ts",
     "cases:desk": "tsx src/learning/startDesk.ts",
     "cases:daily": "tsx src/learning/importDaily.ts",
+    "eval:stock:cloud": "node --import tsx scripts/eval-stock-cloud.mjs",
+    "eval:stock": "node --import tsx scripts/eval-stock.mjs",
     "eval:context": "tsx src/evaluation/runContextPairs.ts",
     "cases:extract": "tsx src/learning/extractCases.ts",
     "cases:batch": "tsx src/learning/toggleCases.ts",
@@ -45,7 +47,7 @@
     "start": "node dist/index.js",
     "rpa:start": "node dist/rpa/index.js",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/qiyu.test.ts tests/kb.test.ts tests/cases.test.ts tests/daily-review.test.ts tests/replay.test.ts tests/quality.test.ts tests/cloud.test.ts tests/qiyuSidebar.test.ts tests/next-stage.test.ts tests/business-lab.test.ts tests/workflow-specs.test.ts tests/handoff-learner.test.ts tests/question-planner.test.ts tests/resolution-tracker.test.ts tests/field-guides.test.ts tests/wave1-ai.test.ts tests/wave1-kb.test.ts tests/wave1-rpa.test.ts tests/wave2-kb-enrichment.test.ts tests/wave2-collect-handoff.test.ts tests/wave2-companion-media.test.ts tests/wave3-kb-polish.test.ts tests/wave3-guard-workflows-asr.test.ts tests/wave3-context-window.test.ts"
+    "test": "tsx --test tests/qiyu.test.ts tests/kb.test.ts tests/cases.test.ts tests/daily-review.test.ts tests/replay.test.ts tests/quality.test.ts tests/cloud.test.ts tests/qiyuSidebar.test.ts tests/next-stage.test.ts tests/business-lab.test.ts tests/workflow-specs.test.ts tests/handoff-learner.test.ts tests/question-planner.test.ts tests/resolution-tracker.test.ts tests/field-guides.test.ts tests/wave1-ai.test.ts tests/wave1-kb.test.ts tests/wave1-rpa.test.ts tests/wave2-kb-enrichment.test.ts tests/wave2-collect-handoff.test.ts tests/wave2-companion-media.test.ts tests/wave3-kb-polish.test.ts tests/wave3-guard-workflows-asr.test.ts tests/wave3-context-window.test.ts tests/phase1.test.ts tests/stock-screen-guide.test.ts"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

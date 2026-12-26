@@ -5,6 +5,7 @@ import {configurePhrases} from '../learning/phrases.js';
 import {loadCorrections, prepareCorrection, reviewKey, commitReviewedCorrection, type Correction} from '../kb/corrections.js';
 import {
   HandoffLearningStore,
+  redactSensitiveText,
   normalizeFingerprintText,
   draftResolutionWithLlm,
   type HandoffLearningCandidate,
@@ -474,6 +475,7 @@ export class RpaRuntimeController {
   // DOM 初次同步可能全是旧记录。仅保留接管期间，稳定末尾之后新出现的客户反馈。
   private readonly manualProgress = new Map<string, {
     anchor?: string; at: number; facts?: SessionDiagnosisState;
+    waitingSince?: number; reminded?: boolean;
   }>();
   private readonly logs: ConsoleLogEntry[] = [];
   private currentActivity: AiActivityBanner = {
@@ -529,6 +531,7 @@ export class RpaRuntimeController {
         this.store.setHumanTakeover(s.sessionId, true);
       } else if (s.status === 'human') {
         humanRestored += 1;
+        if (s.handoffReason && s.messages.at(-1)?.role!=='staff') this.manualProgress.set(s.sessionId,{at:Date.now(),waitingSince:Date.now()});
         this.store.setHumanTakeover(s.sessionId, true);
       }
     }
@@ -1060,6 +1063,9 @@ export class RpaRuntimeController {
     const question = (input.question || '').trim();
     const answer = (input.answer || '').trim();
     const keywords = (input.keywords || `${mod} ${question}`).trim();
+    if ([mod,question,answer,keywords].some(v=>redactSensitiveText(v).includes('[已脱敏]'))) {
+      throw Error('请去掉姓名、机构、账号或联系方式后再入库');
+    }
     if (!question || !answer) {
       throw new Error('问题和标准回复不能为空');
     }
@@ -1144,6 +1150,7 @@ export class RpaRuntimeController {
     const now = Date.now();
     const tail = messages.filter(m=>m.role !== 'system').slice(-30);
     if (!tail.length) return;
+    if (tail.at(-1)?.role==='staff') snapshot.waitingSince=undefined;
     const keys = tail.map(m=>createHash('sha256').update(m.role+'|'+m.text).digest('hex'));
     const i = snapshot.anchor ? keys.indexOf(snapshot.anchor) : -1;
     if (i < 0 || keys.lastIndexOf(snapshot.anchor!) !== i || now-snapshot.at >= taskTtlMs) {
@@ -1245,6 +1252,8 @@ export class RpaRuntimeController {
     entry: Omit<SessionMessageEntry, 'time'>,
   ): void {
     const existing = this.upsertSession(sessionId, { title });
+    const progress = this.manualProgress.get(sessionId);
+    if (progress && entry.role==='staff') progress.waitingSince=undefined;
     existing.messages.push({ ...entry, time: Date.now() });
     if (existing.messages.length > 80) {
       existing.messages.splice(0, existing.messages.length - 80);
@@ -1439,6 +1448,15 @@ export class RpaRuntimeController {
     if (now - this.lastResolutionSweepAt >= 10_000) {
       this.lastResolutionSweepAt = now;
       this.resolutionTracker.sweepSilentResolved(now);
+      for (const [id,progress] of this.manualProgress) {
+        if (!progress.waitingSince || progress.reminded || now-progress.waitingSince<5*60_000) continue;
+        const session=this.sessions.get(id);
+        if (session?.status!=='human') continue;
+        progress.reminded=true;
+        this.setSessionAiStage(id,session.title,'handoff','等待人工回复已超过 5 分钟，请核对接手情况',false);
+        this.addLog('warn','等待人工回复超过 5 分钟，请核对接手情况',id);
+        void this.alertNotifier.notifyHandoffTicket({sessionId:id,reason:'等待人工回复超时',category:'超时待接手',customerQuery:''});
+      }
     }
   }
 
@@ -1571,7 +1589,7 @@ export class RpaRuntimeController {
     this.store.setHumanTakeover(sessionId, takeover);
     if (takeover && !wasHuman) {
       if (this.manualProgress.size >= 200) this.manualProgress.delete(this.manualProgress.keys().next().value!);
-      this.manualProgress.set(sessionId,{at:Date.now()});
+      this.manualProgress.set(sessionId,{at:Date.now(),waitingSince:reason && !/真人坐席手动回复/.test(reason) ? Date.now() : undefined});
     } else if (!takeover) {
       const facts = this.manualProgress.get(sessionId)?.facts;
       this.manualProgress.delete(sessionId);
@@ -1639,6 +1657,7 @@ export class RpaRuntimeController {
   }
 
   addLog(level: ConsoleLogEntry['level'], message: string, sessionId?: string): void {
+    message = redactSensitiveText(message);
     const entry: ConsoleLogEntry = {
       id: this.logSeq++,
       time: Date.now(),

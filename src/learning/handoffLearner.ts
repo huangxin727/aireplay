@@ -208,6 +208,8 @@ export function redactSensitiveText(raw: string): string {
   // 6. 5 位及以上的连续数字（订单号/诊所ID/QQ号/验证码串等，亦避免触发 unsafe 中的 [0-9]{5}）
   text = text.replace(/(?<!\d)\d{5,}(?!\d)/g, '[已脱敏]');
 
+  text = text.replace(/(?:税号|纳税人识别号|信用代码|银行账号|开户行|身份证号?|患者姓名|病人姓名|姓名|住址|收件地址|验证码|远程码|密码)\s*[:：]\s*[^，,。；;\n]+/g, '[已脱敏]')
+    .replace(/(?<![A-Z0-9])(?=[A-Z0-9]{15,20}(?![A-Z0-9]))(?=[A-Z0-9]*\d)[A-Z0-9]{15,20}/gi,'[已脱敏]');
   // 7. 具体诊所/机构名与人员称呼脱敏（保护“诊所设置/诊所排班/接诊医生”等正常系统操作词）
   text = redactInstitutionNames(text);
   text = redactPersonHonorifics(text);

@@ -278,6 +278,7 @@ export interface SessionDiagnosisState {
   lastReply?: string;
   /** 当前正在进行的前置收料转人工流程 ID（collect_then_handoff） */
   collectHandoffId?: string;
+  collectedFields?: string[];
   /** 会话静音/防打扰冷却截止时间戳（毫秒） */
   mutedUntil?: number;
   /** 会话静音原因 */
@@ -313,6 +314,12 @@ export function mergeDiagnosis(
     const cleanCollectId = sanitizeWorkflowId(next.collectHandoffId);
     if (cleanCollectId) next.collectHandoffId = cleanCollectId;
     else delete next.collectHandoffId;
+  }
+  if (!next.collectHandoffId) delete next.collectedFields;
+  else if (next.collectedFields) {
+    next.collectedFields = Array.isArray(next.collectedFields)
+      ? next.collectedFields.filter(k=>/^(attachment|certificate|mobile|email|title|tax|address|phone|bank|account)$/.test(k))
+      : undefined;
   }
   if (next.pendingTopics !== undefined) {
     const cleanTopics = sanitizePendingTopics(next.pendingTopics);

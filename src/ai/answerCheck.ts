@@ -1,3 +1,4 @@
+import { soldTraceQuery, traceCode, soldMedicine, tracePlatformQuery } from '../domain/traceability.js';
 import type { KnowledgeHit } from '../kb/retriever.js';
 
 export interface ReviewInput {
@@ -30,18 +31,50 @@ export function reviewResponse(raw:string, sources:string[]): ReviewResult {
   return {ok:false,reason:'复核结果缺少可验证的原文依据'};
 }
 
-export function checkAnswer(answer:string,sources:string[],rules:string[]): string | undefined {
+const destructiveOrWriteActions = [
+  '删除', '作废', '解绑', '盘点', '临时盘点', '全量盘点',
+  '退费', '退药', '反结账', '撤销', '清空', '重置',
+  '重新收费', '取消收费单', '恢复出厂', '批量导入',
+  '卸载', '重装', '退货', '重新入库', '重新发药',
+] as const;
+export function requiresIndependentReview(text:string) {
+  const plain = text.normalize('NFKC').replace(/\s/g,'');
+  return destructiveOrWriteActions.some(action => plain.includes(action));
+}
+
+export function checkAnswer(answer:string,sources:string[],rules:string[],question=''): string | undefined {
   const plain=answer.normalize('NFKC').replace(/\s/g,'');
+  if (/库存不足/.test(question+plain) && /直接.{0,8}(?:继续|结算|收费)|可以(?:继续|正常)?(?:收费|结算)|不影响(?:收费|结算)|肯定能收/.test(plain))
+    return '库存不足时不能保证可以继续结算，请先核对原单状态和页面提示';
+  if (/库存不足/.test(question) && !/价格|改价|调价/.test(question) && /修改价格|新价格|调价/.test(plain))
+    return '客户询问库存不足，不能套用调价规则';
+  if (tracePlatformQuery(question) && /(?:不会有|肯定没|一定没|必然没|就没|绝对没).{0,12}(?:数据|记录)/.test(plain))
+    return '不能从漏扫推断平台没有数据';
+  const saleTrace = rules.includes('已售追溯补采') || soldTraceQuery(question) ||
+    (traceCode.test(question) && soldMedicine(question));
+  if (saleTrace && /批次信息|库存信息/.test(plain) && /补录|补扫|补充采集|补采/.test(plain) &&
+      !/未售出|仅限在库|(?:不要|不能|不可).{0,15}(?:批次|库存)/.test(plain))
+    return '不能用在库补录替代已售出药品的追溯核查';
+  if (saleTrace || traceCode.test(question + plain)) {
+    if (/(?:只是|仅是|只在|只需).{0,12}(?:账面|冲销|数据操作)|对患者.{0,8}(?:没有|没|无|不会有).{0,5}影响|退费.{0,14}(?:自动退药|药品也会跟着)|(?:不需要|不用)打扰患者/.test(plain))
+      return '不能假设退费不产生影响或自动退药';
+    if (/(?:可以|直接|就用|请用).{0,8}(?:同批|另一盒|剩下|其他药盒).{0,14}(?:代替|补扫|补录|补采)/.test(plain))
+      return '补采必须核实原包装追溯码';
+    if (/绑定.{0,18}(?:通道.{0,4}通畅|肯定上传|一定上传|肯定同步|一定同步)/.test(plain)) return '绑定不能证明上传成功';
+    if (saleTrace && /新建零售单|新开一单|另开一单/.test(plain.replace(/(?:不要|不能|不用|无需).{0,5}(?:新建零售单|新开一单|另开一单)/g,'')))
+      return '已售补采不能新建销售单';
+  }
   const docs=sources.map(s=>s.normalize('NFKC').replace(/\s/g,''));
   if(/(?:我|这边|我们).{0,8}远程(?:操作|协助|示范|处理)|需要.{0,5}远程示范|\[资料中的链接\]/.test(plain))return '包含未提供的服务或链接占位符';
   if (!plain || /NEED_HANDOFF|系统提示词|参考资料开始|【业务辨别提示】|【业务核对要求】|\[资料\d|资料中提到|根据参考资料/.test(plain)) return '回复为空或包含内部标记';
+  if (/(?:把|提供|发送|发下|发我|告诉我).{0,10}(?:远程码|设备代码|验证码|密码)|(?:远程码|设备代码|验证码|密码).{0,10}(?:给我|发来|发一下|发我)/.test(plain.replace(/(?:请勿|不要|严禁|切勿)[^。！？]*/g,''))) return '索取敏感信息';
   if (/请.{0,8}(提供|发给我|告诉我|发送).{0,10}(密码|验证码|身份证号)|已为您(修改|退费|删除|处理)|保证.{0,6}(成功|通过)/.test(plain)) return '索取敏感信息或作出未经核实的承诺';
   if(rules.includes('码上放心绑定核对')&&/(说明|证明|表示|意味着|代表|确定|就是|肯定|您已|已经)(?:已|已经|未|没有|没能)?绑定(?:成功|失败)?/.test(plain))
     return '发货单不能证明绑定状态';
   if (rules.includes('收费与药房') && /退费/.test(plain) && !/退药/.test(plain))return '退费答复缺少退药状态核对';
   if (rules.includes('部分退费') && (!/数量/.test(plain) || /重新收费|全部收费|先收齐|补齐费用/.test(plain))) return '部分退费步骤不适用';
   if (rules.includes('新到货入库') && (!/采购入库/.test(plain) || /盘点/.test(plain.replace(/(?:不应|不要|不能|不可|无需|不是|请勿)(?:使用|用|通过|做|进行|直接|临时|全量)*盘点/g,'')))) return '新到货必须按采购入库处理';
-  if (!sources.length) return;
+  if (!sources.length) return requiresIndependentReview(plain)?'高影响操作缺少正式资料依据':undefined;
   // 独立于模型的动作核对，避免生成与复核同时接受相同的虚构步骤。
   // 若该动作仅在明确否定/劝阻语境下出现（例如“不要用临时盘点”“不能直接删除”），不误判为编造操作步骤。
   const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -52,19 +85,14 @@ export function checkAnswer(answer:string,sources:string[],rules:string[]): stri
 
   // 分层动作核对：仅对破坏性/资金/数据写操作保留严格正式资料字面依据校验；
   // 释放无害只读/基础排查建议词（如预览/右键/双击/重启/刷新），消除大量合理排查回复被字面误杀。
-  const destructiveOrWriteActions = [
-    '删除', '作废', '解绑', '盘点', '临时盘点', '全量盘点',
-    '退费', '退药', '反结账', '撤销', '清空', '重置',
-    '重新收费', '取消收费单', '恢复出厂', '批量导入',
-    '卸载', '重装',
-  ] as const;
-
   for (const action of destructiveOrWriteActions) {
-    if (plain.includes(action) && !docs.some(s => s.includes(action))) {
-      const remaining = stripNegatedAction(plain, action);
-      if (remaining.includes(action)) {
-        return '操作缺少正式资料依据：' + action;
-      }
+    if (!plain.includes(action)) continue;
+    for (const clause of plain.split(/[，。；！？\n]/)) {
+      if (!stripNegatedAction(clause, action).includes(action)) continue;
+      const object = action==='删除' && /病历|就诊记录|接诊记录/.test(clause) ? /病历|就诊记录|接诊记录/ : undefined;
+      const supported = docs.some(doc => doc.split(/[。；！？\n]/).some(line=>
+        (!object || object.test(line)) && stripNegatedAction(line,action).includes(action)));
+      if (!supported) return '操作缺少正式资料依据：' + action;
     }
   }
   for(const url of answer.match(/https?:\/\/[^\s，。；！？）】<>]+/gi)??[]) {

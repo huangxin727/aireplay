@@ -651,7 +651,7 @@ test('隔轮历史截图原图重传给 qwen3.8-max：同主题 30 分钟内直�
     deferState: true,
   });
   assert.equal(visionCalls, 1);
-  assert.deepEqual(store.getRecentImages('sess-reattach'), [fakeImg]);
+  assert.deepEqual(store.getRecentImages('sess-reattach'), [], '未提交的草稿不得污染旧图');
   bot.recordExchange(
     'sess-reattach',
     '这个界面看下什么情况',
@@ -660,6 +660,7 @@ test('隔轮历史截图原图重传给 qwen3.8-max：同主题 30 分钟内直�
     true,
     turn1.vision,
   );
+  assert.deepEqual(store.getRecentImages('sess-reattach'), [fakeImg]);
 
   // 第 2 轮（10 分钟后，纯文字追问“下面那个灰色按钮怎么点”）：应直接重传第 1 轮原图给 qwen3.8-max，不重复调 vision.ts
   store.shiftSessionTimestampsForTest('sess-reattach', -10 * 60_000);

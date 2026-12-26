@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+import {AlertNotifier} from '../rpa/alertNotifier.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppConfig } from '../config/env.js';
 import { SessionMessageDebouncer } from '../ai/debounce.js';
@@ -108,6 +110,7 @@ function parseQiyuWebhookEvent(
 
 export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): SessionMessageDebouncer {
   const { config, qiyuClient, replyGenerator, store, kbRetriever, lookupTools } = deps;
+  const notifier = new AlertNotifier(()=>config.console?.alertWebhookUrl ?? '',()=>config.console?.alertCooldownMs ?? 600000);
   const orchestrator = new ReplyOrchestrator({
     config,
     store,
@@ -136,16 +139,25 @@ export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): Se
 
   const debouncer = new SessionMessageDebouncer(config.session.debounceMs, async (batch) => {
     const { sessionId, uid, combinedText } = batch;
-
+    if (store.isHumanTakeover(sessionId)) return;
+    if (batch.mixedSpeakers) {
+      store.setHumanTakeover(sessionId,true);
+      const reason = '群聊多位客户待跟进';
+      app.log.warn({sessionId},reason);
+      void notifier.notifyHandoffTicket({sessionId,reason,category:reason,customerQuery:''});
+      return;
+    }
+    const speaker = createHash('sha256').update(uid).digest('hex').slice(0,24);
     const decision = await orchestrator.decide({
       sessionId,
       uid,
       userText: combinedText,
+      speaker,
       deferState: true,
     });
 
     if (decision.action === 'silent') {
-      if (decision.resolved) store.clearTask(sessionId);
+      if (decision.resolved && decision.feedbackKind!=='thanks') store.clearTask(sessionId);
       app.log.info({ sessionId, reason: decision.reason }, '跳过 AI 回复');
       return;
     }
@@ -153,7 +165,10 @@ export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): Se
     if (decision.action === 'handoff') {
       if (store.isHumanTakeover(sessionId)) return;
       store.setHumanTakeover(sessionId, true);
-      app.log.info({ sessionId, reason: decision.reason }, '命中转人工规则，标记人工接管并回复安抚语');
+      app.log.info({ sessionId }, '已标记待人工接手');
+      void notifier.notifyHandoffTicket({sessionId,customerQuery:combinedText,reason:decision.reason,...decision.handoffTicket})
+        .then(sent=>{ if(!sent) app.log.warn({sessionId},'交接通知未送达或已去重，请在七鱼核对'); });
+      if (decision.silentHandoff || !decision.replyText.trim()) return;
       try {
         await qiyuClient.sendStaffMessage({
           uid,
@@ -161,8 +176,8 @@ export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): Se
           msgType: 'text',
           content: decision.replyText,
         });
-      } catch (err) {
-        app.log.error({ err, sessionId }, '发送转人工安抚语失败');
+      } catch {
+        app.log.error({ sessionId }, '发送转人工安抚语失败');
       }
       return;
     }
@@ -182,17 +197,19 @@ export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): Se
 
       if (store.isHumanTakeover(sessionId)) return;
       orchestrator.recordExchange(sessionId, combinedText, decision.replyText, undefined, false, undefined, {
+        speaker,
         workflowIds: decision.workflowIds,
         askedSlot: decision.askedSlot,
         clarification:decision.source==='clarify',
         pendingTopics:decision.pendingTopics,
+        collectHandoffId:decision.collectHandoffId,
       });
       app.log.info(
-        { sessionId, uid, source: decision.source, replyLength: decision.replyText.length },
+        { sessionId, source: decision.source, replyLength: decision.replyText.length },
         'AI 已通过七鱼坐席发送回复',
       );
-    } catch (err) {
-      app.log.error({ err, sessionId, uid }, '调用七鱼客服发送消息接口失败');
+    } catch {
+      app.log.error({ sessionId }, '调用七鱼客服发送消息接口失败');
     }
   });
 
@@ -207,7 +224,7 @@ export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): Se
       const rawBody = (request as FastifyRequest & { rawBody?: string }).rawBody ?? JSON.stringify(body);
 
       if (config.qiyu.debugWebhook) {
-        app.log.info({ query, body }, '收到七鱼 Webhook 回调');
+        app.log.info({ payloadLength:rawBody.length }, '收到七鱼 Webhook 回调');
       }
 
       // 场景 A：七鱼后台点击「保存」时的 URL 验证（带 echostr & nonce）
@@ -235,7 +252,7 @@ export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): Se
             });
 
           if (!ok) {
-            app.log.warn({ query }, '七鱼 URL 验证签名校验失败');
+            app.log.warn('七鱼 URL 验证签名校验失败');
             return reply.code(403).type('text/plain; charset=utf-8').send('error');
           }
         }
@@ -266,7 +283,7 @@ export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): Se
           alg,
         );
         if (!ok) {
-          app.log.warn({ query }, '七鱼消息推送 checksum 校验未通过');
+          app.log.warn('七鱼消息推送 checksum 校验未通过');
           return reply.code(403).send({ code: 403, message: 'invalid checksum' });
         }
       }

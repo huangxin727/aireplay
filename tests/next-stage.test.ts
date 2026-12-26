@@ -673,7 +673,7 @@ test('模型辅助选中的部分退费资料仍执行本地核验，不能套�
  if(d.action==='reply')assert.doesNotMatch(d.replyText,/补齐费用/);
 });
 
-test('码上放心批发企业接口报错：首轮发官方绑定教程 → 次轮反馈不会要远程码 → 发远程码后直接转接', async () => {
+test('码上放心批发企业接口报错：首轮发官方绑定教程 → 次轮提示不发送凭据 → 收到敏感信息后安全转接', async () => {
   const config = loadConfig();
   config.ai.mode = 'echo';
   config.kb.enabled = false;
@@ -720,7 +720,7 @@ test('码上放心批发企业接口报错：首轮发官方绑定教程 → 次
   });
   assert.equal(d2.action, 'reply');
   assert.equal(d2.source, 'clarify');
-  assert.ok(d2.replyText.includes('远程码'));
+  assert.match(d2.replyText,/请勿.*远程码/);
   bot.recordExchange('mashang-api-1', '这个太复杂了我不会弄，能不能帮我弄一下', d2.replyText, d2.workflowIds);
 
   // 第 3 轮：客户发来远程码 → 直接转接同事（不带“密码”走远程协助原因，带“密码”也会被敏感词护栏安全转接）
@@ -731,6 +731,7 @@ test('码上放心批发企业接口报错：首轮发官方绑定教程 → 次
   });
   assert.equal(d3.action, 'handoff');
   assert.ok(d3.reason?.includes('远程'));
+  assert.doesNotMatch(JSON.stringify(d3),/987654321|abcd12/);
 });
 
 test('截图和口语短问按客户原意追问，不能仅凭模型猜测直接转接', async () => {

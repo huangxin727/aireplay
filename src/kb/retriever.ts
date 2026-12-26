@@ -1,3 +1,4 @@
+import { soldTraceChapter, soldTraceQuery, tracePlatformQuery, platformRecordChapter } from '../domain/traceability.js';
 import {reviewResources} from '../learning/resources.js';
 import {manualChapters,type ManualSection} from './manual.js';
 import {correctionKey} from './corrections.js';
@@ -237,7 +238,7 @@ export class KnowledgeBaseRetriever {
    * 格式：`[<item.id>] <module/source> | <title> | <简短关键词>`
    * 自动过滤纯空标题/无正文占位节，按来源优先级去重，避免重复标题浪费 Token。
    */
-  buildCatalogSummary(maxItems = 260): string {
+  buildCatalogSummary(maxItems = 260, query = '', candidates: KnowledgeHit[] = []): string {
     const cap = Math.max(1, Math.min(600, Math.floor(maxItems)));
     const sourceRank = (source: string, isFaq: boolean): number => {
       if (source.startsWith('光谱云诊标准常见回复库')) return 0;
@@ -259,11 +260,25 @@ export class KnowledgeBaseRetriever {
         .slice(0, 14) || '知识库';
     };
 
-    const sorted = [...this.docs].sort((a, b) => {
-      const rDiff = sourceRank(a.item.source, a.item.isFaq) - sourceRank(b.item.source, b.item.isFaq);
-      if (rDiff !== 0) return rDiff;
-      return b.item.content.length - a.item.content.length;
-    });
+    // 先按本轮相关度排列每个来源，再交错取样，防止常用语挤掉手册和已审流程。
+    const terms = new Set(tokenize(normalizeClinicTypos(query)));
+    const prior = new Map(candidates.map((hit,i)=>[hit.item.id, 100 + candidates.length - i]));
+    const groups = new Map<number, {doc: IndexedDoc; score: number}[]>();
+    for (const doc of this.docs) {
+      const key = doc.item.source.startsWith('Playbook(') ? 7 : sourceRank(doc.item.source, doc.item.isFaq);
+      const group = groups.get(key) ?? [];
+      let score = prior.get(doc.item.id) ?? 0;
+      for (const term of terms) {
+        if (doc.tokenSet.has(term)) score += doc.item.question?.includes(term) ? 4 : 1;
+      }
+      group.push({doc,score});
+      groups.set(key,group);
+    }
+    const sorted = [...groups.values()].flatMap(group => group
+      .sort((a,b)=>b.score-a.score || b.doc.item.content.length-a.doc.item.content.length)
+      .map(({doc,score},rank)=>({doc,score,rank})))
+      .sort((a,b)=>Number(b.score>=100)-Number(a.score>=100) || a.rank-b.rank || b.score-a.score)
+      .map(row=>row.doc);
 
     const lines: string[] = [];
     const seenKeys = new Set<string>();
@@ -489,16 +504,34 @@ export class KnowledgeBaseRetriever {
    * 异步混合检索（BM25 + 同义词纠错 + 本地语义向量 bge-m3）。
    * 若未初始化向量索引或向量服务暂时不可用，自动无缝回退到同步 BM25 检索。
    */
+  // 在融合排序之后按正式章节置顶。按标题检索仍须满足原来源、正文与阈值，不能让同名 FAQ 替代手册。
+  private prioritizeTrace(query:string,hits:KnowledgeHit[],topK:number,minScore:number) {
+    if (topK < 1) return hits;
+    const chapter = tracePlatformQuery(query) ? platformRecordChapter : soldTraceQuery(query) ? soldTraceChapter : undefined;
+    if (!chapter) return hits;
+    const [source,title,evidence] = chapter;
+    const manual = this.lexicalSearch(title,20,minScore).find(({item}) =>
+      (item.isFaq ? item.source===source && item.question===title : item.source===source+' > '+title)
+      && evidence.test(item.answer ?? item.content.slice(title.length)));
+    if (!manual) return hits;
+    return [manual,...hits.filter(h=>h.item.id!==manual.item.id)].slice(0,topK);
+  }
+
   async searchAsync(query: string, topK = 3, minScore = 0.2): Promise<KnowledgeHit[]> {
+    const hits=await this.hybridSearch(query,topK,minScore);
+    return this.prioritizeTrace(query,hits,topK,minScore);
+  }
+
+  private async hybridSearch(query:string,topK:number,minScore:number) {
     if (!this.vectorReady || !this.embedder) {
-      return this.search(query, topK, minScore);
+      return this.lexicalSearch(query, topK, minScore);
     }
 
     const corrected = normalizeClinicTypos(query);
     if (!corrected) return [];
 
     // 1. 先算 BM25 + 同义词得分（取较宽候选用于融合）
-    const bm25Hits = this.search(corrected, Math.max(topK * 4, 20), 0.05);
+    const bm25Hits = this.lexicalSearch(corrected, Math.max(topK * 4, 20), 0.05);
     const bm25Map = new Map<string, number>();
     for (const h of bm25Hits) {
       bm25Map.set(h.item.id, h.score);
@@ -554,6 +587,10 @@ export class KnowledgeBaseRetriever {
   }
 
   search(query: string, topK = 3, minScore = 0.2): KnowledgeHit[] {
+    return this.prioritizeTrace(query,this.lexicalSearch(query,topK,minScore),topK,minScore);
+  }
+
+  private lexicalSearch(query:string,topK:number,minScore:number):KnowledgeHit[] {
     if (this.docs.length === 0) return [];
     const corrected = normalizeClinicTypos(query);
     if (!corrected) return [];

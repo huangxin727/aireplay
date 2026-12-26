@@ -127,7 +127,8 @@ test('场景1：码上放心协助入驻两轮收料 → 收到证件图/手机�
   assert.equal(r2.sendHandoffReply, true);
   assert.ok(r2.replyText.length > 6, '收齐资料转人工应返回明确确认话术');
   assert.ok(r2.handoffTicket?.category?.includes('码上放心'));
-  assert.equal(r2.handoffTicket?.reason, '前置资料已收齐，转人工代办处理');
+  assert.match(r2.handoffTicket?.reason ?? '', /待核验/);
+  assert.doesNotMatch(JSON.stringify(r2), /13800138000/);
   assert.ok(r2.handoffTicket?.imageSummary?.includes('1 张资料图片'));
   assert.equal(store.isHumanTakeover('collect-ms-1'), true);
   assert.equal(store.getDiagnosisState('collect-ms-1')?.collectHandoffId, undefined);
@@ -191,7 +192,7 @@ test('场景3：开票信息首轮直接发齐 → 1 轮直接带交接单秒转
   const res = await bot.decide({
     sessionId: 'inv-1',
     uid: 'u3',
-    userText: '老师帮我开一下发票，抬头XX门诊部，税号91440100123456789X，收票邮箱 clinic@example.com，手机号 13900139000',
+    userText: '老师帮我开一下发票，抬头XX门诊部，税号91440100123456789X，地址测试路12号，电话01012345678，开户行测试银行，账号123456789012，收票邮箱 clinic@example.com，手机号 13900139000',
   });
   assert.equal(res.action, 'handoff');
   if (res.action !== 'handoff') return;
