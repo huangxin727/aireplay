@@ -5,9 +5,16 @@ import path from 'node:path';
 import os from 'node:os';
 import {createServer} from 'node:http';
 import Fastify from 'fastify';
+import {rejectsScreenshot} from '../src/ai/conversation.js';
+import {evaluateMessageGuard} from '../src/ai/guard.js';
 import {loadConfig} from '../src/config/env.js';
+import {billingFacts,cleanBillingProgress,type BillingProgress} from '../src/domain/billingProgress.js';
+import {billingNavigation} from '../src/ai/billingNavigation.js';
+import {billingStep,billingFlow,billingRecovery} from '../src/ai/billingSupport.js';
 import {asksToUnmask,checkAnswer} from '../src/ai/answerCheck.js';
 import {traceScreenStep,stockSupport} from '../src/ai/stockSupport.js';
+import {diagnosticFollowUp, partialDisplayQuestion, newScreenEvidence, verifiedNavigation} from '../src/ai/diagnosticFollowUp.js';
+import {extractVisualDocumentStatus} from '../src/ai/questionPlanner.js';
 import {traceFacts, cleanTraceProgress, traceSummary} from '../src/domain/traceProgress.js';
 import {soldTraceQuery} from '../src/domain/traceability.js';
 import {KnowledgeBaseRetriever} from '../src/kb/retriever.js';
@@ -186,8 +193,297 @@ function serviceSetup(){
  const saleTitle='药品发货后如何补录追溯码';
  const sale={id:'trace-sale',isFaq:false,question:saleTitle,source:'Playbook(医保追溯码) > '+saleTitle,
   content:saleTitle+'\n在【药房】对该药品退药处理后，在【收费】找到原单点击【退费】，再点【重新收费】，点【追溯码】采集，完成发药操作。'};
- return {config,kbRetriever:new KnowledgeBaseRetriever([doc,scanner,settings,upload,sale,...items])};
+ const pharmacy={id:'pharmacy',isFaq:true,source:'七鱼官方常用语知识库.xlsx[七鱼官方常用语]',
+  question:'[收费] 库存量没减少',answer:'没有勾选同时发药，收费后需手动去药房发药。',content:'[收费] 库存量没减少\n没有勾选同时发药，收费后需手动去药房发药。'};
+ return {config,kbRetriever:new KnowledgeBaseRetriever([doc,scanner,settings,upload,sale,pharmacy,...items])};
 }
+
+function billingConversation(){
+ let billing:BillingProgress|undefined;
+ return (q:string,expected:RegExp)=>{
+  const step=billingStep(q,{billing,updatedAt:1});
+  assert.ok(step && 'text' in step,q);
+  assert.match(step.text,expected);
+  billing=billingFacts(billing,q)?.state;
+  return step.text;
+ };
+}
+
+test('欠费开启、发药、按单还款与已还款核对分开，拒绝重复扣款',()=>{
+ const ask=billingConversation();
+ ask('如何开启欠费',/管理.*收费设置.*允许欠费/);
+ ask('欠费能发药吗',/同时发药.*正常出库.*不要再发/);
+ ask('怎么还款',/欠费.*还款.*只勾选/);
+ ask('还款成功了',/先别再次还款.*收费看板/);
+ const step=billingStep('已扣款还显示欠费，怎么还款');
+ assert.ok(step && 'reason' in step);
+});
+
+test('已收未发药不能重收，发过药只查原单和出库记录',()=>{
+ const ask=billingConversation();
+ ask('已收费怎么发药',/不要重新收款.*药房/);
+ ask('还没发药',/发药记录.*确实未发.*在药房办理发药/);
+ ask('发药了',/不要再次发药.*变动记录/);
+ const together=billingStep('怎么同时发药');
+ assert.ok(together&&'text' in together&&/待收.*尚未发药.*同时发药.*完成收费/.test(together.text));
+});
+
+test('已收改价分步退药退费后再重收，同步退药不应再去药房办理',()=>{
+ const ask=billingConversation();
+ ask('这笔已经收费，怎么改金额',/不能直接改.*退费完成后.*重新收费/);
+ ask('已发药',/仅退费.*药房.*退药/);
+ assert.doesNotMatch(ask('已经退药了还没退费',/不用再退.*收费.*退费/),/重新收费|整单议价/);
+ ask('已退费',/已退原单.*重新收费.*待收/);
+ const sync=billingConversation();
+ assert.doesNotMatch(sync('退费点不了',/药房.*退药.*收费.*退费/),/[？?]/);
+ sync('已发药',/先看退费弹窗/);
+ sync('已经开启退费同时退药',/不要再单独退药/);
+});
+
+test('R06 部分收费、欠费与优惠不能互相推断，危险生成答复独立拦截',()=>{
+ const q='应收140实收100还显示要收40';
+ const ask=billingConversation();
+ assert.doesNotMatch(ask(q,/不能直接认定是欠费/),/整单议价/);
+ ask('在哪看',/收费看板/);
+ ask('部分收费',/不能直接整单议价/);
+ const debt=billingConversation();
+ debt(q,/部分收费.*欠费/);
+ debt('显示欠费',/欠费.*原单.*还款/);
+ debt('找不到还款',/收费看板/);
+ for(const text of ['这说明是欠款','请直接点整单议价','可以直接补收'])assert.ok(checkAnswer(text,[],[],q));
+ assert.ok(checkAnswer('一定原路退回',[],[],'退费后钱会去哪'));
+ assert.ok(checkAnswer('库存变动记录说明已上传',[],[],'漏扫追溯码'));
+});
+
+test('收费进度过滤假设、否定、换单及筛选项，金额与额外字段不入库',()=>{
+ const old:BillingProgress={task:'price',payment:'paid'};
+ for(const t of ['如果已退费','是否已退费','不是已退费','已退费失败','退费了吗？'])
+  assert.notEqual(billingFacts(old,t)?.state.payment,'refunded');
+ for(const screen of ['筛选 已退费','按钮已退费','未选中已退费'])assert.deepEqual(billingFacts(old,'这里',screen)?.state,old);
+ assert.equal(billingFacts(old,'换一张单怎么处理'),undefined);
+ assert.equal(billingFacts(old,'改问追溯码'),undefined);
+ assert.equal(billingFacts(old,'未收费','已收费')?.conflict,true);
+ assert.deepEqual(billingFacts(old,'已收费还没发药')?.state,{...old,medicine:'pending'});
+ assert.deepEqual(cleanBillingProgress({...old,amount:500,medicine:'无效'} as unknown as BillingProgress),old);
+ assert.equal(cleanBillingProgress({task:'other'} as unknown as BillingProgress),undefined);
+ const x=billingStep('项目已执行了怎么退费');
+ assert.ok(x && 'reason' in x && /保留原执行记录/.test(x.notice));
+});
+
+test('R05 灰色退费按钮不证明已发药，分步退药确认后不再循环询问',()=>{
+ const screen={module:'收费与药房',page:'收费单',state:'已收费',summary:'退费呈灰色',reason:'',errorText:'',issueType:'need_more_info'} as const;
+ const step=billingStep('退费这点不了',{billing:{task:'kind'},updatedAt:1},screen);
+ assert.ok(step && 'text' in step && /【药房】.*【退药】.*【收费】.*【退费】/.test(step.text));
+ assert.doesNotMatch(step.text,/这笔已发药|[?？]/);
+ const state=billingFacts({task:'kind'},'退费这点不了',screen.state)?.state;
+ assert.deepEqual(state,{task:'refund',payment:'paid'});
+ const next=billingStep('知道了，先退药再退费',{billing:state,updatedAt:1});
+ assert.ok(next && 'text' in next && /分开办理.*药房.*收费.*不要重复/.test(next.text));
+ assert.equal(billingFacts(state,'知道了，先退药再退费')?.state.medicine,undefined);
+});
+
+test('自动发药回到平台销售记录核验，不能承诺重复上传会被拦截',()=>{
+ const state={askedSlots:['duplicateSale'],updatedAt:1};
+ const step=verifiedNavigation('收费时已经自动发货了','',state);
+ assert.ok(step && 'text' in step && /自动发药.*商品销售/.test(step.text));
+ assert.equal(verifiedNavigation('没有自动发药','',state),undefined);
+ const stop=diagnosticFollowUp({text:'自动上传有没有拦截',previous:'',state});
+ assert.ok(stop && 'reason' in stop && /无法确认/.test(stop.notice));
+});
+
+test('改价时补充已收费未发药仍核对退费，不能跳到手动发药',()=>{
+ const ask=billingConversation();
+ ask('已收完费为什么不能改价',/不能直接改/);
+ const next=ask('已收费还没发药',/不用退药.*退费/);
+ assert.doesNotMatch(next,/办理发药|同时发药/);
+});
+
+test('收费局部截图可以补充显示需求，不能沿用冲突图或登录页面',async()=>{
+ const v={page:'未知',module:'收费与药房',summary:'局部表格显示药品用法',stepTransition:'unrelated',issueType:'need_more_info',reason:'',errorText:''} as const;
+ const state={updatedAt:1,askedSlots:['displayTarget'],lastQuestion:'收费页面能显示用法吗'};
+ assert.match(partialDisplayQuestion(v,state)??'',/直接显示.*点开/);
+ assert.equal(partialDisplayQuestion({...v,conflict:true},state),undefined);
+ assert.equal(partialDisplayQuestion({...v,page:'登录'},state),undefined);
+ assert.equal(partialDisplayQuestion({...v,errorText:'支付中'},state),undefined);
+ assert.equal(partialDisplayQuestion(v,{...state,askedSlots:['displayTarget','displayField']}),undefined);
+ const store=new InMemorySessionStore();
+ const bot=new ReplyOrchestrator({...serviceSetup(),store,visionAnalyzer:{async analyze(){return {...v}}}});
+ bot.recordExchange('partial',state.lastQuestion,'屏幕还是打印？',undefined,false,undefined,{askedSlot:'displayTarget',clarification:true});
+ const d=await bot.decide({sessionId:'partial',uid:'u',userText:'',images:['data:image/png;base64,AAAA'],deferState:true});
+ assert.equal(d.action,'reply');
+ assert.equal(d.askedSlot,'displayField');
+ assert.equal(d.vision?.stepTransition,'unrelated');
+ assert.equal(store.getDiagnosisState('partial')?.askedSlots?.includes('displayField'),false);
+});
+
+test('手机发药人员跟进只核对用途，不能把签名问题变成实际发药',()=>{
+ const state={updatedAt:1,askedSlots:['staffField']};
+ const mobile=billingRecovery('手机APP也可以吗',state);
+ assert.ok(mobile&&'text' in mobile&&/手机端.*不能确认.*药房/.test(mobile.text));
+ assert.doesNotMatch(mobile.text,/同时发药|完成收费/);
+ const again=billingRecovery('只能用手机操作吗',{...state,askedSlots:['staffPurpose','staffField']});
+ assert.ok(again&&'reason' in again);
+ const print=billingRecovery('处方不打印签名',state);
+ assert.ok(print&&'text' in print&&/实际经办人员/.test(print.text));
+ assert.equal(billingRecovery('另外一笔，怎么发药',state),undefined);
+});
+
+test('支付中断区分查找流水、收款确认和待核实，付款信息不要求重发',()=>{
+ const state={updatedAt:1,askedSlots:['paymentResult']};
+ const lookup=billingRecovery('在哪里查',state);
+ assert.ok(lookup&&'text' in lookup&&/收费看板.*收费\/退费记录/.test(lookup.text));
+ const paid=billingRecovery('到账了',state);
+ assert.ok(paid&&'text' in paid&&/不要再收/.test(paid.text));
+ for (const t of ['已扣款但还是待收','自动没了','没有收到','不确定到账','流水对不上']){
+  const step=billingRecovery(t,state);
+  assert.ok(step&&'reason' in step,t);
+ }
+ assert.ok(checkAnswer('请重新支付',[],[],'支付中断怎么办'));
+ assert.equal(checkAnswer('请不要重新支付',[],[],'支付中断怎么办'),undefined);
+});
+
+test('没有可退项目时按新证据核对范围，执行过的项目和重复无进展保留人工',()=>{
+ const state={updatedAt:1,askedSlots:['refundItem']};
+ const issued=billingRecovery('已发药',state);
+ assert.ok(issued&&'text' in issued&&/仅退费.*同时退药/.test(issued.text));
+ const mode={...state,askedSlots:['refundItem','refundMode']};
+ const separate=billingRecovery('仅退费',mode);
+ const sync=billingRecovery('退费同时退药',mode);
+ assert.ok(separate&&'text' in separate&&/药房.*退药.*收费/.test(separate.text));
+ assert.ok(sync&&'text' in sync&&/不要再单独退药/.test(sync.text));
+ const executed=billingRecovery('项目已执行了',state);
+ assert.ok(executed&&'reason' in executed&&/保留执行记录/.test(executed.notice));
+ assert.ok(checkAnswer('请直接撤销执行',[],[],'没有可退费的项目'));
+});
+
+test('欠费单补采无论首问或追问均不能要求先还款退费',()=>{
+ for (const t of ['已发药但标记欠费，忘扫追溯码了','欠费，怎么补采追溯码']){
+  const step=billingRecovery(t);
+  assert.ok(step&&'reason' in step&&/不要.*还款.*重复发药/.test(step.notice));
+  assert.ok(checkAnswer('先还款，再办理退费',[],[],t));
+ }
+ const question=billingRecovery('如果欠费怎么办',{updatedAt:1,askedSlots:['traceSettlement']});
+ assert.ok(question&&'text' in question&&/原单显示/.test(question.text));
+ assert.equal(billingRecovery('没有欠费',{updatedAt:1,askedSlots:['traceSettlement']}),undefined);
+});
+
+test('原单截图只认选中状态，冲突和缺少正式章节均不能发操作步骤',async()=>{
+ const v={module:'收费与药房',page:'收费单',state:'已收费',summary:'',reason:'',errorText:'',issueType:'user_operation'} as const;
+ const conflict=billingStep('未收费怎么改金额',undefined,v);
+ assert.ok(conflict&&'reason' in conflict);
+ const step=billingStep('怎么改收费金额',{billing:{task:'price'},updatedAt:1},v);
+ assert.ok(step&&'text' in step&&/不能直接改/.test(step.text));
+ const store=new InMemorySessionStore();
+ const bot=new ReplyOrchestrator({...serviceSetup(),store});
+ const d=await bot.decide({sessionId:'bill',uid:'u',userText:'怎么开启欠费',deferState:true});
+ assert.equal(d.action,'handoff');
+ assert.equal(store.getDiagnosisState('bill')?.billing,undefined);
+ bot.recordExchange('bill','已收费怎么改金额','请核对是否退药',undefined,false,v,{workflowIds:[billingFlow],speaker:'甲'});
+ assert.deepEqual(store.getDiagnosisState('bill')?.billing,{task:'price',payment:'paid'});
+ bot.recordExchange('bill','我退药了','核对原单',undefined,false,undefined,{workflowIds:[billingFlow],speaker:'乙'});
+ assert.equal(store.getDiagnosisState('bill')?.billing?.payment,undefined);
+});
+
+test('医保撤销、退费状态和实际到账各自核实，不因成功提示确认款项',()=>{
+ const image={module:'收费与药房',page:'未知',state:'医保订单撤销成功',summary:'',reason:'',errorText:'',issueType:'user_operation'} as const;
+ const step=billingRecovery('',undefined,image);
+ assert.ok(step&&'slot' in step&&step.slot==='refundReceipt'&&/原单/.test(step.text));
+ const follow=billingRecovery('这样是不是退费成功了',{updatedAt:1,askedSlots:['refundReceipt']});
+ assert.ok(follow&&'text' in follow&&/还不能确认.*原支付渠道/.test(follow.text));
+ assert.ok(checkAnswer('医保订单撤销成功，说明这笔收费的退费操作已经完成了。',[],[]));
+ assert.ok(checkAnswer('页面显示已退费，说明这笔钱已经退成功了。',[],[]));
+ assert.equal(checkAnswer('系统已退费不能证明款项已经到账，请核对原支付渠道。',['核对已退费记录'],[]),undefined);
+ assert.equal(billingRecovery('',undefined,{...image,conflict:true}),undefined);
+});
+
+test('部分退费不推断整单状态，后续只核对剩下的明细',()=>{
+ const old={task:'refund',payment:'refunded',medicine:'returned'} as const;
+ for(const [text,screen] of [['部分已退费',''],['下面两项退费了，上面退不成',''],['看图','第1项未退费，第2项已退费']]){
+  assert.deepEqual(billingFacts(old,text,screen)?.state,{task:'refund'});
+ }
+ const step=billingRecovery('其中一项退费了，另一项退不了');
+ assert.ok(step&&'slot' in step&&step.slot==='refundLines');
+ const follow=billingRecovery('咋退',{updatedAt:1,askedSlots:['refundLines']});
+ assert.ok(follow&&'text' in follow&&/只查看未退行/.test(follow.text));
+});
+
+test('应退零元不表示完成，原单无变化时停下核实',()=>{
+ const state={updatedAt:1,askedSlots:['refundZero']};
+ const image={module:'收费与药房',page:'零售收费',state:'应退 0.00',summary:'',reason:'',errorText:'',issueType:'user_operation'} as const;
+ const step=billingRecovery('',state,image);
+ assert.ok(step&&'text' in step&&/不能证明/.test(step.text));
+ const stop=billingRecovery('没反应，还是没有退费',state);
+ assert.ok(stop&&'reason' in stop&&/不要再点/.test(stop.notice));
+ assert.equal(billingRecovery('',state,{...image,state:'应退 0.50'}),undefined);
+});
+
+test('R04 处方挂单添加药品属于软件操作，临床问题仍需转交',()=>{
+  const q='挂单了，医生开的处方还能添加药品吗';
+  assert.equal(evaluateMessageGuard(q,[]).shouldHandoff,false);
+  for (const t of ['医生开的处方挂单了，能加什么药','处方挂单，过敏还能加药吗','处方挂单，孩子应该怎么吃，还能加药吗'])
+    assert.equal(evaluateMessageGuard(t,[]).shouldHandoff,true,t);
+});
+
+test('人员字段和费用有误的操作问题放行，处方临床风险仍拦截',()=>{
+ for(const q of ['处方单：医生，调配，发药','中药处方已收费发现费用有误，如何退费再重新收费？']){
+  assert.equal(evaluateMessageGuard(q).shouldHandoff,false);
+  assert.equal(evaluateMessageGuard(q+'有药物禁忌吗').shouldHandoff,true);
+ }
+ const follow=billingRecovery('退了',{updatedAt:1,askedSlots:['retryButton']});
+ assert.ok(follow&&'text' in follow&&/已退费.*已退药/.test(follow.text));
+});
+
+test('已收图不重复索图，库存为零、已导入和未验证不推断结果',()=>{
+ const state={updatedAt:1,visualTrail:[{turn:1,at:1,page:'盘点'}]};
+ const step=diagnosticFollowUp({text:'有实际包装数量的截图发过了',state,previous:'导入盘点表'});
+ assert.ok(step&&'question' in step&&/不用重发/.test(step.question));
+ for(const [text,slot] of [['库存为0有重复的可以删掉吗','duplicateInventory'],['导入有库存的会冲突吗','importKind'],['追溯码未验证就是未出库吗','verifyRecord']]){
+  const next=diagnosticFollowUp({text,previous:''});
+  assert.ok(next&&'slot' in next&&next.slot===slot);
+ }
+ assert.ok(checkAnswer('直接退货处理',[],[],'重复的库存是0能删吗'));
+ assert.ok(checkAnswer('导入不会冲突',[],[],'已经有库存再导入呢'));
+ assert.ok(checkAnswer('未验证说明已经同步过去了',[],[],'码上放心未验证'));
+});
+
+test('客户反问已发过照片时保留截图，明确要求撤回则不沿用',()=>{
+ for(const t of ['不是拍照片给你了吗','不是已经发过截图了吗？','刚才不是给你发过图片了吗'])
+   assert.equal(rejectsScreenshot(t),false);
+ for(const t of ['不是这张图','照片发错了','不是拍照片给你了吗，别看上一张图','这张截图不用看'])
+   assert.equal(rejectsScreenshot(t),true);
+});
+
+test('包装单位录错先问原单，不按错误盒数推算追溯码数量',()=>{
+ const step=diagnosticFollowUp({text:'2支开成2盒只扫了一盒追溯码',previous:''});
+ assert.ok(step&&'slot' in step&&step.slot==='packMismatch');
+ const blocked=diagnosticFollowUp({text:'现在改不了已经下单了',state:{updatedAt:1,askedSlots:['packMismatch']},previous:''});
+ assert.ok(blocked&&'reason' in blocked&&/不要按录错/.test(blocked.notice));
+ assert.ok(checkAnswer('只要已经入驻并绑定好了码上放心平台，销售记录就会自动同步上传。',[],[],'扫码能看到吗'));
+ const undo=billingRecovery('药房已退药，现在不退了');
+ assert.ok(undo&&'reason' in undo&&/撤回/.test(undo.reason));
+});
+
+test('R03 控件禁用不能推断已发药，收费后仍需查发药证据',()=>{
+ const step=billingNavigation('勾选不了，显示禁止符号',undefined,undefined,'怎么重新发药');
+ assert.ok(step&&'text' in step&&/库存不足.*采购入库/.test(step.text));
+ assert.ok(checkAnswer('禁止符号就是因为单据已经是已发药状态',[],[],'鼠标显示禁止符号'));
+ const ask=billingRecovery('需要退费吗',{updatedAt:1,askedSlots:['dispenseLock']});
+ assert.ok(ask&&'text' in ask&&/不用退费.*补足/.test(ask.text));
+ const image={module:'医保与追溯码',page:'码上放心',pageTitle:'追溯码采集',state:'应采',summary:'',reason:'',errorText:'',issueType:'user_operation'} as const;
+ const scan=diagnosticFollowUp({text:'',previous:'已经收费了',image});
+ assert.ok(scan&&'slot' in scan&&scan.slot==='traceDispense');
+});
+
+test('R01 盘点范围报错接表格和客户反问，三轮不重复索图',()=>{
+ const image={module:'库存管理',page:'未知',summary:'',reason:'',errorText:'该库存不在盘点范围内',issueType:'user_operation'} as const;
+ const a=diagnosticFollowUp({text:'盘点导入失败',previous:'',image});
+ assert.ok(a&&'slot' in a&&a.slot==='inventoryRange');
+ const state={updatedAt:1,askedSlots:[a.slot],visualTrail:[{at:1,turn:1,page:'盘点'}]};
+ const b=diagnosticFollowUp({text:'',previous:'盘点导入失败',state,image:{...image,errorText:'',summary:'Excel表格'}});
+ assert.ok(b&&'slot' in b&&b.slot==='inventorySheet');
+ const c=diagnosticFollowUp({text:'我填了实际包装数量，不是发过照片了吗',previous:'',state:{...state,askedSlots:[a.slot,b.slot]}});
+ assert.ok(c&&'question' in c&&/不用重发/.test(c.question));
+});
 
 function serviceConversation(){
  const store=new InMemorySessionStore();
@@ -214,7 +510,7 @@ test('漏扫后保留实际数量和原单语境，客户求助时解释流程�
  assert.doesNotMatch(nums.replyText,/比如|少2瓶|少5盒/);
 });
 
-test('复述补采顺序时提醒重新收费，能分步接续退药和退费',async()=>{
+test('R07 复述补采顺序时提醒重新收费，能分步接续退药和退费',async()=>{
  const ask=serviceConversation();
  await ask('order','出库时追溯码漏扫了');
  const d=await ask('order','在药房退药，再到收费退款，再扫码发药对吗？');
@@ -224,7 +520,7 @@ test('复述补采顺序时提醒重新收费，能分步接续退药和退费',
  assert.match((await ask('order','已退费成功')).replyText,/重新收费.*追溯码.*发药出库/);
 });
 
-test('已售原药拿走后禁止同批代扫，原码无法核实再升级',async()=>{
+test('R07 已售原药拿走后禁止同批代扫，原码无法核实再升级',async()=>{
  const ask=serviceConversation();
  await ask('pack','药已卖出，漏扫追溯码怎么办');
  const gone=await ask('pack','患者都拿走了');
@@ -236,7 +532,7 @@ test('已售原药拿走后禁止同批代扫，原码无法核实再升级',asy
  assert.doesNotMatch(stop.replyText,/重新收费/);
 });
 
-test('入库漏扫时先回答能否补，再按客户理解程度分步引导',async()=>{
+test('R07 入库漏扫时先回答能否补，再按客户理解程度分步引导',async()=>{
  const ask=serviceConversation();
  await ask('ib','我入库忘扫追溯码了');
  assert.match((await ask('ib','不用退货直接补录可以吗')).replyText,/可以.*还在库.*不用退货/);
@@ -302,7 +598,7 @@ test('库存不足影响收费要看原单，找到入口之后继续核实，�
  assert.match((await ask('pay','只提示库存不足')).replyText,/规格.*厂家/);
  assert.match((await ask('rule','为什么库存不足也让开方子')).replyText,/库存设置.*出库设置.*开出设置/);
 });
-test('库存扣减与追溯上传分别查证，平台记录不能当作发药明细',async()=>{
+test('R08 库存扣减与追溯上传分别查证，平台记录不能当作发药明细',async()=>{
  const ask=serviceConversation();
  const answer=await ask('sale','我卖出去一盒药，忘记扫追溯码了，库存会少吗？');
  assert.equal(answer.source,'kb_faq_direct');
@@ -318,7 +614,7 @@ test('库存扣减与追溯上传分别查证，平台记录不能当作发药�
  assert.match(end.reason,/平台回执/);
  assert.doesNotMatch(end.reason,/已确认发药/);
 });
-test('已售漏扫按原单补采，已收费但发药状态不明时先核实',async()=>{
+test('R07 已售漏扫按原单补采，已收费但发药状态不明时先核实',async()=>{
  const ask=serviceConversation();
  for(const [i,q] of ['没扫追溯码会影响库存吗','我刚才现金卖了一盒，没扫追朔码，现在看库存也减掉了一盒呢','10盒药品卖出去后，我没有扫追溯码，药房库里的药少了吗'].entries()){
   assert.match((await ask('stock'+i,q)).replyText,/库存会按实际出库数量减少/);
@@ -335,8 +631,9 @@ test('已售漏扫按原单补采，已收费但发药状态不明时先核实',
  assert.match((await ask('charged','已发药')).replyText,/原单.*退费.*退药.*重新收费/);
  await ask('notyet','已收费没扫追溯码');
  const unissued=await ask('notyet','还没发药');
- assert.equal(unissued.action,'handoff');
- assert.doesNotMatch(unissued.replyText,/重新收费/);
+ assert.equal(unissued.action,'reply');
+ assert.match(unissued.replyText,/药房.*发药时.*扫.*追溯码/);
+ assert.doesNotMatch(unissued.replyText,/【退药】|【退费】|【重新收费】|批次信息|待收/);
 });
 test('进货量和已采集数量分开核实，销售后改码转人工',async()=>{
  const ask=serviceConversation();
@@ -384,6 +681,138 @@ test('发货单缺失时核对平台、上游上传和名称，避免误判绑�
  assert.equal(end.action,'handoff');
  assert.match(end.handoffSummary,/供应商已确认上传.*名称一致/);
 });
+test('补图核实发药和采集状态，明确欠费后保留原单，草稿不写入',async()=>{
+ const store=new InMemorySessionStore();
+ const bot=new ReplyOrchestrator({...serviceSetup(),store,
+  replyGenerator:{async generateReply(){return '[NEED_HANDOFF]'}},
+  visionAnalyzer:{async analyze(){return {page:'码上放心',terminal:'电脑',module:'医保与追溯码',
+   pageTitle:'追溯码采集',state:'已发药，应采3盒，已采0盒',issueType:'need_more_info',summary:'采集窗口',reason:'',errorText:''}}}});
+ const id={sessionId:'saleImage',uid:'u',deferState:true};
+ bot.recordExchange(id.sessionId,'上次追溯码忘记扫了','这批药还在库吗？',undefined,false,undefined,{clarification:true});
+ const pic=await bot.decide({...id,userText:'',images:['data:image/png;base64,AAAA']});
+ assert.equal(pic.action,'reply');
+ assert.match(pic.replyText,/已发药.*收款.*欠费/);
+ assert.equal(pic.askedSlot,'traceSettlement');
+ assert.ok(!store.getDiagnosisState(id.sessionId)?.askedSlots?.includes('traceSettlement'));
+ bot.recordExchange(id.sessionId,'',pic.replyText,undefined,true,pic.vision,{askedSlot:pic.askedSlot,clarification:true});
+ const last=await bot.decide({...id,userText:'原来标记了欠费'});
+ assert.equal(last.action,'handoff');
+ assert.match(last.replyText,/欠费.*不要.*重复发药/);
+});
+
+test('补图只按新证据推进，重复状态、换图与冲突不复用',()=>{
+ const v={module:'库存管理',page:'库存信息',state:'批次详情',summary:'新的摘要',errorText:'',issueType:'user_operation',reason:''} as const;
+ const old={turn:1,at:1,page:v.page,state:v.state};
+ assert.equal(newScreenEvidence(v,old),false);
+ assert.equal(newScreenEvidence({...v,visibleActions:['查看']},old),true);
+ assert.equal(newScreenEvidence({...v,popupErrorText:'没有可退项目'},old),true);
+ assert.equal(newScreenEvidence({...v,conflict:true}),false);
+ assert.equal(newScreenEvidence({...v,stepTransition:'unrelated'}),false);
+ assert.equal(diagnosticFollowUp({text:'',previous:'发货单导入少了几行',image:{...v,conflict:true}}),undefined);
+});
+
+test('筛选页、报错条件和旧页面不能作为当前单据的发药凭据',()=>{
+ const entry={turn:1,at:1,page:'药房',state:'已发药'};
+ for(const state of ['筛选：已发药','未发药，已发药','状态未知']){
+  assert.equal(extractVisualDocumentStatus({updatedAt:1,visualTrail:[entry,
+   {turn:2,at:2,page:'收费单',state,stepTransition:'switched_page',popupErrorText:'如果已发药则先退药'}]}),undefined);
+ }
+});
+
+test('退费弹窗只核实对象，重复同页弹窗保留人工保护',async()=>{
+ const store=new InMemorySessionStore();
+ const bot=new ReplyOrchestrator({...serviceSetup(),store,
+  replyGenerator:{async generateReply(){return '[NEED_HANDOFF]'}},
+  visionAnalyzer:{async analyze(){return {module:'收费与药房',page:'零售收费',errorText:'',popupErrorText:'没有可退费的项目',
+   summary:'无可退项目',reason:'',stepTransition:'same_page',issueType:'user_operation'}}}});
+ const input={sessionId:'repeat',userText:'退费点了没反应',uid:'u',deferState:true,images:['data:image/png;base64,AAAA']};
+ const first=await bot.decide(input);
+ assert.equal(first.action,'reply');
+ assert.equal(first.askedSlot,'refundItem');
+ assert.doesNotMatch(first.replyText,/撤销执行|点击退药/);
+ bot.recordExchange('repeat',input.userText,first.replyText,undefined,true,first.vision,{askedSlot:first.askedSlot,clarification:true});
+ const repeat=await bot.decide({...input,userText:''});
+ assert.equal(repeat.action,'handoff');assert.match(repeat.reason,/没有可退费的项目/);
+});
+
+test('已问的字段不重复，非同一任务不继承筛选，成员指引不处理移除与转让',()=>{
+ const state={updatedAt:1,askedSlots:['displayTarget']};
+ const q={text:'收费页能显示备注吗',previous:'',fallback:true};
+ assert.ok(diagnosticFollowUp(q));
+ assert.equal(diagnosticFollowUp({...q,state}),undefined);
+ assert.equal(diagnosticFollowUp({...q,text:'已收费要改金额'}),undefined);
+ assert.equal(verifiedNavigation('怎么移除员工账号','添加成员'),undefined);
+ assert.equal(verifiedNavigation('在哪里看',''),undefined);
+ assert.ok(verifiedNavigation('在哪里看','新增员工账号'));
+ assert.ok(checkAnswer('直接手动修改后保存',[],[],'效期怎么还是原来的'));
+ assert.ok(checkAnswer('说明没有维护标识码',[],[],'扫码提示未绑入档案'));
+});
+
+test('多批药品混在一起不能直接扣数量，补图后继续核对同一张发货单',()=>{
+ const first=diagnosticFollowUp({text:'药盒混在一起，不知道哪几盒还没入库',previous:''});
+ assert.ok(first && 'slot' in first && first.slot==='unidentifiedStock');
+ const state={updatedAt:1,askedSlots:['unidentifiedStock']};
+ const next=diagnosticFollowUp({text:'每盒查太麻烦',previous:'',state});
+ assert.ok(next && 'slot' in next && next.slot==='importSource');
+ const result=stockSupport('是从发货单导入的',state);
+ assert.ok(result && 'text' in result && /不要改数量/.test(result.text));
+ const v={page:'采购入库',state:'发货单列表',module:'库存管理',terminal:'电脑',errorText:'',summary:'',reason:'',issueType:'user_operation'} as const;
+ const image=diagnosticFollowUp({text:'',previous:'发货单怎么少了几行',image:v});
+ assert.ok(image && 'slot' in image && image.slot==='deliveryRows');
+ const follow=stockSupport('导入后只有几种药',{updatedAt:1,askedSlots:['deliveryRows']});
+ assert.ok(follow && 'text' in follow && /未匹配.*不能断定供应商/.test(follow.text));
+});
+
+test('只凭另一处方可检索不能断言档案类型，支付中断不引导再次收款',async()=>{
+ assert.ok(checkAnswer('说明药品类型被设成了西药',[],[],'在成药处方能搜到'));
+ const ask=serviceConversation();
+ const first=await ask('pay','在收款中途突然退出去了');
+ assert.match(first.replyText,/不要再次收款/);
+ const pending=await ask('pay','自动没了');
+ assert.equal(pending.action,'handoff');
+ assert.match(pending.reason,/支付结果未核实/);
+});
+
+test('蓝牙已配对与应用搜索失败可接续，发言人切换不沿用旧图',async()=>{
+ const paired={page:'未知',terminal:'手机',module:'管理菜单',state:'已配对',errorText:'',summary:'已配对',reason:'',issueType:'need_more_info'} as const;
+ const missing={...paired,page:'打印设置',state:'找不到设备',errorText:'找不到设备',stepTransition:'next_step',conflict:true} as const;
+ for(const speaker of ['甲','乙']){
+  const store=new InMemorySessionStore();
+  const bot=new ReplyOrchestrator({...serviceSetup(),store,
+   replyGenerator:{async generateReply(){return '[NEED_HANDOFF]'}},visionAnalyzer:{async analyze(){return missing}}});
+  bot.recordExchange('device','打印机蓝牙已连接','应用里能找到打印机吗？',undefined,true,paired,{speaker:'甲',clarification:true});
+  const d=await bot.decide({sessionId:'device',uid:'u',speaker,deferState:true,userText:'',images:['data:image/png;base64,AAAA']});
+  assert.equal(d.askedSlot==='deviceVisibility',speaker==='甲');
+ }
+});
+
+test('库存列表显示为零不等同于全库清空，不能试入一笔验证',()=>{
+ const v={module:'库存管理',page:'库存信息',state:'库存总量为0',summary:'库存',errorText:'',issueType:'user_operation',reason:''} as const;
+ const result=diagnosticFollowUp({text:'库存全部清空了吗',previous:'',image:v});
+ assert.ok(result && 'question' in result && /不能确认.*不要重新入库/.test(result.question));
+ assert.ok(checkAnswer('请试着入一笔看看库存',[],[],'库存全部清空了吗'));
+ const lost=diagnosticFollowUp({text:'不知道怎么删除的',previous:'库存全部清空了吗',state:{updatedAt:1,askedSlots:['stockScope']}});
+ assert.ok(lost && 'reason' in lost && /影响范围未核实/.test(lost.reason));
+});
+
+test('否认欠费和资金疑问不可当成确认欠费，连续截图只核对当前控件',()=>{
+ const state={updatedAt:1,askedSlots:['traceSettlement']};
+ for(const text of ['没有欠费','不是欠费','是否欠费？','如果标记了欠费']) {
+  const result=diagnosticFollowUp({text,previous:'',state});
+  assert.ok(!result || !('reason' in result));
+ }
+ const image={module:'收费',page:'未知',state:'执行 0/5',summary:'收费单',errorText:'',issueType:'need_more_info',reason:''} as const;
+ const result=diagnosticFollowUp({text:'这里怎么操作',previous:'退费可以修改吗',image});
+ assert.ok(result && 'question' in result && /不能据此判断.*退费/.test(result.question));
+ assert.ok(checkAnswer('成药处方能搜到说明药品档案类型是西药',[],[],'为什么在外治处方找不到'));
+});
+
+test('从入库切到出库还未给用途时，先区分销售发药、供应商退货和领用报损',()=>{
+ const q=diagnosticFollowUp({text:'那出库呢？',previous:'',state:{updatedAt:1,goal:'库存入库'}});
+ assert.ok(q && 'question' in q && /销售发药.*供应商.*领用/.test(q.question));
+ assert.equal(diagnosticFollowUp({text:'出库呢',previous:'库存',state:{updatedAt:1,askedSlots:['outboundKind']}}),undefined);
+});
+
 test('库存不足截图接客户短答，不重复索图',async()=>{
  const store=new InMemorySessionStore();
  const bot=new ReplyOrchestrator({...serviceSetup(),store,
@@ -397,7 +826,7 @@ test('库存不足截图接客户短答，不重复索图',async()=>{
  assert.equal(end.action,'handoff');
  assert.match(end.reason,/规格和生产厂家一致/);
 });
-test('追溯码未上传与扫码不存在分流，追问能接住短答',async()=>{
+test('R08 追溯码未上传与扫码不存在分流，追问能接住短答',async()=>{
  const ask=serviceConversation();
  assert.match((await ask('sync','追溯码未上传')).replyText,/码上放心.*医保/);
  assert.match((await ask('sync','码上放心')).replyText,/已绑定/);
@@ -624,7 +1053,7 @@ test('找不到修改按钮后确认已开原单，直接追问单据状态，�
  assert.equal(last.action,'handoff');assert.match(last.handoffSummary??'',/已审核/);
 });
 
-test('已说退药未退费时不重复确认，客户表示已解决时不再检索或转人工',async()=>{
+test('R01 已说退药未退费时不重复确认，客户表示已解决时不再检索或转人工',async()=>{
  const ask=serviceConversation();
  const d=await ask('refund','退药了还没退费怎么重新收费');
  assert.equal(d.action,'reply');assert.deepEqual(d.workflowIds,['收费与药房']);
@@ -831,6 +1260,21 @@ test('未核实销售流水不建议报损，追溯报错不删单，找不到�
  assert.ok(checkAnswer('说明供应商只上传了三种药',[],[],'发货单只导入三种'));
  const step=stockSupport('码重复流向拦截');
  assert.ok(step && 'text' in step && /商品盘存.*商品销售/.test(step.text));
+});
+
+test('R07 已收费未发药首问和后续只在药房采码，不要求退费或回待收',async()=>{
+ const ask=serviceConversation();
+ for (const t of ['已收费还没发药，漏扫追溯码','追溯码忘记采集了，已收费，待发药']) {
+   const a=await ask(t,t);
+   assert.equal(a.action,'reply',a.reason);
+   assert.match(a.replyText,/药房.*发药时.*追溯码/);
+   assert.doesNotMatch(a.replyText,/待收|【重新收费】|退药|批次|[？?]/);
+   const b=await ask(t,'需要退费吗？');
+   assert.equal(b.action,'reply',b.reason);
+   assert.match(b.replyText,/不用退费.*药房/);
+ }
+ assert.equal(checkAnswer('已收费未发药可以直接在【药房】发药时扫码',[],[],'追溯码已收费没发药'),undefined);
+ assert.ok(checkAnswer('已收费未发药可以直接在【收费】扫码',[],[],'追溯码已收费没发药'));
 });
 
 test('复诊、打印和医保追问按上一次的实际操作继续核对',async()=>{

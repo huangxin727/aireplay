@@ -1,3 +1,4 @@
+import { heldOrderRules } from './confirmedRules.js';
 import type { WorkflowProcessSpec } from './workflowSpecs.js';
 
 // 同一模块内的操作可能需要完全不同的单据和操作条件。这里只描述正式流程中的分支。
@@ -7,7 +8,8 @@ export const operationSpecs: readonly WorkflowProcessSpec[] = [
     routingPatterns:[/收费.*挂单/],
     preconditions:['患者暂时不能付款，需要保留当前收费单。'],
     steps:['点击挂单。','患者回来后，在收费页面右下角点击收费继续处理。'],
-    exceptions:[{symptom:/扣款|支付中|已付款/,label:'付款结果不明',guidance:'先核实交易状态，避免重复收款。',escalate:true}],
+    exceptions:[{symptom:/修改处方|改处方|加药|添加药品|加项目|添加项目/,label:'挂单后修改处方',guidance:heldOrderRules.unknown},
+      {symptom:/扣款|支付中|已付款/,label:'付款结果不明',guidance:'先核实交易状态，避免重复收款。',escalate:true}],
   },
   {
     workflowId:'医疗收费票据打印', module:'打印设备',

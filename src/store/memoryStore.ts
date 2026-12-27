@@ -1,3 +1,4 @@
+import { cleanBillingProgress, type BillingProgress } from '../domain/billingProgress.js';
 import { cleanTraceProgress, type TraceProgress } from '../domain/traceProgress.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -77,6 +78,52 @@ const SAFE_ASKED_SLOTS = new Set<string>([
   'docType',
   'actionGoal',
   'operationImpact',
+  'deliveryRows',
+  'unidentifiedStock',
+  'importSource',
+  'turnoverRows',
+  'displayField',
+  'executionTarget',
+  'stockScope',
+  'drugSearchScope',
+  'traceSettlement',
+  'traceCountScope',
+  'traceCountBreakdown',
+  'receiptPosted',
+  'receiptLine',
+  'billCheck',
+  'returnCodes',
+  'returnPosted',
+  'traceLookup',
+  'refundItem',
+  'refundCheck',
+  'refundScope',
+  'refundReceipt', 'refundLines', 'refundZero', 'billRetry', 'retryButton', 'staffPrint',
+  'importKind', 'inventoryPhoto', 'verifySelection', 'verifyRecord', 'duplicateInventory', 'duplicateReason',
+  'inventoryRange', 'inventorySheet', 'dispenseLock',
+  'packMismatch', 'traceDispense', 'traceSyncCheck', 'syncWait', 'syncResult', 'traceIdentifier',
+  'refundMode',
+  'paymentLedger',
+  'staffPurpose',
+  'loadingScope',
+  'loginStep',
+  'deviceVisibility',
+  'staffField',
+  'displayTarget',
+  'outboundKind',
+  'memberKind',
+  'branchScope',
+  'branchField',
+  'duplicateSale',
+  'inventoryGoal',
+  'receiptMethod',
+  'receiptInput',
+  'loginProduct',
+  'staffGoal',
+  'recordKind',
+  'paymentResult',
+  'permissionControl',
+  'saveFeedback',
   'orderOpened',
   'orderStatus',
   'editButton',
@@ -242,6 +289,7 @@ function sanitizeVisualTrail(
 }
 
 export interface SessionDiagnosisState {
+  billing?: BillingProgress;
   trace?: TraceProgress;
   startedAt?: number;
   /** 仅记录七鱼已确认发送的问题，按首次发送日期归属。 */
@@ -300,6 +348,7 @@ export function mergeDiagnosis(
         ? undefined
         : sanitizeAskedSlots([...(prev?.askedSlots ?? []), ...patch.askedSlots]);
   const next: SessionDiagnosisState = { ...prev, ...patch, updatedAt: now };
+  if (next.billing) next.billing=cleanBillingProgress(next.billing);
   if (next.trace) next.trace=cleanTraceProgress(next.trace);
   if (mergedAskedSlots?.length) next.askedSlots = mergedAskedSlots;
   else delete next.askedSlots;
@@ -802,6 +851,7 @@ export class FileBackedSessionStore extends InMemorySessionStore {
         const safeMuteReason = sanitizeMuteReason(compact.muteReason);
         return {
           ...compact,
+          billing:cleanBillingProgress(compact.billing),
           trace:cleanTraceProgress(compact.trace),
           docType: safeDocType,
           actionGoal: safeActionGoal,

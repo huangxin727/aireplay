@@ -8,7 +8,9 @@ import {
   isSearchPlanMissingSuppressed,
   planNextQuestion,
 } from '../src/ai/questionPlanner.js';
-import { interpretScreenshot } from '../src/ai/screenshot.js';
+import { hasSpecificOperationalQuestion, interpretScreenshot } from '../src/ai/screenshot.js';
+import { checkAnswer } from '../src/ai/answerCheck.js';
+import { evaluateMessageGuard } from '../src/ai/guard.js';
 import type { SessionDiagnosisState } from '../src/store/memoryStore.js';
 import type { VisionAnalysis } from '../src/ai/vision.js';
 
@@ -123,4 +125,54 @@ test('Wave 4: 真正跨业务域硬矛盾（如问退费退药却发无关采购
 
   const terminalConflict = interpretScreenshot('我在手机上操作入库单改不了', stockVision, 1);
   assert.equal(terminalConflict.conflict, true, '手机文字配电脑端采购入库单仍保留终端冲突保护');
+});
+
+test('因果直导优化：明确操作疑问识别、真实系统菜单白名单与软件显示护栏放行', () => {
+  // 1. 明确系统操作疑问识别（带无红字报错截图时直通检索，不触发空泛反问）
+  assert.equal(hasSpecificOperationalQuestion('为什么这个药有库存,但开方调不出来?'), true);
+  assert.equal(hasSpecificOperationalQuestion('为什么库存总量和可售库存数不一样'), true);
+  assert.equal(hasSpecificOperationalQuestion('确定收费以后 为什么会出现药房发药?'), true);
+  assert.equal(hasSpecificOperationalQuestion('平板能连接打印机打印吗'), true);
+  // 纯名词、纯指代或空泛催问仍保持追问
+  assert.equal(hasSpecificOperationalQuestion('库存信息'), false);
+  assert.equal(hasSpecificOperationalQuestion('就是这种的'), false);
+  assert.equal(hasSpecificOperationalQuestion('麻烦给看一下怎么回事'), false);
+
+  // 2. 真实系统菜单地图白名单与解释性“状态重置/盘点中”不被 checkAnswer 误杀，虚构菜单仍严格拦截
+  const sources = ['已收费的处方无法直接修改，需先办理退费退药后重新收费回到待收状态。'];
+  assert.equal(
+    checkAnswer('退费不是作废处方哦，请先在【收费】完成退费退药把单据状态重置，再点【重新收费】回【问诊】修改（可在【管理-收费设置】确认退费同时退药）。', sources, [], '退费的就是作废处方,对吗'),
+    undefined,
+  );
+  assert.equal(
+    checkAnswer('请打开【系统高级诊断工具】操作。', sources, []),
+    '菜单或按钮缺少资料依据',
+  );
+
+  // 3. 软件界面字段显示与挂单流程提及处方放行，真实用药剂量仍拦截
+  assert.equal(evaluateMessageGuard('不显示怎么服用').shouldHandoff, false);
+  assert.equal(evaluateMessageGuard('欠费都可以,挂单提出来能加就不用重新写处方了').shouldHandoff, false);
+  assert.equal(evaluateMessageGuard('打印处方，药吃几片').shouldHandoff, true);
+
+  // 4. 平板打印系统边界（安卓支持、苹果不行、鸿蒙看适配性）护栏校验
+  const tabletSources = [
+    '平板能否连接打印机打印取决于平板操作系统：1）安卓（Android）系统的平板支持连接打印机进行打印；2）苹果平板（iPad / iOS 系统）不支持打印；3）鸿蒙（HarmonyOS）系统的平板需要看具体系统版本与打印机型号的适配性。',
+  ];
+  assert.ok(
+    checkAnswer('平板端目前不支持直接连接打印机，建议换电脑操作。', tabletSources, [], '平板能连接打印机打印吗'),
+    '一刀切说所有平板都不支持打印必须被拦截纠偏',
+  );
+  assert.ok(
+    checkAnswer('苹果iPad可以直接连接打印机打印。', tabletSources, [], 'iPad能打印吗'),
+    '宣称苹果平板支持打印必须被拦截',
+  );
+  assert.equal(
+    checkAnswer(
+      '安卓系统的平板是可以连接打印机打印的；苹果iPad不支持打印；如果是鸿蒙系统平板则需要看具体机型与打印机的适配性。',
+      tabletSources,
+      [],
+      '平板能连接打印机打印吗',
+    ),
+    undefined,
+  );
 });

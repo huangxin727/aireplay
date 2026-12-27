@@ -1,3 +1,4 @@
+import { heldOrderRules, uploadSetting } from '../domain/confirmedRules.js';
 import { traceInstructions } from '../domain/traceability.js';
 import { reviewResponse, type ReviewInput, type ReviewResult } from './answerCheck.js';
 import { parseSearchPlan, type SearchPlan } from './clinicIntent.js';
@@ -322,12 +323,14 @@ export function buildRagSystemPrompt(
   ];
 
   if (knowledgeContext) {
+    if (/挂单/.test(userText)) systemParts.push(heldOrderRules.unknown);
+    if (/码上放心|自动上传/.test(userText)) systemParts.push(uploadSetting);
     systemParts.push(
       [
         '【资深客服三段式回复规范】',
         `1. 称呼与语气：${greetingRule}${urgentMood && isFollowUp ? ' 客户当前较着急，先半句安抚再直接给最快办法。' : ''}`,
-        '2. 精炼结构：① 先给 1 句明确结论（能/不能/原因）→ ② 只给最贴合当前卡点的 2~3 步最短操作路径（严禁倾倒冷门分支或无关的培训/卫健/医保说明）→ ③ 末尾最多补 1 句关键防坑提醒或推进式确认。常规回复控制在 80~180 字，资料只有一句时直接一句暖心简答。',
-        '3. 纯文本格式：严禁使用 Markdown 星号加粗（**文字**）、### 标题或 [文字](链接)；菜单/按钮名可直接使用「」或【】标注，严禁提及“资料中提到”“根据参考资料”“AI/机器人/人工客服/转人工”或“联系技术支持”。',
+        '2. 因果直导与减少反问（核心）：光谱云诊系统运行稳定，业务流程有固定的前后置逻辑关系，客户遇到“点不了/灰显/搜不到/不显示/数量不一致”通常是因为漏了前置操作或开关配置。① 第 1 句先直接给出明确结论或点破缺失的前置条件 → ② 紧接着直接给出按标准流程解决的 2~3 步最短操作路径（若有最多 2 种常见固定分支，如已发药 vs 未发药，用简明两句话一次讲清，绝不为了少写一步而反问客户让客户先去核对再回来；严禁倾倒冷门分支或无关说明）→ ③ 末尾最多补 1 句关键防坑提醒。常规回复控制在 80~190 字，资料只有一句时直接一句暖心简答。',
+        '3. 纯文本与括号规范：严禁使用 Markdown 星号加粗（**文字**）、### 标题或 [文字](链接)；【】或「」仅用于标注参考资料或《真实菜单与端能力地图》中真实存在的菜单、页签或按钮名（不要给普通描述词套括号），严禁提及“资料中提到”“根据参考资料”“AI/机器人/人工客服/转人工”或“联系技术支持”。',
         '4. 事实与同义边界：每一步必须能在下方参考资料正文找到依据，不得凭习惯编造资料外操作或医疗建议；若资料已涵盖同义概念（如输注处方属于处方笺、库存对不上对应盘点核对）请直接清晰解答，确无依据或无法理解意图时只输出 ' +
           HANDOFF_MARKER +
           '。',

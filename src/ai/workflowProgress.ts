@@ -31,6 +31,9 @@ export function workflowProgress(state: SessionDiagnosisState, input: string): C
       return;
     case '收费后库存未变化':
       if (!/发药/.test(prior)) return;
+      if (/^药房(?:是)?有的?$/.test(fact))
+        return {id:state.workflowId,route:'收费后库存没变化，药房已找到记录',
+          draft:'已找到药房记录，先核对这项的发药时间和数量。如果要查库存扣减，在【库存】→【库存信息】打开药品，查看【变动记录】里对应的发药出库明细，不要重复发药。'};
       if (/^(?:药房|我|这边|已经|已|查了|看了|显示|记录|是)*(?:已发药|已经发药|发药了|有发药记录)$/.test(fact))
         return {id:state.workflowId,route:'收费后库存没变化，药房已发药',
           draft:'老师您好，既然已确认发药，请进入【库存】里的【库存信息】，搜索并打开对应药品，在【变动记录】中核对这笔出库明细。'};

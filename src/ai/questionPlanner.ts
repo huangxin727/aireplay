@@ -57,17 +57,19 @@ const VISUAL_STATUS_RE =
 const TEXT_STATUS_RE =
   /(已发药|未发药|待发药|已出库|未出库|已收费|未收费|待收费|已退费|退费中|已退药|欠费|挂单|已入库|待入库|未入库|草稿|已审核|未审核|已作废|已完成)/;
 
-/** 从视觉轨迹（state / pageTitle / popupErrorText / errorText / formAnomaly）中提取已明确识别的单据/发药/收费状态 */
+/** 只有当前页面的选中状态和标题可作为单据状态。报错里的提示条件不代表当前单据。 */
 export function extractVisualDocumentStatus(state: SessionDiagnosisState | undefined): string | undefined {
   const trail = state?.visualTrail;
   if (!trail?.length) return undefined;
   for (let i = trail.length - 1; i >= 0; i--) {
     const v = trail[i];
-    const combined = [v.state, v.pageTitle, v.popupErrorText, v.errorText, v.formAnomaly]
-      .filter(Boolean)
-      .join(' ');
+    if (v.stepTransition==='unrelated') return;
+    // 筛选条件、多个互斥选项、错误文案中的假设都不是选中单据的状态。
+    const combined = [v.state,v.pageTitle].filter(Boolean).join(' ');
+    if (/筛选|是否|如果|假如|请选择|不确定|未选中|已发药.*未发药|未发药.*已发药|已收费.*未收费|未收费.*已收费/.test(combined)) return;
     const match = combined.match(VISUAL_STATUS_RE);
     if (match?.[1]) return match[1];
+    if (v.stepTransition==='switched_page' || v.page && trail[i-1]?.page && v.page!==trail[i-1].page) return;
   }
   return undefined;
 }

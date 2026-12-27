@@ -1,3 +1,4 @@
+import { canCollectAtPharmacy, pharmacyCollection, notIssued, uploadSetting } from '../domain/confirmedRules.js';
 import { traceFacts, traceTaskChanged, type TraceProgress } from '../domain/traceProgress.js';
 import { ambiguousOutboundScan, missedCode as missed, soldMedicine } from '../domain/traceability.js';
 import type { VisionAnalysis } from './vision.js';
@@ -238,10 +239,12 @@ export function traceContinuation(text: string, prior?: TraceProgress): SupportS
       '已采过的同一盒不用再扫。请在【批次信息】核对该批次【追溯码】的记录，只补仍在库且确实缺少的码。',
     );
   if (prior.task !== 'sale') return;
+  if (canCollectAtPharmacy(t) && !prior.refunded && !prior.returned)
+    return explain('药房发药采码', pharmacyCollection, '发药方式');
   if (/未发药|没(?:有)?发药|没(?:有)?出库|未出库/.test(t))
     return {
       reason: '客户更正了原单发药状态，请核实原单',
-      notice: '先不要退药或重新收费。请保留原单，我请同事确认未发药状态下的采集入口。',
+      notice: '前后提到的发药状态不一致。请先保留原单，不要退药或再次收费，我请同事核实这笔单的记录。',
     };
   if (/(?:另一|剩|其他|同批).{0,10}(?:代替|补扫|替代|扫)|代扫/.test(t)) return guide(prompts.traceSubstitute);
   const next = traceFacts(prior, text);
@@ -351,8 +354,8 @@ function saleTraceStep(t: string, step: Step | undefined, wasSold: boolean): Sup
   if (missingOriginal && /平台|码上放心|马上放新|采集过/.test(t))
     return explain(sync, prompts.tracePlatform, '追溯上传记录');
   if (/码上放心|平台|上传|同步|补传|凭证/.test(t)) return;
-  if (stage && /已收费|收费了/.test(t) && /没发药|未发药|未出库|没出库/.test(t))
-    return transfer('原单已收费但未发药，请核对采集入口与原单状态，不要重复收费');
+  if (stage && canCollectAtPharmacy(t, step === 'traceDispensed'))
+    return explain('药房发药采码', pharmacyCollection, '发药方式');
   // 兼容升级前未保存结构化进度的会话。
   if (afterSale && /^(?:已经|已)退药了?(?:还没退费|然后呢|下一步呢)?$/.test(t))
     return saleGuide('traceRefundNext');
@@ -490,8 +493,7 @@ function saleTraceStep(t: string, step: Step | undefined, wasSold: boolean): Sup
       '收费前采集',
     );
   if (/已收费|已经收费|收费了|收完费|结算了|已结算/.test(t) && !wasSold) {
-    if (/未发药|没(?:有)?发药|未出库|没(?:有)?出库/.test(t))
-      return transfer('原单已收费但未发药，请核对采集入口与原单状态，不要重复收费');
+    if (notIssued.test(t)) return transfer('发药或采码状态冲突，请核对原单，避免重复操作');
     return ask(batch, 'traceDispensed');
   }
   if (stage && /^(?:发药出库|销售出库|卖出去了|卖掉了|卖了)$/.test(t)) return saleGuide('traceResale');
@@ -502,7 +504,7 @@ function saleTraceStep(t: string, step: Step | undefined, wasSold: boolean): Sup
       step === 'traceScreenAgain') &&
     /未发药|没(?:有)?发药|未出库|没(?:有)?出库|尚未/.test(t)
   )
-    return transfer('原单已收费但未发药，请核对采集入口与原单状态，不要重复收费');
+    return transfer('仅能确定未发药，收费状态或追溯码情况仍需核实');
   if (
     wasSold &&
     !/待收|尚未|还没|没有出库|未发药|没发药|没扣|没减|没变|没少|没发出|没有少|没法出库|没收费|未收费|没有收费|未完成|未结算|还未|没结算/.test(
@@ -549,6 +551,46 @@ export function stockSupport(
     );
   const step = stockStep(prior);
   const wasSold = soldMedicine(t);
+  // 同一任务的短答从上轮目标接续，只使用已核实章节。不把图上某个数字当作整单结果。
+  if (step==='reconcile' && /之前|以前|录入|采集过/.test(t) && /都有|有了|不是有/.test(t) &&
+      !/删除|改码|退货|漏采|部分/.test(t))
+    return explain(batch,'之前采集过的码要分开看在库和已销售出库两部分。请在同一批次核对两项合计与原采集数量，不能只用在库数量判断码丢了。核对前不用重复采集。');
+  if (state?.askedSlots?.includes('recordKind') && /找回记录|查记录|发药记录/.test(t) && !/删除|修改|撤销/.test(t))
+    return ask(stock,'dispensed');
+  if (state?.askedSlots?.includes('unidentifiedStock') && /发货单.*导入|导入.*发货单/.test(t) && !/删除|退货|调拨|退款/.test(t))
+    return explain(delivery,'请先对照发货单与采购入库单的药品、批号和数量，再看是否存在“未匹配”的行。确认是哪几盒漏入之前，不要改数量或再次导入。','发货单筛选');
+  if (/购进|补货|进了一批|进了一些/.test(t) && /原有库存|原来的库存|已有的库存/.test(t) &&
+      /修改|重新入库/.test(t) && !/退|重复|误|错|报损|盘点/.test(t))
+    return explain('新到货入库','新购进的一批请做一次【采购入库】，不要在原有库存上改数量。先核对这次到货的批号、效期和实际到货数量，确认这批没有入过库再录入。');
+  if (/录入以前|录入原来|历史库存|以前的货|之前的货/.test(t) && /便捷|快点|方便|麻烦/.test(t) &&
+      /入库|供货商|供应商/.test(previous+t) && !/退货|删|修改|盘点|出库/.test(t))
+    return explain('新到货入库','先区分是已有库存核对，还是从未入过库的到货单。尚未入库的单据可以在【采购入库】里选择适用的录入方式。您手里有发货单、Excel 表格，还是只有实物？');
+  if (state?.askedSlots?.some(k=>k==='receiptPosted'||k==='receiptLine') && /已.*入库|点入库保存|已经保存/.test(t) &&
+      /删除|删了|少了一|漏了/.test(t) && !/退货|退款|报错|售出|恢复库存/.test(t))
+    return explain('新到货入库','其他药已入库，先不要整单重录。先核对原单明细和这款药的库存变动，确认确实漏入且没有其他入库记录后，才按【采购入库】单独录入缺少的药品。');
+  if (state?.askedSlots?.includes('receiptLine') && /^(?:怎么改|怎么修改|如何修改)[？?]?$/.test(t) && /效期/.test(previous))
+    return ask(edit,'edit');
+  if (state?.askedSlots?.includes('deliveryRows') && /导入|只有|就.{0,5}药/.test(t) &&
+      !/退货|删除|报错|重复|未匹配|已入库|售出|撤销/.test(t))
+    return explain(delivery,'如果是同一张发货单，先核对导入后有没有橙色的“未匹配”行。若整行都缺，请对照导入前后的药品、批号和数量。仅凭少了几行不能断定供应商漏传，先不要重复入库。','发货单筛选');
+  if (state?.askedSlots?.includes('traceCountScope') &&
+      /^(?:怎么回事|什么意思|为什么|同一批次?|同一批|之前.*录入.*都有了|采集入库过了)[,，?？。]*$/.test(t))
+    return ask(batch,'reconcile');
+  if (/出库后.*库存.*(?:没变|没有变|没减|没有减)/.test(t) && !/调拨|报损|退货|退药|扫码|追溯|不足/.test(t))
+    return ask(stock,'dispensed');
+  if (/相加|加在一起|加到原|合并到原/.test(t) && /库存/.test(t) &&
+      /购进|进货|补货|新到货|又买|采购入库/.test(previous) && !/退货|盘点|删除|已入库.*没/.test(t))
+    return explain('新到货入库','同一药品的新到货要做采购入库。完成入库后再核对库存总量和新批次的数量，原有批次不需要改。若只存了草稿，请先核对原单状态，不要重复入库。');
+  if (/手动采集|手工采集/.test(t) && /怎么|如何|流程|步骤/.test(t) &&
+      /入库/.test(previous+t) && /追溯码/.test(previous+t) && !/已售|卖出|发药|出库|删除|报错|失败|退货/.test(previous+t))
+    return explain(batch,'只对仍在库且确实漏采的药盒操作。'+prompts.batchCheck+' 已采过的不用再扫，已售的不要按这个入口补录。','追溯批次补录');
+  if (/未绑(?:入|定)?(?:药品|商品)?档案/.test(t) && /扫|出库|追溯码/.test(t+previous) &&
+      !/删除|换绑|医保|监管/.test(t))
+    return ask('扫码提示不存在','identifier','档案标识');
+  if (/追溯码/.test(t) && /(?:同步|上传)/.test(t) && /码上放心/.test(t) &&
+      /出库|销售/.test(t) && /能|可以|是否/.test(t) && !/失败|报错|不一致|拦截|重复|监管|异常|补传|退药|医保|删除|没扫/.test(t))
+    return explain(sync,'可以配置销售发药自动上传。先核对是否已入驻并绑定码上放心，再看【管理】→【诊所设置】里的自动上传设置是否勾选销售发药，并确认这笔单实际采集了追溯码。是否上传成功要看平台记录。','码上放心同步设置');
+
   if (/码上放心/.test(t) && /上传异常|上传报错|报错.{0,30}重复|重复.{0,10}报错/.test(t) &&
       !/删|监管|医保|重复流向/.test(t))
     return explain(sync, '请不要重复上传或删除原单。绑定和采集都不能证明这笔单已上传成功。请看码上放心的处理结果，报错原文是什么？只发提示文字就好，不用发完整追溯码。', '码上放心同步设置');
@@ -572,16 +614,8 @@ export function stockSupport(
   if (/^(?:就|只)?(?:录入|扫|采集)(?:一个|一次)(?:就)?(?:可以|行|够)(?:了)?[吧吗]?[?？]?$/.test(t) &&
       /追溯码/.test(previous) && !/拆零|散装|大包装/.test(previous))
     return explain(batch, '要看您录的是档案标识码还是每盒的追溯码。维护标识码只能帮助识别药品。若要采集多盒药的追溯码，每盒都要采集自己的完整码，不能用一个码代表整批。', '档案标识');
-  if (
-    /追溯码/.test(t) &&
-    /已收费|收费了|已收款/.test(t) &&
-    /没(?:有)?发药|未发药|未出库|没(?:有)?出库/.test(t) &&
-    /扫|补采|补录/.test(t)
-  )
-    return {
-      reason: '已收费未发药的采集入口需要核实',
-      notice: '先保留原单，不要重复收费或退药。我请同事核实已收费未发药时能否补采。',
-    };
+  if (/追溯码/.test(t) && /扫|补采|补录|采集/.test(t) && canCollectAtPharmacy(t))
+    return explain('药房发药采码', pharmacyCollection, '发药方式');
   const sale = saleTraceStep(t, step, wasSold);
   if (sale) return sale;
   if (
@@ -994,7 +1028,7 @@ export function stockSupport(
       return ask(sync, /已(?:经)?绑定/.test(t) ? 'captured' : 'binding');
     return explain(
       sync,
-      '码上放心自动同步的前提是完成入驻绑定，并在入库和销售时采集追溯码。历史漏采记录是否能补传需要单独核实。',
+      uploadSetting + '按实际业务采集追溯码，上传结果到【码上放心】查看。历史漏采记录是否能补传需要单独核实。',
     );
   }
   if (

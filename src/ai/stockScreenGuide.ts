@@ -123,13 +123,13 @@ const guides = {
   },
   mobile: {
     ...app,
-    question: true,
-    text: '手机端不用单独开通码上放心。请先核对电脑端是否已绑定且能正常使用，再确认系统版本是否支持这个功能。电脑端目前能用吗？',
+    question: false,
+    text: '手机端不用单独开通码上放心。先在电脑端核对诊所是否完成平台绑定。通用版不支持相关追溯码功能，其他支持的版本如果电脑端已能用，就把手机 App 更新到最新版。',
   },
   appCheck: {
     ...app,
     question: false,
-    text: '如果电脑端已经能用，先确认光谱云诊手机 App 是最新版本，保存好当前工作后退出再登录。若仍找不到入口，需要核对账号和系统版本，先不要重复绑定。',
+    text: '如果已更新到最新版本，先保存好当前工作，退出光谱云诊 App 再重新登录。若电脑端已能用，重新登录后手机仍没有入口，请售后核对账号和绑定状态，不用重复绑定。',
   },
   separate: {
     ...app,
@@ -479,7 +479,7 @@ export function mobileStockGuide(text: string, prior = '', v?: VisionAnalysis): 
   if (!v && (last === 'source' || last === 'sync'))
     return importPrerequisites(t.replace(/[。？！?!\s]/g, ''), last);
   if (last === 'mobile' && /另一个|另外一个|单独|app|软件/i.test(t)) return guides.separate;
-  if (last === 'mobile' && /^(?:可以|是的|能用|已绑定|正常|能)[。！!]*$/.test(t)) return guides.appCheck;
+  if (last === 'mobile' && /^(?:可以|是的|能用|已绑定|正常|能|还是没有|仍然没有|还是找不到)[。！!]*$/.test(t)) return guides.appCheck;
   if ((last === 'appCheck' || last === 'separate') && /还是没有|仍然没有|还是找不到|还是不行/.test(t))
     return { reason: '请核对手机端版本、绑定关系及当前账号功能开放情况' };
   if (last === 'search' && /能找到|可以搜|名字可以|名称可以|搜得到|^可以$/.test(t) && !/不能|不可以|没/.test(t))

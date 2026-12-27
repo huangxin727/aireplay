@@ -403,6 +403,8 @@ test('临时等待保留追问，明确解决才清理，包含新问题时继�
   store.incrementClarificationCount('s');
   const ask=(userText:string)=>bot.decide({sessionId:'s',uid:'u',userText});
   assert.equal((await ask('我先看看')).action,'silent');
+  assert.equal((await ask('好,我来试试')).action,'silent');
+  assert.equal((await ask('行了,谢谢')).action,'silent');
   assert.equal(store.getClarificationCount('s'),1);
   assert.equal((await ask('我找到了 谢谢')).action,'silent');
   assert.equal(store.getClarificationCount('s'),0);

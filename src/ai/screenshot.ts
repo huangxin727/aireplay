@@ -24,6 +24,30 @@ export function buildContextualScreenshotFallback(knownPage: string, text: strin
   return requestDetail;
 }
 
+const SPECIFIC_QUESTION_PREDICATE_RE =
+  /为什么|为啥|怎么回事|怎么|怎样|如何|在哪|哪里|能不能|可不可以|(?:能|可以|支持|会|要|需要)[^，。！？\n]{1,18}[吗嘛么]|是否|是不是|不能|不可以|无法|没法|调不出|搜不到|搜索不到|找不到|查不到|选不了|选不到|点不了|点不动|勾选不了|不显示|没显示|打不出|打印不出|登不上|进不去|不一样|不一致|对不上|(?:为|是|变成)0|为零|没了|没有了|冲突|失败|锁定|禁售/;
+
+const SPECIFIC_DOMAIN_CONCEPT_RE =
+  /处方|开方|药品|药房|发药|退药|收费|退费|结账|挂单|欠费|议价|进价|售价|库存|可售|入库|出库|盘点|报损|建档|拆零|最小包装|批次|效期|有效期|追溯码|条形码|标识码|码上放心|药师帮|医保|对码|打印|小票|化验单|检验|平板|ipad|鸿蒙|手机|电脑|客户端|网页|小程序|账号|管理员|成员|登录|密码|权限|模板|扫码/i;
+
+/**
+ * 判断客户文字是否已经明确提出了具体的系统业务问题或故障现象（而非仅发菜单名、纯指代词或空泛催问）。
+ * 当客户问题已明确时，即使附带的截图没有红色报错弹窗（issueType 为 need_more_info/unknown），
+ * 也应直接携带截图可见上下文进入流程匹配与知识库检索，避免无意义的前置反问。
+ */
+export function hasSpecificOperationalQuestion(text: string): boolean {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean || clean.length < 6 || isVagueUserQuery(clean)) return false;
+  const compact = clean.replace(/[\s，,。！!？?~～]/g, '');
+  if (/^(?:请问|老师|您好|你好)*(?:这个|这里|这些|这两个|这块|这儿|这边|就是这种的?|就是这个|看下|帮忙看下|麻烦看下)/.test(compact) && compact.length <= 14 && !SPECIFIC_DOMAIN_CONCEPT_RE.test(compact)) {
+    return false;
+  }
+  return (
+    SPECIFIC_DOMAIN_CONCEPT_RE.test(clean) &&
+    (SPECIFIC_QUESTION_PREDICATE_RE.test(clean) || /[？?]/.test(clean) && clean.length >= 10)
+  );
+}
+
 export function interpretScreenshot(text: string, vision: VisionAnalysis, count: number): {
   question?: string;
   routingText: string;
@@ -130,7 +154,7 @@ export function interpretScreenshot(text: string, vision: VisionAnalysis, count:
       : unclear();
   }
   // 规则只接收受限页面、当前终端和可识别的界面词。摘要和模型推理不能作为操作事实。
-  const terms: string[] = (effectiveError+' '+(focus??'')).match(/追溯码|条形码|不合规|不存在|有效期|生产日期|进价|发货单|找不到设备|找不到|纸张|医嘱|调配人员|审核人员|验收记录|不显示|没有|修改|灰色|已审核|未审核|草稿|盘点|报损|退费|退药|挂单|处方|小票|打印|驱动|蓝牙|配对|定位|模板|权限|登录|密码|对码|编码|发药|入库|出库|建档|规格|厂家/g) ?? [];
+  const terms: string[] = ([effectiveError, focus ?? '', vision.formAnomaly ?? ''].join(' ')).match(/追溯码|条形码|不合规|不存在|有效期|生产日期|进价|发货单|找不到设备|找不到|纸张|医嘱|调配人员|审核人员|验收记录|不显示|没有|修改|灰色|已审核|未审核|草稿|盘点|报损|退费|退药|挂单|处方|小票|打印|驱动|蓝牙|配对|定位|模板|权限|登录|密码|对码|编码|发药|入库|出库|建档|规格|厂家|库存不足|感叹号|锁定|禁售/g) ?? [];
   // 库存信息是医保对码弹窗的上级页面。仅在报错含规格或厂家线索时补充检索词。
   if (knownPage==='库存信息' && /不合规/.test(effectiveError) && /规格|生产厂家/.test(effectiveError)
       && /医保/.test(vision.module)) terms.push('医保对码');

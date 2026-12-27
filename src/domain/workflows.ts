@@ -1,3 +1,4 @@
+import { uploadSetting } from './confirmedRules.js';
 import type { KnowledgeBaseRetriever, KnowledgeHit } from '../kb/retriever.js';
 
 export interface Workflow {
@@ -305,7 +306,7 @@ export const workflows: Workflow[] = [
   {
     id:'码上放心自动上传',matches:t=>/码上放心|马上放心/.test(t)&&/自动上传|自动同步|自动对接|不用.*操作|需要.*手动|怎么上传.*追溯码|追溯码.*上传/.test(t)&&!/失败|报错|还是0|没同步|未同步/.test(t),
     title:'[追溯码] 怎么上传追溯码到码上放心',source:'七鱼官方常用语知识库.xlsx[七鱼官方常用语]',evidence:/入驻绑定[\s\S]*自动同步上传/,
-    boundary:'说明前提是已入驻绑定码上放心且在入库与销售环节采集了追溯码，不得承诺未绑定或历史漏采数据会自动补传。',
+    boundary:uploadSetting + '分别核对对应业务是否实际采码，不得承诺未绑定或历史漏采数据会自动补传。',
   },
   {
     id:'码上放心一键入库',matches:t=>/码上放心|马上放心/.test(t)&&/一键入库|怎么.*入库|如何.*入库|入库.{0,4}(?:报错|失败|不了)/.test(t)&&!/找不到|看不到|没有|不显示|药师帮/.test(t),

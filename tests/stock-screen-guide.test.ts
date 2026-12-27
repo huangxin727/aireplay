@@ -178,6 +178,10 @@ test('移动端功能与收款页扫码分开，不能将药盒识别用于付�
   const app = { ...page, terminal: '手机' as const, page: '未知' as const };
   const start = mobileStockGuide('没有码上放心', '', app);
   assert.ok(start && 'text' in start && start.text.includes('电脑端'));
+  const retry = mobileStockGuide('还是没有', start.text);
+  assert.ok(retry && 'text' in retry && retry.text.includes('重新登录') && !retry.question);
+  const stuck = mobileStockGuide('还是没有', retry.text);
+  assert.ok(stuck && 'reason' in stuck);
   const separate = mobileStockGuide('是另外一个app吗', start.text);
   assert.ok(separate && 'text' in separate && separate.text.includes('第三方平台'));
   const sale = { ...app, page: '收费单' as const };

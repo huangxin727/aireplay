@@ -239,11 +239,11 @@ export function checkOperationContext(text:string):{ask?:string;reason?:string}{
     return {reason:'已使用但未入库的商品需核对实际业务记录'};
   if(/收费码|收款码/.test(q)&&/下载|在哪|哪里|怎么弄/.test(q))
     return {ask:'老师您好，请问您是想开通扫码收款，还是已经开通好了、想下载收款二维码呀？'};
-  if(/手机|苹果|安卓/.test(q)&&/打印/.test(q)&&/支持|能用|可以|能不能/.test(q)&&!/连接|型号|蓝牙|找不到|报错|不出/.test(q))
+  if(/手机|苹果|安卓/.test(q)&&!/平板|ipad/i.test(q)&&/打印/.test(q)&&/支持|能用|可以|能不能/.test(q)&&!/连接|型号|蓝牙|找不到|报错|不出/.test(q))
     return {ask:'老师您好，方便告诉我一下是哪款打印机吗？手机准备通过蓝牙还是同一个网络连接呢？'};
   if(/接诊人/.test(q)&&/固定|默认/.test(q)&&!/零售|挂号|问诊|接诊页面/.test(q))
     return {ask:'老师您好，您想固定的是零售收费页面的接诊人，还是挂号、问诊时的接诊人呀？'};
-  if(/苹果|iPhone|iOS/i.test(q)&&/打印/.test(q)&&/找不到|没有入口|不能打印|不支持|无法打印/.test(q))
+  if(/苹果|iPhone|iOS/i.test(q)&&!/平板|ipad/i.test(q)&&/打印/.test(q)&&/找不到|没有入口|不能打印|不支持|无法打印/.test(q))
     return {reason:'苹果端打印入口需按应用版本和设备核实，现有资料未说明适用范围'};
   if(/现病史/.test(q)&&/模板/.test(q)&&!/导入/.test(q))
     return {reason:'未找到现病史字段独立模板的版本说明，不能套用处方模板'};

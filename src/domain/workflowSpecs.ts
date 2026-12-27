@@ -1,3 +1,4 @@
+import { uploadSetting } from './confirmedRules.js';
 import { operationSpecs } from './operationSpecs.js';
 import { planWorkflow } from './workflows.js';
 import type { SessionDiagnosisState } from '../store/memoryStore.js';
@@ -429,7 +430,7 @@ export const workflowSpecs: readonly WorkflowProcessSpec[] = [
     steps: [
       '进入【库存】→【采购入库】→【码上放心入库】。',
       '点击【发货单导入】，拉取并导入供应商维护的采购记录。',
-      '已完成入驻绑定并在入库和销售环节均采集追溯码后，系统自动同步上传至码上放心。',
+      uploadSetting + '入库与销售分别核对业务开关、实际采集情况和上传记录。',
     ],
     exceptions: [
       {

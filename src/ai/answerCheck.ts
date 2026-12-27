@@ -57,6 +57,24 @@ export function requiresIndependentReview(text:string) {
 
 export function checkAnswer(answer:string,sources:string[],rules:string[],question=''): string | undefined {
   const plain=answer.normalize('NFKC').replace(/\s/g,'');
+  const claims=plain.replace(/(?:不代表|不能|未必|不等于|不能说明|不一定|无法|还未|没有|不要|请勿|先别)[^，,。！？]{0,35}/g,'');
+  if (/禁止符号|禁止标志|不能勾选|没法勾选|勾选不了|灰色/.test(question) &&
+      /(?:就是因为|说明|代表|证明|肯定).{0,20}(?:已发药|已发货|已发[”」了]|已经发过药)/.test(claims))
+    return '控件不可用不能证明已经发药';
+  if (/医保(?:订单|结算)撤销成功/.test(question+plain) &&
+      /(?:说明|表示|代表|就是|已经|已).{0,15}退费.{0,10}(?:完成|成功)|退费操作已经完成/.test(claims))
+    return '医保撤销成功不能证明收费单已退费';
+  if (/已退费|退费成功|退费完成/.test(question+plain) &&
+      /(?:说明|表示|代表|就是|证明|肯定).{0,16}(?:钱|款).{0,10}(?:到账|退回|退成功)|(?:钱|款项)已经(?:到账|退回)/.test(claims))
+    return '系统显示已退费不能证明实际到账';
+  if (/库存.{0,4}(?:0|零)|(?:0|零)库存/.test(question) && /重复/.test(question) &&
+      /退货处理|直接退货|删(?:除|掉)|可以消掉/.test(claims))
+    return '库存为零不能证明重复记录可以退货或删除';
+  if (/导入/.test(question) && /库存/.test(question) && /不会冲突|肯定不会重复/.test(claims))
+    return '未核实导入类型与已有流水，不能保证不冲突';
+  if (/未验证|部分验证/.test(question+plain) &&
+      /(?:说明|表示|代表|就是|证明).{0,24}(?:同步过去|已同步|未出库|没出库|已出库|未上传|已上传)/.test(claims))
+    return '验证状态不足以证明上传或出库结果';
   if (/药品|库存|处方/.test(question+plain) && /找不到|搜不到|查不到|选不到|不显示|类型/.test(question) &&
       /删(?:除|掉).{0,10}(?:药品|档案)|(?:药品|档案).{0,5}删(?:除|掉)/.test(plain.replace(/(?:不要|先别|请勿|无需|不能|不可|禁止|避免|不用)[^，,。！？]{0,30}/g,'')))
     return '检索不到药品不能据此删除药品档案，应先核对处方类型、档案与权限';
@@ -76,19 +94,62 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       /(?:选|扫|挑)(?:任意|哪|任)?一种|方便扫哪种|都可以(?:的)?哦/.test(plain) &&
       !/不能代替|不等于|不能替代|逐盒|每盒/.test(plain))
     return '区分扫码识别药品和逐盒追溯采集，不能让客户任选一种替代';
+  if (/处方/.test(question) && /说明|肯定|就是/.test(plain) &&
+      /(?:药品(?:档案)?类型|类型被|设成).{0,12}(?:西药|中成药|中药|诊疗项目)/.test(plain) && !/类型.{0,6}(?:显示|是|为)/.test(question))
+    return '不能仅从某一处方能搜到推断药品档案类型';
+  if (/发药人员|发药人设置/.test(question) && /(?:管理|药房|收费).{0,24}(?:发药人|发药员).{0,12}(?:设置|添加|保存|勾选)/.test(plain) &&
+      !sources.some(s=>/发药人员|发药人设置|设置发药人/.test(s)))
+    return '资料未证实发药人员设置，应区分查看人员与设置权限';
+  if (/打印/.test(question + plain) && /平板|ipad|鸿蒙/i.test(question)) {
+    if (/(?:所有)?平板(?:端|电脑)?(?:目前|都|均|暂)?(?:不支持|不能|无法)(?:直接)?(?:连接打印机|打印)/.test(plain) && !/安卓/.test(plain)) {
+      return '平板打印需区分系统：安卓系统的平板可以打印，苹果iPad不行，鸿蒙系统需看适配性';
+    }
+    const positiveIpadClauses = plain
+      .split(/[，,。；;！？!\n]/)
+      .filter((c) => /(?:苹果平板|ipad)/i.test(c) && !/不支持|不能|无法|不行|不可以/.test(c));
+    if (positiveIpadClauses.some((c) => /(?:可以|支持|能够)(?:直接)?(?:连接打印机|打印)/.test(c))) {
+      return '苹果平板（iPad）不支持连接打印机打印';
+    }
+    const positiveHarmonyClauses = plain
+      .split(/[，,。；;！？!\n]/)
+      .filter((c) => /鸿蒙/.test(c) && !/不保证|不能一概|需看|要看|视.*适配|看适配/.test(c));
+    if (positiveHarmonyClauses.some((c) => /(?:完全支持|肯定可以|一定能|都能)(?:直接)?(?:连接打印机|打印)/.test(c))) {
+      return '鸿蒙系统平板需看适配性，不能保证全部兼容';
+    }
+    const positivePcModelClauses = plain
+      .split(/[，,。；;！？!\n]/)
+      .filter((c) => !/不需要|不用|无需|不必|不在电脑|不是在电脑/.test(c));
+    if (positivePcModelClauses.some((c) => /(?:必须|需要|要先|得先)在电脑(?:端|上)?设置(?:打印机)?型号/.test(c))) {
+      return '移动端/安卓平板打印直接用手机或平板连接打印机即可，无需在电脑端设置型号';
+    }
+  }
+  if (/打印/.test(question) && /(?:肯定|通常|就是|大概率|说明).{0,25}(?:占用|驱动损坏|冲突|设置变动|软件更新)/.test(plain) &&
+      !/占用|驱动损坏|冲突|设置变动|软件更新/.test(question))
+    return '未确认故障范围，不能推断打印故障原因';
+  if (/未绑(?:入|定)?(?:商品|药品)?档案/.test(question) && /(?:就是|是因为|说明).{0,25}(?:未填写|没.{0,4}填|没有维护|没绑定|未维护)/.test(plain))
+    return '未绑档案只说明未识别到对应关系，应核对标识码及药品信息，不能断言具体原因';
+  if (/效期/.test(question) && /旧的|原来|没(?:有)?显示/.test(question) &&
+      /直接.{0,12}(?:修改|手动改)|改好保存|修改后保存/.test(plain) && !/批次|批号/.test(plain))
+    return '先核对当前批次和入库单是否允许修改，不能根据列表显示的旧效期直接修改';
+  if (/清空|清零|库存.*(?:显示|变成).{0,4}0/.test(question) &&
+      /试着入|先入一笔|重新.{0,3}入库|再次入库/.test(plain.replace(/(?:不要|不能|请勿|无需|避免)[^，,。！？]{0,18}/g,'')))
+    return '库存为零或疑似被清空时不能建议试入一笔，应核实库存变动记录';
   if (/库存不足/.test(question+plain) && /直接.{0,8}(?:继续|结算|收费)|可以(?:继续|正常)?(?:收费|结算)|不影响(?:收费|结算)|肯定能收/.test(plain))
     return '库存不足时不能保证可以继续结算，请先核对原单状态和页面提示';
   if (/库存不足/.test(question) && !/价格|改价|调价/.test(question) && /修改价格|新价格|调价/.test(plain))
     return '客户询问库存不足，不能套用调价规则';
   if (tracePlatformQuery(question) && /(?:不会有|肯定没|一定没|必然没|就没|绝对没).{0,12}(?:数据|记录)/.test(plain))
     return '不能从漏扫推断平台没有数据';
+  if (/挂单/.test(question) && /处方|问诊/.test(question) && !/零售/.test(question) &&
+      /(?:在|到|打开|进入|点).*挂单[^。！？]{0,14}(?:直接|可以|就能)?(?:加药|添加药品|增加药品)/.test(claims) &&
+      !/零售/.test(plain)) return '处方挂单加药须回问诊修改原处方';
   const saleTrace = rules.includes('已售追溯补采') || soldTraceQuery(question) ||
     (traceCode.test(question) && soldMedicine(question));
   if (saleTrace && /批次信息|库存信息/.test(plain) && /补录|补扫|补充采集|补采/.test(plain) &&
       !/未售出|仅限在库|(?:不要|不能|不可).{0,15}(?:批次|库存)/.test(plain))
     return '不能用在库补录替代已售出药品的追溯核查';
-  if (saleTrace || rules.includes('追溯排查') || traceCode.test(question + plain)) {
-    if (/只要[^。！？]{0,15}绑定[^。！？]{0,48}(?:就会|即可|一定会|肯定会)(?:自动)?(?:同步|上传)/.test(plain) &&
+  if (saleTrace || rules.includes('追溯排查') || traceCode.test(question + plain) || /码上放心/.test(question+plain)) {
+    if (/只要[^。！？]{0,35}(?:绑定|采集)[^。！？]{0,60}(?:就会|即可|一定会|肯定会)(?:自动)?(?:同步|上传)/.test(plain) &&
         !/只要[^。！？]*(?:勾选|开启|上传设置|上传选项)[^。！？]*(?:同步|上传)/.test(plain))
       return '不能先承诺绑定即同步，再补充前提条件';
     if (/绑定.{0,48}(?:就会|一定会|肯定会|即可|已成功|会自动).{0,8}(?:自动)?(?:同步|上传)/.test(plain) &&
@@ -96,7 +157,9 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       return '绑定和采集不能单独证明自动上传，需核对设置与记录';
     if ((/已(?:经)?收费|收费了|收完费/.test(question) || /已(?:经)?收费/.test(plain)) &&
       /(?:未发药|没(?:有)?发药|未出库|没出库).{0,46}(?:直接|可以|就能).{0,35}(?:补录|扫码|补采|补扫|采集)/.test(plain) &&
-      !/仍是待收|尚未收费|未收费且/.test(plain))
+      !/仍是待收|尚未收费|未收费且/.test(plain) &&
+      !(/药房[^。！？]{0,25}发药时[^。！？]{0,16}(?:扫|采)/.test(plain) &&
+        !/待收|批次信息|点【收费】|在【收费】/.test(plain)))
       return '已收费未发药不能推断仍可按待收费单补采';
     if (/(?:只是|仅是|只在|只需).{0,12}(?:账面|冲销|数据操作)|对患者.{0,8}(?:没有|没|无|不会有).{0,5}影响|退费.{0,14}(?:自动退药|药品也会跟着)|(?:不需要|不用)打扰患者/.test(plain))
       return '不能假设退费不产生影响或自动退药';
@@ -107,6 +170,28 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       return '已售补采不能新建销售单';
   }
   const docs=sources.map(s=>s.normalize('NFKC').replace(/\s/g,''));
+  if (/部分收费|部分收款|改.{0,4}实收|实收.{0,5}改/.test(question) &&
+      /(?:产生了?|变成了?|就是|属于|说明).{0,12}(?:欠费|欠款)/.test(claims))
+    return '改实收或部分收费不能推断已经挂欠费';
+  if (/应收.*实收|实收.*应收|部分收费|收了(?:一)?部分/.test(question) &&
+      /(?:就是|说明|自动|一定|属于).{0,12}(?:欠款|欠费)|(?<!不能|不可|不要)(?:直接|点击|点开|选择|打开).{0,12}整单议价|(?:直接|继续)[^，,。！？]{0,8}(?:收齐|补收|收余款)/.test(plain) &&
+      !/重新收费.{0,16}待收/.test(plain))
+    return '实收差额不能证明欠费，已部分收费不能直接议价或催收';
+  if (/退费|退药|退款/.test(question) &&
+      /(?:肯定|一定|保证|马上|立即|自动).{0,8}(?:原路退|到账|退到银行卡)|(?:只是|仅是).{0,6}账面.{0,10}(?:不会|不影响)/.test(plain))
+    return '未核实支付渠道，不能承诺退款结果';
+  if (/库存.{0,10}变动记录/.test(plain) && /(?:说明|证明|表示|代表).{0,15}(?:上传成功|已上传|追溯流程是通的)/.test(plain.replace(/不能证明|不代表/g,'')) && !/码上放心/.test(plain))
+    return '库存出库记录不能证明追溯已上传';
+  const instructions=plain.replace(/(?:不要|请勿|不用|不能|不可|无需|先别|避免|暂不)[^，,。！？]{0,36}/g,'');
+  if (/收费|收款|支付|付款/.test(question) && /中途|消失|中断|闪退|不确定|结果未知/.test(question) &&
+      /(?:再收一次|重新收款|重新支付|再次收款|再付一次|重新扫码支付)/.test(instructions))
+    return '交易结果未核实，不能要求重复收付款';
+  if (/没有可退费的项目|无可退项目/.test(question) && /(?:直接|先去|先点|请到|点击).{0,12}(?:撤销执行|反结账|重新收费)/.test(instructions))
+    return '无可退项目不能推断可以撤销执行或重收';
+  if (/欠费|挂账/.test(question)&&/追[溯朔索]码|补采|补扫/.test(question)&&
+      !/未欠费|没有欠费|没欠费|已还款/.test(question) &&
+      /(?:先|直接|点击|办理).{0,10}(?:还款|退费|退药|重收|重新收费)/.test(instructions))
+    return '欠费单补采不能直接执行还款或退费重收';
   const paidPriceAdjustQuery =
     /(?:已经|已)(?:经)?(?:收完费|收费|结账|结算)|收完费了/.test(question) &&
     /改|修改|调价|改价|议价|金额|少收|多收/.test(question) &&
@@ -140,6 +225,8 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
         ),
       '',
       )
+      // 解释性的否定只覆盖紧邻的动作，不能吞掉句子后半段的操作建议。
+      .replace(new RegExp(`(?:不需要|不会|不等于|并不等于|不代表|不意味着|不算)(?:再|已|已经|自动|手动|单独|重复|直接|进行|操作|办理|去|点|点击|【){0,4}${escapeRe(action)}`, 'g'), '')
       .replace(new RegExp(`(?:没有|暂无)(?:办法|法|可|提供)?${escapeRe(action)}`, 'g'), '')
       .replace(
         new RegExp(
@@ -148,7 +235,9 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
         ),
         '',
       )
-      .replace(new RegExp(`${escapeRe(action)}(?:不了|不行|不能|不可|无效|失败)`, 'g'), '');
+      .replace(new RegExp(`${escapeRe(action)}(?:不了|不行|不能|不可|无效|失败)`, 'g'), '')
+      .replace(action === '重置' ? /(?:单据|处方|收费单)?状态(?:重新)?重置/g : /(?!x)x/, '')
+      .replace(action === '盘点' ? /(?:正在|处于|因为|因)盘点(?:中|锁定|状态|未完成)/g : /(?!x)x/, '');
 
   // 分层动作核对：仅对破坏性/资金/数据写操作保留严格正式资料字面依据校验；
   // 释放无害只读/基础排查建议词（如预览/右键/双击/重启/刷新），消除大量合理排查回复被字面误杀。
@@ -165,17 +254,35 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
   for(const url of answer.match(/https?:\/\/[^\s，。；！？）】<>]+/gi)??[]) {
     if (!sources.some(s=>s.match(/https?:\/\/[^\s，。；！？）】<>]+/gi)?.includes(url))) return '链接未出现在正式资料中';
   }
+  const OFFICIAL_CLINIC_UI_TERMS = new Set([
+    '光谱云诊', '工作台', '挂号预约', '问诊', '收费', '药房', '执行', '检验', '库存', '采购', '患者',
+    '微诊所', '医保', '营销', 'GSP', '码上放心', '统计', '管理', '诊所设置', '预约设置', '问诊设置',
+    '诊疗项目', '打印设置', '收费设置', '数据权限', '成员管理', '库存信息', '采购入库', '盘点',
+    '临时盘点', '全量盘点', '报损', '科室领用', '接诊', '复诊', 'AI助手', '成药处方', '输注处方',
+    '中药处方', '外治处方', '处方模板', '问诊收费', '零售收费', '挂单', '组合收费', '退费', '重新收费',
+    '收费看板', '发药记录', '退药', '门诊日志', '业绩统计', '利润统计', '进销存统计', '收费统计',
+    '会员设置', '积分规则', '卡项管理', '批次信息', '变动记录', '库存详情', '手动入库', '拍单入库',
+    'Excel入库', '码上放心入库', '发货单导入', '采购退货', '医保对码', '同时发药', '退费同时退药',
+    '允许欠费', '追溯码', '条形码', '追溯码标识码', '检查检验单', '保存', '确定', '取消', '修改',
+    '编辑', '查看', '打印', '设置', '搜索', '新增', '新增采购入库', '绑定', '同步', '导出',
+    '操作指引', '验证码登录', '密码登录',
+  ]);
+  // 客户问到的名称可能是误记，不能单独证明系统有这个操作入口。
   const stripUiSuffix = (step: string): string => {
-    const stripped = step.replace(/(?:按钮|页面|菜单|选项|模块|入口|功能|界面)$/u, '');
+    const stripped = step.replace(/(?:按钮|页面|菜单|选项|模块|入口|功能|界面|设置项|开关|区域|列表|窗口|弹窗)$/u, '');
     return stripped.length >= 2 ? stripped : step;
   };
   for(const [,label] of plain.matchAll(/[【「]([^】」]+)[】」]/g)) {
     if (/^(注意|温馨提示|提示|操作步骤|注意事项|操作路径|处理步骤|排查建议|结论|提醒)$/.test(label)) continue;
     for(const step of label.split(/→|>|-|\/|—/).filter(Boolean)){
       const core = stripUiSuffix(step);
-      const supported = docs.some(
-        (s) => s.includes(step) || s.includes(core) || (core === '库存管理' && s.includes('库存')),
-      );
+      const supported =
+        (rules.some(id=>id.startsWith('可售库存')) && (step==='可售库存'||step==='解锁')) ||
+        OFFICIAL_CLINIC_UI_TERMS.has(step) ||
+        OFFICIAL_CLINIC_UI_TERMS.has(core) ||
+        docs.some(
+          (s) => s.includes(step) || s.includes(core) || (core === '库存管理' && s.includes('库存')),
+        );
       if(!supported)return '菜单或按钮缺少资料依据';
     }
   }

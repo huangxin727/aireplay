@@ -37,7 +37,7 @@ test('classifyResolutionFeedback 准确区分显式确认、换题确认、感�
     assert.equal(classifyResolutionFeedback(text), 'explicit_confirmed', `应判为 explicit_confirmed: ${text}`);
   }
 
-  for (const text of ['谢谢', '好的谢谢', '明白了谢谢', '收到谢谢', '谢谢老师！']) {
+  for (const text of ['谢谢', '好的谢谢', '明白了谢谢', '收到谢谢', '谢谢老师！', '行了,谢谢']) {
     assert.equal(classifyResolutionFeedback(text), 'ack_thanks', `应判为 ack_thanks: ${text}`);
   }
 

@@ -1,3 +1,4 @@
+import { notIssued as unissued } from './confirmedRules.js';
 import { missedCode, soldMedicine, traceCode } from './traceability.js';
 
 // 只保存客户确认的阶段。未提供的项为未知，不写入实际码值、金额、单号或助手建议。
@@ -66,7 +67,8 @@ export function traceFacts(
   if (shift && !newQuestion) return;
   const lookup =
     /以前|之前|查询|找回|历史|上次/.test(t) && /查|看|找/.test(t) && /追溯码|原码|采集的码/.test(t);
-  const notIssued = /尚未发药|未发药|没(?:有)?发药|未出库|没(?:有)?出库/.test(t);
+  if (workflow === '药房发药采码') return { task: 'pending', issued: false };
+  const notIssued = unissued.test(t);
   const sale = workflow === '已售追溯补采' || (soldMedicine(t) && !notIssued);
   const task = lookup
     ? 'lookup'

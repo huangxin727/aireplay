@@ -24,7 +24,10 @@ const DEFAULT_HANDOFF_KEYWORDS = [
 ];
 
 const CLINICAL_RISK_RE =
-  /怎么吃|如何吃|吃多少|用多少|服用|一起吃|能吃|可以吃|开药建议|怎么配药|配什么药|开啥药|推荐.*药|什么药好|能不能吃|吃几|开多少|开哪些药|开什么药|怎么服|怎么用药|配伍|能否服|几毫克|几片|几粒|能吃吗|怎么治|过敏|不良反应|中毒|吃错了|用药建议|禁忌|副作用|相互作用|给(?:患者|病人|小孩|老人|孕妇).{0,6}(?:吃|用|开)/;
+  /怎么吃|如何吃|吃多少|用多少|服用|一起吃|能吃|可以吃|开药建议|怎么配药|配什么药|加(?:什么|哪种|哪些|哪几种|啥)药|开啥药|推荐.*药|什么药好|能不能吃|吃几|开多少|开哪些药|开什么药|怎么服|怎么用药|配伍|能否服|几毫克|几片|几粒|能吃吗|怎么治|过敏|不良反应|中毒|吃错了|用药建议|禁忌|副作用|相互作用|给(?:患者|病人|小孩|老人|孕妇).{0,6}(?:吃|用|开)/;
+
+const UI_USAGE_DISPLAY_ONLY_RE =
+  /^(?:界面|收费|打印|页面|平板|ipad|处方单?)?(?:上|里)?(?:不显示|没显示|未显示|看不到)(?:怎么服用|服用方法|怎么服)[？?。！!]*$/i;
 
 /**
  * 识别明显属于软件界面/打印/模板/配置操作的“处方”或“用法用量”提问：
@@ -32,8 +35,17 @@ const CLINICAL_RISK_RE =
  * 注意：若同时包含真实临床医疗/患者用药咨询词，绝不放行。
  */
 function isSoftwarePrescriptionOrUsageUi(compact: string): boolean {
+  if (UI_USAGE_DISPLAY_ONLY_RE.test(compact)) return true;
   if (CLINICAL_RISK_RE.test(compact)) return false;
+  if (/挂单/.test(compact) && /处方/.test(compact) &&
+      /(?:添加|增加|加)(?:药品?|项目)(?:和项目|和药品)?(?:吗|呢|么|嘛|啊|怎么办|怎么操作)?[？?。！!]*$/.test(compact) &&
+      !/什么药|哪种药|哪些药|哪几种|适合|用药|建议|症状|治疗|诊断|一起|剂量|用量|禁忌/.test(compact)) return true;
   if (isSoftwarePrescription(compact)) return true;
+  if (/挂单|欠费/.test(compact) && /(?:重新写|重开|重写)处方/.test(compact)) return true;
+  if (/^处方单[：:]?(?:医生|调配|发药|审核|人|[，,、])+[。？?]?$/.test(compact) &&
+      /调配|审核/.test(compact) && /医生|发药/.test(compact)) return true;
+  if (/处方.*(?:已确认收费|已收费).*费用有误.*退费.*重新收费/.test(compact) &&
+      !/建议|用量|剂量|用法|诊断|治疗|药效|适应症|能用|能开|能否用|调整处方/.test(compact)) return true;
   if (/电子签名|处方签名|医生签名/.test(compact) && /处方|打印|设置|模板|配置|开通|显示|修改|怎么|在哪/.test(compact)) {
     return true;
   }
@@ -148,8 +160,9 @@ export function evaluateMessageGuard(
   const softwareUi = isSoftwarePrescriptionOrUsageUi(compact);
 
   if (
-    /怎么吃|如何吃|吃多少|用多少|服用|一起吃|能吃|可以吃|开药建议|怎么配药|配什么药|开啥药|推荐.*药|什么药好|能不能吃|吃几|开多少|开哪些药|开什么药|怎么服|怎么用药|配伍|能否服|几毫克|几片|能吃吗|怎么治/.test(compact) ||
-    /药.{0,15}(?:分开|一起|分几次|分次)(?:来|怎么|如何)?(?:吃|服|用药)/.test(compact) ||
+    (!UI_USAGE_DISPLAY_ONLY_RE.test(compact) &&
+      (/怎么吃|如何吃|吃多少|用多少|服用|一起吃|能吃|可以吃|开药建议|怎么配药|配什么药|开啥药|推荐.*药|什么药好|能不能吃|吃几|开多少|开哪些药|开什么药|怎么服|怎么用药|配伍|能否服|几毫克|几片|能吃吗|怎么治/.test(compact) ||
+        /药.{0,15}(?:分开|一起|分几次|分次)(?:来|怎么|如何)?(?:吃|服|用药)/.test(compact))) ||
     (compact.includes('处方') && !softwareUi)
   ) {
     return { shouldHandoff: true, reason: '涉及用药或未明确为软件操作的处方问题' };

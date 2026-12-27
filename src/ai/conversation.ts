@@ -4,7 +4,9 @@ import {leavesPrompt,revisedOperation} from './targetedQuestions.js';
 import {taskTtlMs, type ChatMessage, type SessionDiagnosisState} from '../store/memoryStore.js';
 
 export function rejectsScreenshot(text: string) {
-  return /(?:图|截图|照片).{0,5}(?:发错|传错|不对|错了|不用看)|(?:发错|传错|别看|忽略|不是).{0,6}(?:图|照片)/.test(text);
+  // “不是发过照片了吗”是在提醒沿用前图。保留同一句中明确要求撤回的其他片段。
+  const remaining = text.replace(/不是(?:已经|刚才|刚刚|之前|早就|都|我|给你|给您|拍|发|传|过|了|张|把){0,8}(?:截图|照片|图片|图)(?=(?:给你|给您|发|传|过|了|吗|嘛|么|呀|啊){1,8}(?:[吗嘛么]|[？?]))/g,'');
+  return /(?:图|截图|照片).{0,5}(?:发错|传错|不对|错了|不用看)|(?:发错|传错|别看|忽略|不是).{0,6}(?:图|照片)/.test(remaining);
 }
 
 export function switchesTask(text: string) {
