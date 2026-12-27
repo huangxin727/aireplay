@@ -1,7 +1,7 @@
 import {traceFacts,refundImpact} from '../domain/traceProgress.js';
 import { stockScreenGuide, mobileExampleQuestion, mobileStockGuide, stockIntegrityRisk, stockVisualCheck } from './stockScreenGuide.js';
 import { stockEvidence } from './stockEvidence.js';
-import {traceContinuation, declinedTraceHelp, traceScreenStep, stockSupport, editStatusQuestion, isStockPrompt, stockProgressQuestion, locateMovementQuestion, scannerConnectionQuestion} from './stockSupport.js';
+import {unresolvedOutboundAdjustment, traceContinuation, declinedTraceHelp, traceScreenStep, stockSupport, editStatusQuestion, isStockPrompt, stockProgressQuestion, locateMovementQuestion, scannerConnectionQuestion} from './stockSupport.js';
 import {classifyResolutionFeedback,confirmsThenSwitches,questionAfterConfirmation} from './resolutionFeedback.js';
 import { businessContext, businessOptions, compatibleCase, supportedChoice } from '../domain/business.js';
 import {readRules,resolveRule} from '../learning/guideRules.js';
@@ -22,7 +22,7 @@ import { concernQuestion, confirmsStep, impactQuery, isOperationConcern, solutio
 import {checkOperationContext} from './clinicIntent.js';
 import {reviewKey} from '../kb/corrections.js';
 import {matchedManual,stepIndex} from '../kb/manual.js';
-import { checkAnswer, sourceText, requiresIndependentReview } from './answerCheck.js';
+import { asksToUnmask, checkAnswer, sourceText, requiresIndependentReview } from './answerCheck.js';
 import { getAllWorkflows, type Workflow, expiryField, printerFault, printerFaultReply, printerHardware, confirmedStockQuestion, freshStock, stockReply, planWorkflow, workflowHit, resolveWorkflowGuideLink, stockEditGuide } from '../domain/workflows.js';
 import {
   findWorkflowSpecs,
@@ -646,6 +646,11 @@ export class ReplyOrchestrator {
         }
       }
     }
+    // 自然追问也可能由视觉模型生成，最终发出前保留客户已有的隐私遮挡。
+    if (decision.action==='reply' && asksToUnmask(decision.replyText)) {
+      decision={action:'reply',source:'clarify',hits:[],vision:decision.vision,
+        replyText:'请保留截图里的隐私遮挡，不用发原图。只需告诉我页面上的状态、报错文字或缺少的行数，单号和个人信息请略去。'};
+    }
     if (prevResolved && (decision.action === 'reply' || decision.action === 'handoff')) {
       return { ...decision, prevResolved: true };
     }
@@ -994,13 +999,13 @@ export class ReplyOrchestrator {
       if (!pendingList.length && !prevDiagnosis?.collectHandoffId && declinedTraceHelp(lastStaff.content, trimmedInput))
         return {action:'silent',reason:'客户暂不需要继续引导，保留补录进度'};
       const checkingSelf =
-        (!pendingList.length && !prevDiagnosis?.collectHandoffId && /^(?:好[的哒嘞]?|收到|明白了)(?:[。！!~～\s]|👌|👍)*$/u.test(trimmedInput)) ||
+        (!pendingList.length && !prevDiagnosis?.collectHandoffId && /^(?:好[的哒嘞]?|收到|明白了|ok(?:ay)?|(?:好[的]?[，, ]*)?我知道了)(?:[。！!~～\s]|👌|👍)*$/iu.test(trimmedInput)) ||
         /^(?:我看看啊|我先看看|我看一下)(?:[，,。！!\s]|谢谢|好的)*$/.test(trimmedInput) ||
         /^(?:我(?:先)?(?:看看|看一下|看下|去看看|去看下|查一下|查下)|稍等(?:一下|会|哈)?|等一下)(?:.{0,12}(?:上面|单据|状态|页面|写了啥字?|写了什么|什么字|什么状态|怎么样|再说|哈|啊|哦))?[，,。！!\s]*$/.test(
           trimmedInput,
         );
       if (explicitConfirmed || pureThanks || checkingSelf) {
-        const resolved = explicitConfirmed || (pureThanks && !followUp);
+        const resolved = explicitConfirmed || (pureThanks && !followUp && !prevDiagnosis?.trace && !isStockPrompt(lastStaff.content));
         if (explicitConfirmed && !input.deferState) {
           store.clearTask(sessionId);
         }
@@ -1245,6 +1250,19 @@ export class ReplyOrchestrator {
     }
 
     const hasImages = Boolean(images?.length);
+    if (!pendingList.length && !hasImages && !input.expectedImages && !revision &&
+        unresolvedOutboundAdjustment(lastStaff?.content ?? '',input.userText))
+      return handoff('销售单出库状态未确认，需核实发药记录、库存变动和实物差额',[],undefined,{
+        replyText:'这笔销售还没核清，先不要报损或用盘点补出库，以免重复扣减。请保留原销售单和对应的库存变动记录，我请同事一起核对差额及对可售库存的影响。'
+      });
+    const traceDeletion = (screen = '') =>
+      /删(?:除|掉|单|了|吗)|清空|重建单/.test(input.userText) &&
+      /追[溯朔索]码|码上放心|重复流向|追溯平台/.test([previous?.content,input.userText,screen].join(' ')) &&
+      /报错|异常|失败|重复|平台|回执|上传|流向/.test([previous?.content,input.userText,screen].join(' '));
+    const preserveTraceOrder = (screen?:VisionAnalysis) => handoff('追溯记录变更前需核对原单和平台回执',[],screen,{
+      replyText:'先不要删除或重新建单。仅凭报错还不能确定重复上传，请保留原单和平台回执，我请同事核对这笔记录。'
+    });
+    if (!hasImages && !input.expectedImages && traceDeletion()) return preserveTraceOrder();
     // A follow-up about consequences is not another request for the original steps.
     // Never infer a schedule or a data-safety guarantee from a previous suggestion.
     if (!pendingList.length && prevDiagnosis?.trace?.task==='sale' && refundImpact(input.userText))
@@ -1609,6 +1627,7 @@ export class ReplyOrchestrator {
         );
       }
 
+      if (traceDeletion([vision.page,vision.errorText,vision.summary].join(' '))) return preserveTraceOrder(vision);
       visual = interpretScreenshot(userText, vision, images.length);
       if (visual.conflict && visual.question) {
         vision = {...vision,conflict:true};

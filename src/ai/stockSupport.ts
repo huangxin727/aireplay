@@ -82,7 +82,7 @@ const prompts = {
     '请对照本次选中的药品和【库存信息】中有货的那一条。规格或生产厂家不同会对应不同档案。两边都一致吗？',
   dispensed: '请先在【药房】核对这笔单的发药记录，显示已发药、未发药，还是找不到这笔记录？',
   missedOutbound: '先别重复出库。您说的漏扫，是这笔销售还没在系统里发药，还是已经发药、只漏扫了药盒的追溯码？请先看原单的发药状态。',
-  checkOutbound: '先别用盘点或报损抵这笔差额。请在【库存】→【库存信息】点开这款药，查看【变动记录】，对应时间有这笔发药出库明细吗？',
+  checkOutbound: '请先不要用盘点或报损抵这笔差额。请在【库存】→【库存信息】点开这款药，查看【变动记录】，对应时间有这笔发药出库明细吗？',
   locateMovement: '您找到的是变动记录入口，还是已经看到这笔出库明细了？',
   movement: '请在【库存】→【库存信息】打开对应药品，查看【变动记录】。有这笔发药对应的出库明细吗？',
   edit: editStatusQuestion,
@@ -176,6 +176,9 @@ const explain = (id: string, text: string, chapter?: StockChapter): SupportStep 
 const transfer = (reason: string): SupportStep => ({ reason });
 export function isStockPrompt(reply?: string) {
   return Boolean(reply && (stockStep(reply) || isScreenGuide(reply)));
+}
+export function unresolvedOutboundAdjustment(prior: string, text: string) {
+  return stockStep(prior) === 'checkOutbound' && /报损|盘点/.test(text) && !traceTaskChanged(text);
 }
 const shortage = '有库存提示库存不足',
   stock = '收费后库存未变化',
@@ -546,6 +549,14 @@ export function stockSupport(
     );
   const step = stockStep(prior);
   const wasSold = soldMedicine(t);
+  if (/码上放心/.test(t) && /上传异常|上传报错|报错.{0,30}重复|重复.{0,10}报错/.test(t) &&
+      !/删|监管|医保|重复流向/.test(t))
+    return explain(sync, '请不要重复上传或删除原单。绑定和采集都不能证明这笔单已上传成功。请看码上放心的处理结果，报错原文是什么？只发提示文字就好，不用发完整追溯码。', '码上放心同步设置');
+  if (/码上放心|发货单/.test(t) && /导入|导的/.test(t) && /只有|就这|只导|只出|只显示|少了|部分/.test(t) &&
+      !/删|监管|医保|退款/.test(t))
+    return explain(delivery, '先不要重复入库。请核对同一张发货单，导入前的明细是否齐全？导入后是少了整行药品，还是有药品显示“未匹配”？', '发货单筛选');
+  if (/码重复流向拦截|追溯码.{0,8}重复流向/.test(t) && !/删除|清空|医保|监管/.test(t))
+    return explain(sync, '先保留原单，不要删除、重建或重复上传。请在码上放心的变动记录里核对同一笔业务，入库看“商品盘存”，销售看“商品销售”。对应时间有这笔记录吗？', '追溯上传记录');
   if (ambiguousOutboundScan(t)) return ask(stock, 'missedOutbound');
   if (step === 'missedOutbound' && !traceTaskChanged(t)) {
     if (/未发药|没(?:有)?发药|查不到|没有单|未出库|没出库/.test(t))

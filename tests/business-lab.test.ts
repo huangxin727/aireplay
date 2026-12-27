@@ -6,7 +6,7 @@ import os from 'node:os';
 import {createServer} from 'node:http';
 import Fastify from 'fastify';
 import {loadConfig} from '../src/config/env.js';
-import {checkAnswer} from '../src/ai/answerCheck.js';
+import {asksToUnmask,checkAnswer} from '../src/ai/answerCheck.js';
 import {traceScreenStep,stockSupport} from '../src/ai/stockSupport.js';
 import {traceFacts, cleanTraceProgress, traceSummary} from '../src/domain/traceProgress.js';
 import {soldTraceQuery} from '../src/domain/traceability.js';
@@ -788,10 +788,10 @@ test('扫码出库说法不明确时先确认发药，库存差异不能用盘�
  assert.match(d.replyText,/原单的发药状态/);
  assert.doesNotMatch(d.replyText,/退药|退费|重新收费/);
  const follow=await ask('mixed','那只能盘点了吗');
- assert.match(follow.replyText,/先别.*盘点.*变动记录/);
+ assert.match(follow.replyText,/不要.*盘点.*变动记录/);
  assert.equal((await ask('mixed','没有出库明细')).action,'handoff');
  assert.ok(checkAnswer('先把原单退药，再重新收费采集追溯码',[],[],q));
- assert.equal(checkAnswer('先别退药或退费。原单是否已发药？',[],[],q),undefined);
+ assert.equal(checkAnswer('先别重复出库。原单是否已发药？',[],[],q),undefined);
 });
 
 test('商品扫码、档案标识码与逐盒追溯采集分开',()=>{
@@ -802,6 +802,35 @@ test('商品扫码、档案标识码与逐盒追溯采集分开',()=>{
  const count=stockSupport('只录入一个就行吗？',undefined,'','如何扫追溯码出库');
  assert.ok(count && 'text' in count && /每盒.*完整码/.test(count.text));
  assert.equal(stockSupport('只录入一个就行吗？',undefined,'','登录怎么弄'),undefined);
+});
+
+test('核实发药时收到简短应答不推进，不臆测实物为零',async()=>{
+ const ask=serviceConversation();
+ for(const msg of ['OK','ok','好的，我知道了','谢谢']){
+  await ask(msg,'零售忘记扫码出库了');
+  const ack=await ask(msg,msg);
+  assert.equal(ack.action,'silent');
+  assert.ok(!ack.resolved);
+ }
+ assert.ok(checkAnswer('请在盘点中把实际数量改为0',[],[],'库存对不上怎么办'));
+});
+
+test('未核实销售流水不建议报损，追溯报错不删单，找不到药不删档',async()=>{
+ const ask=serviceConversation();
+ await ask('loss','零售卖了，忘记扫码出库了');
+ await ask('loss','数量对不上，只能盘点吗');
+ const loss=await ask('loss','报损会影响剩余库存吗');
+ assert.equal(loss.action,'handoff');
+ assert.match(loss.replyText,/先不要报损/);
+ assert.ok(asksToUnmask('方便把遮挡挪开看看吗'));
+ assert.ok(asksToUnmask('请发一张未打码的截图'));
+ assert.ok(!asksToUnmask('不用去掉遮挡，只发提示文字即可'));
+ assert.ok(checkAnswer('只要绑定并扫码就会自动同步。您再勾选上传设置。',[],[],'追溯码上传异常'));
+ assert.ok(checkAnswer('直接删掉这张采购单，重新导入',[],[],'码上放心报错了'));
+ assert.ok(checkAnswer('将药品档案删除后重新建档',[],[],'处方里搜不到这个药'));
+ assert.ok(checkAnswer('说明供应商只上传了三种药',[],[],'发货单只导入三种'));
+ const step=stockSupport('码重复流向拦截');
+ assert.ok(step && 'text' in step && /商品盘存.*商品销售/.test(step.text));
 });
 
 test('复诊、打印和医保追问按上一次的实际操作继续核对',async()=>{

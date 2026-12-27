@@ -1,6 +1,11 @@
 import { ambiguousOutboundScan, soldTraceQuery, traceCode, soldMedicine, tracePlatformQuery } from '../domain/traceability.js';
 import type { KnowledgeHit } from '../kb/retriever.js';
 
+export function asksToUnmask(answer: string) {
+  const plain = answer.replace(/(?:不必|不用|无需|请勿|不要|不能|切勿|禁止)(?:再|把|将)?(?:去除|去掉|取消|移开|移除|挪开|解除)?(?:打码|遮挡|马赛克|遮盖)(?:挪开|移开|去掉)?/g,'');
+  return /(?:去除|去掉|取消|移开|移除|挪开|解除).{0,6}(?:打码|遮挡|马赛克|遮盖)|(?:遮挡|马赛克|遮盖).{0,5}(?:去掉|取消|移开|挪开|拿掉)|(?:发|传|提供|截).{0,12}(?:未打码|不打码|无遮挡|未遮挡|未脱敏|没有遮挡)/.test(plain);
+}
+
 export interface ReviewInput {
   question:string;
   answer:string;
@@ -52,6 +57,18 @@ export function requiresIndependentReview(text:string) {
 
 export function checkAnswer(answer:string,sources:string[],rules:string[],question=''): string | undefined {
   const plain=answer.normalize('NFKC').replace(/\s/g,'');
+  if (/药品|库存|处方/.test(question+plain) && /找不到|搜不到|查不到|选不到|不显示|类型/.test(question) &&
+      /删(?:除|掉).{0,10}(?:药品|档案)|(?:药品|档案).{0,5}删(?:除|掉)/.test(plain.replace(/(?:不要|先别|请勿|无需|不能|不可|禁止|避免|不用)[^，,。！？]{0,30}/g,'')))
+    return '检索不到药品不能据此删除药品档案，应先核对处方类型、档案与权限';
+  if (/导入|发货单/.test(question) && /(?:说明|肯定是|一定是|就是|证明).{0,12}(?:供应商|上游).{0,50}(?:没有|没传|未上传|只把|只上传)/.test(plain))
+    return '仅凭缺少导入行不能断定供应商漏传，先核对导入前后明细和未匹配状态';
+  if (/重复流向|码上放心|追[溯朔索]码/.test(question + plain) &&
+      /删除|删掉|删单|清空记录/.test(plain.replace(/(?:不要|先别|请勿|无需|不能|不可|禁止|避免|不用)[^，,。！？]{0,30}/g,'')) &&
+      /流向|报错|失败|重复上传|重建|重新导入|重新建单/.test(question+plain))
+    return '追溯异常不能据此删除原单或重新导入';
+  if (/盘点|库存/.test(plain) && /(?:库存|数量|实盘数).{0,8}(?:调|改|填|置|设|清)(?:整|写|为|成|到|至){0,3}(?:0(?![.\d])|零)/.test(plain.replace(/(?:不要|先别|不能|请勿|避免)[^，,。！？]{0,30}/g,'')) &&
+      !/清零|清空|(?:库存|实际|实物|数量|剩余)[^\d，。]{0,6}(?:0(?![.\d])|零)|一盒都没有/.test(question))
+    return '尚未确认实际数量，不能建议把库存盘为零';
   if (ambiguousOutboundScan(question) &&
       /退药|退费|重新收费|重收|再次出库|重新出库|盘点|报损/.test(plain.replace(/(?:不要|先别|请勿|不能|避免|暂不|无需)[^，,。！？]{0,30}/g,'')))
     return '先确认系统发药状态及漏扫的码种，不能直接冲销或调整库存';
@@ -71,7 +88,10 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       !/未售出|仅限在库|(?:不要|不能|不可).{0,15}(?:批次|库存)/.test(plain))
     return '不能用在库补录替代已售出药品的追溯核查';
   if (saleTrace || rules.includes('追溯排查') || traceCode.test(question + plain)) {
-    if (/绑定.{0,48}(?:就会|一定会|肯定会|即可|已成功).{0,8}(?:自动)?(?:同步|上传)/.test(plain) &&
+    if (/只要[^。！？]{0,15}绑定[^。！？]{0,48}(?:就会|即可|一定会|肯定会)(?:自动)?(?:同步|上传)/.test(plain) &&
+        !/只要[^。！？]*(?:勾选|开启|上传设置|上传选项)[^。！？]*(?:同步|上传)/.test(plain))
+      return '不能先承诺绑定即同步，再补充前提条件';
+    if (/绑定.{0,48}(?:就会|一定会|肯定会|即可|已成功|会自动).{0,8}(?:自动)?(?:同步|上传)/.test(plain) &&
       !/开启|勾选|上传设置|上传选项|核对.*记录|查看.*记录/.test(plain))
       return '绑定和采集不能单独证明自动上传，需核对设置与记录';
     if ((/已(?:经)?收费|收费了|收完费/.test(question) || /已(?:经)?收费/.test(plain)) &&
