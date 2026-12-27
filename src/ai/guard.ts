@@ -37,6 +37,14 @@ function isSoftwarePrescriptionOrUsageUi(compact: string): boolean {
   if (/电子签名|处方签名|医生签名/.test(compact) && /处方|打印|设置|模板|配置|开通|显示|修改|怎么|在哪/.test(compact)) {
     return true;
   }
+  if (
+    /外置处方|开处方|处方/.test(compact) &&
+    /搜不到|搜索不到|查不到|找不到|选不到|选不了|没有这个药|调不出|带不出|不显示|录不进|怎么录|怎么加|建档|库存|条形码|追溯码|外置/.test(
+      compact,
+    )
+  ) {
+    return true;
+  }
   if (/(?:用法用量|用法|用量)/.test(compact) &&
       /(?:打印|模板|显示|不显示|看不到|隐藏|字段|设置|配置|调整|修改|排版|字体|格式|勾选|表头|预览|导出|默认|下拉|选项|维护|录入|填不|输不|带不出|自动带出)/.test(compact)) {
     return true;
@@ -79,6 +87,8 @@ export function isRemoteSchedulingChatter(text: string): boolean {
   return (
     /(?:现在|一会儿?|一会|待会|稍后|今天|明天|下午|上午|晚上|几点|什么时候|这会儿)?(?:(?:方不)?方便|(?:能不)?能|可以|行不行|合适).{0,4}远程/.test(compact) ||
     /远程.{0,6}(?:(?:方不)?方便|可以吗|行吗|行不行|好了吗|开始吗|时间|安排|约一下)/.test(compact) ||
+    /(?:你|麻烦|请|能不能|可以|帮我|帮忙).{0,4}远程.{0,6}(?:帮我|帮忙|处理|弄|看|操作|解决|协助)/.test(compact) ||
+    /远程.{0,4}(?:帮我|帮忙)(?:处理|弄|看|操作|解决|协助)/.test(compact) ||
     /^(?:老师|您好|你好|嗯|好[的啊]?|ok|可以|行|方便|[，,。！!？?])*远程(?:了|吧|ok|可以|行|方便)?(?:[，,。！!？?]|ok|好的|谢谢)*$/.test(compact)
   );
 }
@@ -147,8 +157,8 @@ export function evaluateMessageGuard(
 
   const keywords = [...DEFAULT_HANDOFF_KEYWORDS, ...extraKeywords];
   const isClinicRefundOperation =
-    /(?:患者|病人|收费|零售|发药|退药|挂号|医保|扫码|微信|支付宝|部分|整单|处方|单据|系统|里|怎么操作|如何操作|在哪里|怎么退|操作步骤)/.test(compact) &&
-    !/(?:投诉|举报|索赔|软件费|会员费|续费|运维费|年费|不想用|退给我|骗|垃圾|差评|纠纷)/.test(compact);
+    /(?:患者|病人|收费|零售|发药|退药|退货|药品|挂号|医保|扫码|微信|支付宝|部分|整单|处方|单据|系统|里|怎么操作|如何操作|在哪里|怎么退|怎么弄|如何退|操作|流程|步骤)/.test(compact) &&
+    !/(?:投诉|举报|索赔|软件费|会员费|续费|运维费|年费|系统费|买软件|买设备|打印机退|扫码枪退|不想用|退给我|退钱给我|骗|垃圾|差评|纠纷)/.test(compact);
   const isSoftwareUsageSetting =
     softwareUi &&
     /(?:用法|用量)/.test(compact) &&

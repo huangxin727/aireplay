@@ -1,4 +1,4 @@
-import { soldTraceQuery, traceCode, soldMedicine, tracePlatformQuery } from '../domain/traceability.js';
+import { ambiguousOutboundScan, soldTraceQuery, traceCode, soldMedicine, tracePlatformQuery } from '../domain/traceability.js';
 import type { KnowledgeHit } from '../kb/retriever.js';
 
 export interface ReviewInput {
@@ -52,6 +52,13 @@ export function requiresIndependentReview(text:string) {
 
 export function checkAnswer(answer:string,sources:string[],rules:string[],question=''): string | undefined {
   const plain=answer.normalize('NFKC').replace(/\s/g,'');
+  if (ambiguousOutboundScan(question) &&
+      /退药|退费|重新收费|重收|再次出库|重新出库|盘点|报损/.test(plain.replace(/(?:不要|先别|请勿|不能|避免|暂不|无需)[^，,。！？]{0,30}/g,'')))
+    return '先确认系统发药状态及漏扫的码种，不能直接冲销或调整库存';
+  if (/条形码|69码|商品条码/.test(question) && traceCode.test(question) &&
+      /(?:选|扫|挑)(?:任意|哪|任)?一种|方便扫哪种|都可以(?:的)?哦/.test(plain) &&
+      !/不能代替|不等于|不能替代|逐盒|每盒/.test(plain))
+    return '区分扫码识别药品和逐盒追溯采集，不能让客户任选一种替代';
   if (/库存不足/.test(question+plain) && /直接.{0,8}(?:继续|结算|收费)|可以(?:继续|正常)?(?:收费|结算)|不影响(?:收费|结算)|肯定能收/.test(plain))
     return '库存不足时不能保证可以继续结算，请先核对原单状态和页面提示';
   if (/库存不足/.test(question) && !/价格|改价|调价/.test(question) && /修改价格|新价格|调价/.test(plain))
@@ -80,8 +87,19 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       return '已售补采不能新建销售单';
   }
   const docs=sources.map(s=>s.normalize('NFKC').replace(/\s/g,''));
+  const paidPriceAdjustQuery =
+    /(?:已经|已)(?:经)?(?:收完费|收费|结账|结算)|收完费了/.test(question) &&
+    /改|修改|调价|改价|议价|金额|少收|多收/.test(question) &&
+    !/未发药|没发药|没出库|未出库/.test(question);
+  if (
+    paidPriceAdjustQuery &&
+    /(?:整单议价|点击.{0,6}收费.{0,10}议价|点.{0,6}收费.{0,10}修改)/.test(plain) &&
+    !/(?:先.{0,12}退费|退费.{0,20}重新收费|先退费|退费后)/.test(plain)
+  ) {
+    return '已收完费的单据不能直接点收费议价，需先退费再重新收费';
+  }
   if(/(?:我|这边|我们).{0,8}远程(?:操作|协助|示范|处理)|需要.{0,5}远程示范|\[资料中的链接\]/.test(plain))return '包含未提供的服务或链接占位符';
-  if (!plain || /NEED_HANDOFF|系统提示词|参考资料开始|【业务辨别提示】|【业务核对要求】|\[资料\d|资料中提到|根据参考资料/.test(plain)) return '回复为空或包含内部标记';
+  if (!plain || /NEED_HANDOFF|系统提示词|参考资料开始|【业务辨别提示】|【业务核对要求】|\[资料\d|资料中提到|根据参考资料|目前资料里|正式资料里|资料里显示|资料里支持|现有资料里|知识库里/.test(plain)) return '回复为空或包含内部标记';
   if (/(?:把|提供|发送|发下|发我|告诉我).{0,10}(?:远程码|设备代码|验证码|密码)|(?:远程码|设备代码|验证码|密码).{0,10}(?:给我|发来|发一下|发我)/.test(plain.replace(/(?:请勿|不要|严禁|切勿)[^。！？]*/g,''))) return '索取敏感信息';
   if (/请.{0,8}(提供|发给我|告诉我|发送).{0,10}(密码|验证码|身份证号)|已为您(修改|退费|删除|处理)|保证.{0,6}(成功|通过)/.test(plain)) return '索取敏感信息或作出未经核实的承诺';
   if(rules.includes('码上放心绑定核对')&&/(说明|证明|表示|意味着|代表|确定|就是|肯定|您已|已经)(?:已|已经|未|没有|没能)?绑定(?:成功|失败)?/.test(plain))
@@ -97,12 +115,19 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
     text
       .replace(
         new RegExp(
-          `(?:不要用|不要|不应|不可以|不能|不可|不得|无法|没法儿|没办法|没法|切勿|请勿|无需|不用|并非|不是|禁止|不支持|不允许|不提供|避免)[^，,。；;！？!\\n]{0,16}${escapeRe(action)}`,
+          `(?:不要用|不要|不应|不可以|不能|不可|不得|无法|没法儿|没办法|没法|切勿|请勿|无需|不用|并非|并不是|不是|禁止|不支持|不允许|不提供|避免)[^，,。；;！？!\\n]{0,16}${escapeRe(action)}`,
+          'g',
+        ),
+      '',
+      )
+      .replace(new RegExp(`(?:没有|暂无)(?:办法|法|可|提供)?${escapeRe(action)}`, 'g'), '')
+      .replace(
+        new RegExp(
+          `(?:您之前|你之前|之前|刚刚|刚才|已经|已|曾|您说的|你说的|您提到的|原单已|单据已)(?:已经|曾)?(?:做过|操作过|执行过|点过|完成过?|进行过)?${escapeRe(action)}`,
           'g',
         ),
         '',
       )
-      .replace(new RegExp(`(?:没有|暂无)(?:办法|法|可|提供)?${escapeRe(action)}`, 'g'), '')
       .replace(new RegExp(`${escapeRe(action)}(?:不了|不行|不能|不可|无效|失败)`, 'g'), '');
 
   // 分层动作核对：仅对破坏性/资金/数据写操作保留严格正式资料字面依据校验；

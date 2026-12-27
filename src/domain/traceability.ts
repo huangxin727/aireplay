@@ -24,6 +24,13 @@ export const traceCode = /追[溯朔索]码|溯源码/;
 export const missedCode =
   /补录|补扫|补采|补上|漏扫|漏采|忘.{0,5}(?:扫|录|采)|没(?:有)?(?:扫|采集|录入)|未采集|未扫/;
 
+// “忘了扫码出库”也可能根本没有做销售单，不能据此推断是已售补采。
+export function ambiguousOutboundScan(text: string) {
+  const t = text.replace(/\s/g, '');
+  return !traceCode.test(t) && !/医保|监管|入库单|退货|调拨|删|拆零/.test(t) &&
+    /(?:忘.{0,4}扫|漏扫|没(?:有)?扫|未扫)(?:描)?(?:条形码|条码|码|商品码)?(?:做)?出库|出库.{0,5}(?:忘.{0,3}扫|漏扫|没扫)码/.test(t);
+}
+
 export function soldMedicine(text: string) {
   const positive = text.replace(/(?:没(?:有)?|未|尚未)(?:售出|卖出去|卖出|销售|发药|出库|卖掉|卖)了?/g, '');
   return /卖完了|直接出库|已经卖|已卖|卖出去|药拿走了|已发出|发药完成|已完成出库|发药了|销售了|出库了|卖了|卖掉|卖出|售出|已(?:经)?(?:销售|发药|出库)|销售后|出库后|发药后/.test(
@@ -43,6 +50,8 @@ export function soldTraceQuery(text: string) {
 }
 
 export function traceInstructions(current: string, history: readonly { role: string; content: string }[]) {
+  if (ambiguousOutboundScan(current))
+    return '客户尚未说明是否在系统发药出库，也没有说漏的是追溯码。先核对原单发药状态，区分漏做整笔出库和漏采追溯码。不能直接建议退药、退费、再次发药、盘点或报损。';
   const recent = history
     .slice(-6)
     .filter((m) => m.role === 'user')
@@ -67,6 +76,7 @@ export function traceInstructions(current: string, history: readonly { role: str
           ? '本轮先核实发药状态，已收费但未发药不能按待收费单指导，暂不给出操作步骤。'
           : '';
   return [
+    '商品条形码可识别商品，不能代替逐盒采集追溯码。先区分扫码选药和追溯采集。标识码和药盒完整追溯码不能混用。不要凭设置推断实际上传成功或有无重复拦截。',
     '若明确要求删除已售追溯记录，直接输出 [NEED_HANDOFF]。截图只有绑定设置时，不能承诺上传通道通畅，指引查看原单发药记录。入库忘扫后问不退货能否补，应先回答仍在库且未销售可以直接补，不用退货。',
     '追溯码排障只回答客户当前这一步。沿用客户已确认的事实，不能把建议当作已操作。客户问能否操作或复述顺序时先直接回答，不重复追问设备。不会操作时一次带一步，不代操作。',
     '正常发药出库按实际数量扣库存，漏扫不影响正常出入库。只问库存时直接按客户数量回答，不建议补做出库。收费不等于已发药，截图里的平台设置、库存变动都不能证明某笔上传成功或失败。',

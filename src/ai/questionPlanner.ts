@@ -51,6 +51,44 @@ const GENERIC_SLOT_PROMPTS: Partial<Record<SlotKey, string>> = {
   account: '方便告诉我一下您当前登录的是管理员账号还是店员账号吗？',
 };
 
+const VISUAL_STATUS_RE =
+  /(已发药|未发药|待发药|已出库|未出库|已收费|未收费|待收费|待收|已退费|退费中|已退药|欠费|挂单|已入库|待入库|未入库|草稿|已审核|未审核|已作废|已完成)/;
+
+const TEXT_STATUS_RE =
+  /(已发药|未发药|待发药|已出库|未出库|已收费|未收费|待收费|已退费|退费中|已退药|欠费|挂单|已入库|待入库|未入库|草稿|已审核|未审核|已作废|已完成)/;
+
+/** 从视觉轨迹（state / pageTitle / popupErrorText / errorText / formAnomaly）中提取已明确识别的单据/发药/收费状态 */
+export function extractVisualDocumentStatus(state: SessionDiagnosisState | undefined): string | undefined {
+  const trail = state?.visualTrail;
+  if (!trail?.length) return undefined;
+  for (let i = trail.length - 1; i >= 0; i--) {
+    const v = trail[i];
+    const combined = [v.state, v.pageTitle, v.popupErrorText, v.errorText, v.formAnomaly]
+      .filter(Boolean)
+      .join(' ');
+    const match = combined.match(VISUAL_STATUS_RE);
+    if (match?.[1]) return match[1];
+  }
+  return undefined;
+}
+
+/** 从客户当前回复文本中提取明确陈述的单据/发药/欠费状态（排除纯疑问句如“是不是已发药/有没有发药”） */
+export function extractTextDocumentStatus(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  const clean = text.replace(/\s+/g, '');
+  if (!clean) return undefined;
+  const match = clean.match(TEXT_STATUS_RE);
+  if (!match?.[1]) return undefined;
+  const idx = match.index ?? 0;
+  const before = clean.slice(Math.max(0, idx - 6), idx);
+  const after = clean.slice(idx + match[1].length, idx + match[1].length + 4);
+  if (/(?:是不是|是否|有没有|还是|怎么|如何|如果|假如)$/.test(before)) return undefined;
+  if (/^(?:吗|呢|还是|怎么办|怎么弄)/.test(after) && !/标记|显示|状态|已经|现在|目前|是/.test(before)) {
+    return undefined;
+  }
+  return match[1];
+}
+
 export function hasSlot(state: SessionDiagnosisState | undefined, slot: SlotKey): boolean {
   if (!state) return false;
   const lastVisual = state.visualTrail?.at(-1);
@@ -71,7 +109,11 @@ export function hasSlot(state: SessionDiagnosisState | undefined, slot: SlotKey)
           (lastVisual?.page === '采购入库' && /详情/.test(lastVisual.state ?? '')),
       );
     case 'orderStatus':
-      return Boolean(state.orderStatus);
+      return Boolean(
+        state.orderStatus ||
+          extractVisualDocumentStatus(state) ||
+          (state.billStatus && TEXT_STATUS_RE.test(state.billStatus)),
+      );
     case 'editButton':
       return Boolean(
         state.editButton ||
@@ -80,7 +122,7 @@ export function hasSlot(state: SessionDiagnosisState | undefined, slot: SlotKey)
             Boolean(lastVisual.visibleActions?.length)),
       );
     case 'billStatus':
-      return Boolean(state.billStatus);
+      return Boolean(state.billStatus || extractVisualDocumentStatus(state));
     case 'errorText':
       return Boolean(state.errorText || lastVisual?.errorText || lastVisual?.popupErrorText);
     case 'preview':
@@ -166,8 +208,12 @@ export function buildConfirmedAck(
   const page = state.page ?? lastVisual?.page ?? lastVisual?.pageTitle;
   if (page && excludeSlot !== 'page' && !state.orderOpened) items.push(`当前在【${page}】页面`);
   if (state.connectionType && excludeSlot !== 'connectionType') items.push(`${state.connectionType}连接`);
+  const visualStatus = extractVisualDocumentStatus(state);
   if (state.orderStatus && excludeSlot !== 'orderStatus') items.push(`单据状态为${state.orderStatus}`);
   if (state.billStatus && excludeSlot !== 'billStatus') items.push(`当前${state.billStatus}`);
+  if (!state.orderStatus && !state.billStatus && visualStatus && excludeSlot !== 'orderStatus' && excludeSlot !== 'billStatus') {
+    items.push(`单据显示${visualStatus}`);
+  }
   if (state.preview && excludeSlot !== 'preview') items.push(`打印预览${state.preview}`);
 
   const picked = items.slice(0, 2);
@@ -180,9 +226,11 @@ export function buildSlotSummary(state: SessionDiagnosisState | undefined): stri
   const base = taskSummary(state);
   const page = state.page || lastVisual?.page || lastVisual?.pageTitle;
   const error = state.errorText || lastVisual?.popupErrorText || lastVisual?.errorText;
+  const visualStatus = !state.orderStatus && !state.billStatus ? extractVisualDocumentStatus(state) : undefined;
   const extras = [
     state.module ? `模块：${state.module}` : lastVisual?.module ? `模块：${lastVisual.module}` : '',
     page ? `页面：${page}` : '',
+    visualStatus ? `单据状态：${visualStatus}` : '',
     error ? `报错：${error}` : '',
   ].filter(Boolean);
   return [base, ...extras].filter(Boolean).join('，');
@@ -204,8 +252,10 @@ export function inferSlotsFromQuestion(question: string): SlotKey[] {
   }
   if (/品牌和型号|打印机的?型号/.test(question)) add('printerModel');
   if (/打开的是对应的采购入库单/.test(question)) add('orderOpened');
-  if (/单据(?:上|目前|当前)?显示(?:的|是什么|什么)?状态/.test(question)) add('orderStatus');
-  if (/是否已经收款|是否已经保存并完成接诊/.test(question)) add('billStatus');
+  if (/单据(?:上|目前|当前|现在)?显示(?:的|是什么|什么)?状态|这张单据现在显示的状态是什么/.test(question)) add('orderStatus');
+  if (/是否已经?收款|是否已经?保存并完成接诊|是否已?发药|已经?发药|还没出库.{0,12}发药|发药(?:还是|或)未发药|退费状态/.test(question)) {
+    add('billStatus');
+  }
   if (/小票、处方|哪一种单据|处方、收费单还是其他单据/.test(question)) add('docType');
   if (/能看到打印预览吗|打印预览和实际小票/.test(question)) add('preview');
   if (/有线扫码枪还是无线扫码枪|蓝牙还是同一个网络/.test(question)) add('connectionType');
@@ -329,18 +379,30 @@ export function planNextQuestion(
   const clean = text.replace(/\s+/g, '');
   const isGsp = /验收记录|gsp/i.test(clean);
   const candidateSlots = candidateAsk ? inferSlotsFromQuestion(candidateAsk) : [];
+  const textStatus = extractTextDocumentStatus(clean);
+  const hasEffectiveSlot = (slot: SlotKey): boolean =>
+    hasSlot(state, slot) || (Boolean(textStatus) && (slot === 'billStatus' || slot === 'orderStatus'));
   const lastVisual = state?.visualTrail?.at(-1);
   const hasRealError = Boolean(
     (state?.errorText && !/^无报错/.test(state.errorText)) ||
       lastVisual?.errorText ||
       lastVisual?.popupErrorText,
   );
-  const isFollowUpTurn = Boolean(state?.lastReply || state?.askedSlots?.length || state?.visualTrail?.length);
+  const isFollowUpTurn = Boolean(
+    state?.lastReply || state?.askedSlots?.length || state?.visualTrail?.length,
+  );
 
   // 已有明确上文主题时，客户发“怎么弄呢/怎么操作呀”类短句，绝不落入泛化 actionGoal 反问
   if (
     candidateSlots.includes('actionGoal') &&
-    Boolean(state?.workflowId || state?.goal || state?.module || state?.page || state?.lastReply || state?.visualTrail?.length) &&
+    Boolean(
+      state?.workflowId ||
+        state?.goal ||
+        state?.module ||
+        state?.page ||
+        state?.lastReply ||
+        state?.visualTrail?.length,
+    ) &&
     /^(?:那|这个|这|请问|老师)?(?:怎么|咋|如何)(?:弄|操作|办|处理|搞|设置|用)(?:呢|呀|啊|吗|嘛)?[？?。！!]*$/.test(clean)
   ) {
     return {
@@ -363,7 +425,7 @@ export function planNextQuestion(
     }
 
     const anySlotAlreadyKnownOrAsked = matchedRule.requiredSlots.some(
-      (s) => hasSlot(state, s) || hasAskedSlot(state, s),
+      (s) => hasEffectiveSlot(s) || hasAskedSlot(state, s),
     );
     // 当有候选标准追问且当前无任何已知/已问槽位冲突时，原样透传以保持已有单轮标准追问与精确跟进匹配
     if (candidateAsk && !anySlotAlreadyKnownOrAsked) {
@@ -371,16 +433,21 @@ export function planNextQuestion(
     }
 
     const missingUnasked = matchedRule.requiredSlots.filter(
-      (s) => !hasSlot(state, s) && !hasAskedSlot(state, s),
+      (s) => !hasEffectiveSlot(s) && !hasAskedSlot(state, s),
     );
 
     if (missingUnasked.length === 0) {
       if (matchedRule.readyAction === 'handoff') {
+        const baseSummary = buildSlotSummary(state);
+        const summary =
+          textStatus && !baseSummary.includes(textStatus)
+            ? [baseSummary, `单据状态：${textStatus}`].filter(Boolean).join('，')
+            : baseSummary;
         return {
           action: 'handoff',
           reason: matchedRule.handoffReason?.(state) ?? '关键排查槽位已核对完毕，需人工进一步核实',
           sceneId: matchedRule.sceneId,
-          summary: buildSlotSummary(state),
+          summary,
         };
       }
       return {
@@ -405,7 +472,7 @@ export function planNextQuestion(
   }
 
   if (candidateSlots.length > 0 && !(isGsp && candidateSlots.includes('terminal'))) {
-    const remaining = candidateSlots.filter((s) => !hasSlot(state, s) && !hasAskedSlot(state, s));
+    const remaining = candidateSlots.filter((s) => !hasEffectiveSlot(s) && !hasAskedSlot(state, s));
     if (remaining.length === 0) {
       return {
         action: 'skip',

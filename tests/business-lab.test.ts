@@ -781,6 +781,29 @@ test('退费资金影响和原包装无法核实留给人工，拦截绑定即�
  assert.ok(checkAnswer('已收费未发药可以直接补扫',[],[],'追溯码已收费没发药'));
 });
 
+test('扫码出库说法不明确时先确认发药，库存差异不能用盘点直接抵消',async()=>{
+ const ask=serviceConversation();
+ const q='昨天零售忘了扫码出库，库存对不上';
+ const d=await ask('mixed',q);
+ assert.match(d.replyText,/原单的发药状态/);
+ assert.doesNotMatch(d.replyText,/退药|退费|重新收费/);
+ const follow=await ask('mixed','那只能盘点了吗');
+ assert.match(follow.replyText,/先别.*盘点.*变动记录/);
+ assert.equal((await ask('mixed','没有出库明细')).action,'handoff');
+ assert.ok(checkAnswer('先把原单退药，再重新收费采集追溯码',[],[],q));
+ assert.equal(checkAnswer('先别退药或退费。原单是否已发药？',[],[],q),undefined);
+});
+
+test('商品扫码、档案标识码与逐盒追溯采集分开',()=>{
+ const q='扫69码或者追溯码，选一种就行吗？';
+ const either=stockSupport(q);
+ assert.ok(either && 'text' in either && /不能替代.*逐盒/.test(either.text));
+ assert.ok(checkAnswer('两种都可以，选一种就行',[],[],q));
+ const count=stockSupport('只录入一个就行吗？',undefined,'','如何扫追溯码出库');
+ assert.ok(count && 'text' in count && /每盒.*完整码/.test(count.text));
+ assert.equal(stockSupport('只录入一个就行吗？',undefined,'','登录怎么弄'),undefined);
+});
+
 test('复诊、打印和医保追问按上一次的实际操作继续核对',async()=>{
  const ask=serviceConversation();
  await ask('consult','复诊没有生成新的接诊记录');

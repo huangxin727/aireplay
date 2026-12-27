@@ -11,6 +11,7 @@ import {
   sanitizeReplyForQiyu,
 } from '../src/ai/llm.js';
 import { checkAnswer, reviewResponse } from '../src/ai/answerCheck.js';
+import { evaluateMessageGuard, isRemoteSchedulingChatter } from '../src/ai/guard.js';
 import {
   ReplyOrchestrator,
   isBriefAckOrThanks,
@@ -369,4 +370,170 @@ test('ReplyOrchestrator：简短确认/道谢不附视频，且同会话已发�
   assert.doesNotMatch(turn2.replyText, /^老师您好/, '第 2 轮续问应自动剥离重复的“老师您好”');
   assert.doesNotMatch(turn2.replyText, /\*\*/);
   assert.ok(!turn2.replyText.includes(videoUrl), '同会话已发过的视频链接第 2 轮绝不能重复附带');
+});
+
+test('Wave 4.2：Q42 T2 已收费改金额护栏 + 内部资料腔拦截 + Q08/Q16 解释复述语境放行', () => {
+  const sources = ['进入收费页面对原单点退费，再点重新收费退回待收状态后进行整单议价。'];
+  // Q42 T2：已收完费直接让点收费做整单议价（未交代先退费重收）必须拦截
+  assert.equal(
+    checkAnswer(
+      '在收费页面点击蓝色收费按钮做整单议价即可修改金额。',
+      sources,
+      [],
+      '我已经收完费了，怎么修改金额呢？',
+    ),
+    '已收完费的单据不能直接点收费议价，需先退费再重新收费',
+  );
+  // 正确交代先退费再重新收费后整单议价 -> 放行
+  assert.equal(
+    checkAnswer(
+      '已收完费无法直接改价，请先在收费页面操作退费，再点重新收费退回待收状态后使用整单议价。',
+      sources,
+      [],
+      '我已经收完费了，怎么修改金额呢？',
+    ),
+    undefined,
+  );
+  // 内部资料腔拦截与清洗
+  assert.equal(
+    checkAnswer('目前资料里支持的是在收费页面操作退费。', sources, []),
+    '回复为空或包含内部标记',
+  );
+  const cleanedInternal = sanitizeReplyForQiyu('目前资料里支持的是先退费再重新收费。');
+  assert.equal(cleanedInternal, '先退费再重新收费。');
+
+  // Q08/Q16 非动作解释/复述语境放行，正向无依据写操作仍严拦
+  const stockSources = ['可在库存信息里查看该药品当前库存明细与批次记录。'];
+  assert.equal(
+    checkAnswer('这里只是库存显示为0，并不是清空档案；您之前盘点一盒后库存同步更新了，之前操作过退货也会扣减数量。', stockSources, []),
+    undefined,
+    '解释现象与复述客户已做动作不应误杀',
+  );
+  assert.equal(
+    checkAnswer('请去清空档案或者直接做临时盘点把数量改回来。', stockSources, []),
+    '操作缺少正式资料依据：盘点',
+  );
+});
+
+test('Wave 4.2：guard.ts 放行外置处方搜不到药(Q07)与系统退药退款(Q33)，且 blind-083 远程代办直转', () => {
+  // Q07 & Q33 软件操作放行
+  assert.equal(evaluateMessageGuard('外置处方搜不到阿莫西林这个药怎么处理').shouldHandoff, false);
+  assert.equal(evaluateMessageGuard('药品退货退款怎么操作').shouldHandoff, false);
+  // 临床用药与商务退款投诉依然严格拦截
+  assert.equal(evaluateMessageGuard('小孩发烧开什么药怎么吃').shouldHandoff, true);
+  assert.equal(evaluateMessageGuard('买软件不想用了要求退给我软件费退款').shouldHandoff, true);
+  // blind-083 明确要求远程代办直接命中远程排期直转
+  assert.equal(isRemoteSchedulingChatter('你远程帮我处理一下'), true);
+  assert.equal(isRemoteSchedulingChatter('帮我远程弄下'), true);
+});
+
+test('Wave 4.2：正文内嵌重复 URL 去重(Q26 T2)、意图追问去称呼+首轮主旨(Q17 T1)、无图防幻觉(Q04 T2)与高置信短路 planSearch', async (t) => {
+  // 1. 正文内嵌重复 URL 去重（Q26 T2）
+  const repeatedUrl = 'https://gpyzh.yuque.com/org/doc/dup-guide';
+  const dedupInline = sanitizeReplyForQiyu(
+    `先核对码上放心绑定步骤（具体流程请参考：${repeatedUrl}），核对完再导入发货单。`,
+    { isFollowUp: true, recentSentUrls: [repeatedUrl] },
+  );
+  assert.ok(!dedupInline.includes(repeatedUrl), '正文内嵌重复 URL 必须被去重');
+  assert.doesNotMatch(dedupInline, /具体流程请参考|（）/);
+
+  // 2. 云端 generateClarification（Q17 T1）与 generateNaturalClarification 无图防幻觉（Q04 T2）
+  const captured: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+  let idx = 0;
+  const mockOutputs = [
+    JSON.stringify({ action: 'clarify', question: '老师您好，请问您是要核对这批入库单的效期吗？' }),
+    '不好意思，您发的截图我这边暂时没加载出来，麻烦重新发一下可以吗？',
+  ];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    captured.push(JSON.parse(body));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: mockOutputs[idx++] ?? '{}' } }] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const cfg = makeIsolatedConfig('llm');
+  const gen = new AiReplyGenerator({
+    ...cfg.ai,
+    mode: 'llm',
+    baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+    apiKey: 'local-ci-key',
+    model: 'qwen3.8-max',
+    verifyModel: 'qwen3.8-flash',
+    routerModel: 'qwen3.8-flash',
+    timeoutMs: 3000,
+  });
+
+  const history: ChatMessage[] = [
+    { role: 'user', content: '采购入库单有效期填错了怎么改', timestamp: 1000 },
+    { role: 'assistant', content: '方便发一张入库单页面截图我帮您看下吗？', timestamp: 2000 },
+  ];
+
+  // Q17 T1：多轮纯图追问必须携带首轮客户主旨，且返回结果自动剥离重复“老师您好”
+  const clar = await gen.generateClarification({
+    userText: '',
+    history,
+    vision: { page: '采购入库', module: '库存管理', summary: '采购入库单页面' },
+  });
+  assert.equal(clar?.action, 'clarify');
+  if (clar?.action === 'clarify') {
+    assert.doesNotMatch(clar.question, /^老师您好/, '意图追问续问也必须去除重复“老师您好”');
+  }
+  assert.match(captured[0].messages[1].content, /首轮客户主旨：采购入库单有效期填错了怎么改/);
+
+  // Q04 T2：本轮无图时模型若幻觉“截图没加载出来”，自动拦截并降级回 safeFallback
+  const noImgClar = await gen.generateNaturalClarification({
+    userText: '正面是这个状态',
+    history,
+    clarifyGoal: '确认单据当前显示的状态',
+    hasImagesThisTurn: false,
+    fallbackText: '方便告诉我单据当前具体显示什么状态吗？',
+  });
+  assert.equal(noImgClar, '方便告诉我单据当前具体显示什么状态吗？');
+  assert.match(captured[1].messages[0].content, /客户本轮只发了文字、没有发送图片/);
+
+  // 3. 高置信主检索命中（>=0.72）时跳过冗余 planSearch 往返，压降延迟
+  let plannerCalls = 0;
+  const kb = new KnowledgeBaseRetriever([
+    {
+      id: 'high-conf-doc',
+      source: 'Playbook(打印设置)',
+      isFaq: false,
+      question: '处方笺打印纸张规格怎么设置',
+      content: '进入【管理】-【打印设置】选择处方笺纸张规格后保存即可。',
+    },
+  ]);
+  const fastCfg = makeIsolatedConfig('llm');
+  fastCfg.ai.inlineVerify = false;
+  const fastBot = new ReplyOrchestrator({
+    config: fastCfg,
+    store: new InMemorySessionStore(),
+    kbRetriever: kb,
+    replyGenerator: {
+      async planSearch() {
+        plannerCalls += 1;
+        return { queries: ['处方笺打印纸张规格'] };
+      },
+      async generateReply() {
+        return '老师您好，进入【管理】-【打印设置】选择处方笺纸张规格后保存即可。';
+      },
+      async verifyReply() {
+        return { ok: true, source: 0 };
+      },
+    },
+  });
+  const fastDecision = await fastBot.decide({
+    sessionId: 'sess-fast-shortcircuit',
+    uid: 'u-fast',
+    userText: '处方笺打印纸张规格怎么设置',
+  });
+  assert.equal(fastDecision.action, 'reply');
+  assert.equal(plannerCalls, 0, '主检索高置信命中时应短路跳过冗余 planSearch');
 });

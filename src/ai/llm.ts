@@ -40,22 +40,47 @@ export function sanitizeReplyForQiyu(reply: string, options?: QiyuSanitizeOption
     // 剥离行首 Markdown 标题 ###
     .replace(/(^|\n)\s*#{1,6}\s+/g, '$1');
 
-  // 剔除同会话已发过的重复视频/文档参考链接行
+  // 剥离暴露内部资料/机制的生硬措辞
+  text = text.replace(
+    /(^|[，,。！!\n])(?:(?:目前|现有|正式|系统|参考)?资料(?:中|里)(?:显示|提到|支持|写的是|记录的是)?(?:的是)?|根据(?:官方|相关|参考|现有|系统|知识库)?资料)[，,：:\s]*/g,
+    '$1',
+  );
+
+  // 剔除同会话已发过的重复视频/文档参考链接（含末尾独立链接行 + 正文内嵌重复 URL）
   const sentSet = new Set(
     (options?.recentSentUrls ?? [])
-      .map((u) => u.trim().replace(/[。，；！？、]+$/u, ''))
+      .map((u) => u.trim().replace(/[。，；！？、）)]+$/u, ''))
       .filter(Boolean),
   );
   if (sentSet.size > 0) {
+    const escapeUrlRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const lines = text.split('\n');
-    const kept = lines.filter((line) => {
-      const m = line
+    const kept: string[] = [];
+    for (let line of lines) {
+      const standalone = line
         .trim()
         .match(/^(?:操作视频参考|操作文档参考|参考视频|参考文档|教程链接|视频链接)\s*[:：]\s*(https?:\/\/\S+)\s*$/i);
-      if (!m) return true;
-      const url = m[1].replace(/[。，；！？、]+$/u, '');
-      return !sentSet.has(url);
-    });
+      if (standalone) {
+        const url = standalone[1].replace(/[。，；！？、）)]+$/u, '');
+        if (sentSet.has(url)) continue;
+      }
+      for (const sentUrl of sentSet) {
+        if (!line.includes(sentUrl)) continue;
+        const urlRe = new RegExp(
+          `(?:(?:具体流程请参考|操作视频参考|操作文档参考|参考视频|参考文档|视频可参考|教程可参考|参考链接|教程链接|视频链接|请参考|可参考|详见|参考)\\s*[:：]?\\s*)?${escapeUrlRe(sentUrl)}`,
+          'g',
+        );
+        line = line
+          .replace(urlRe, '')
+          .replace(/[（(]\s*[）)]/g, '')
+          .replace(/[，,、；;：:\s]+([。！？!])/g, '$1')
+          .replace(/(?:具体流程请参考|操作视频参考|操作文档参考|参考链接|教程链接|视频链接|请参考|可参考|参考)\s*[:：]?\s*$/g, '')
+          .trim();
+      }
+      if (line.trim() || kept.length === 0 || kept[kept.length - 1] !== '') {
+        kept.push(line);
+      }
+    }
     text = kept.join('\n');
   }
 
@@ -407,6 +432,8 @@ export interface NaturalClarificationInput {
   visionSummary?: string;
   clarifyGoal: string;
   knownFacts?: string;
+  /** 本轮客户是否发了截图；false 时严禁模型幻觉说“截图没加载出来/没看到截图” */
+  hasImagesThisTurn?: boolean;
   fallbackText: string;
 }
 
@@ -787,6 +814,12 @@ export class AiReplyGenerator implements ReplyGenerator {
 
     const recentHistory = formatRecentHistoryForRouting(input.history);
     const multiSpeaker = hasMultipleSpeakers(input.history, input.currentSpeaker);
+    const isFollowUp = input.history.some((m) => m.role === 'assistant');
+    const firstUserMsg = input.history.find((m) => m.role === 'user' && m.content.trim().length > 0);
+    const firstUserAnchor =
+      firstUserMsg && !recentHistory.includes('[首轮客户提问]')
+        ? firstUserMsg.content.replace(/\s+/g, ' ').trim().slice(0, 160)
+        : '';
 
     const visionDesc = input.vision
       ? [
@@ -804,14 +837,19 @@ export class AiReplyGenerator implements ReplyGenerator {
     const systemPrompt = [
       '你是“光谱云诊”诊所软件的资深真人售后同事。',
       '客户刚才的提问或截图暂时还不够具体，你的任务是：严格依据客户已说出的内容和实际截图画面（如有），问出 1 句自然、简短、直击重点的追问，把客户真正想解决的问题问清楚；如果这个问题本身已经明确且明显超出现有软件标准设置（例如需要定制开发、后台改数、权限/费用/医疗建议，或明显无法通过标准操作解决），直接判定转接同事。',
+      isFollowUp
+        ? '多轮称呼规则：当前为多轮续问，严禁以“老师您好”开头，直接顺着上文自然承接；若客户本轮仅发了图片，必须结合首轮客户主旨与截图画面接着排查，绝不能忘记前文问过的业务主题。'
+        : '称呼规则：首轮可简短亲切称呼（如“老师您好”/焦急时“老师别急”）。',
       '硬性要求：',
       visionDesc
         ? !input.userText.trim()
-          ? '1. 客户本次仅直接发了图片、没有打字说明：自然礼貌地问清楚客户遇到什么问题即可（如“老师您好，收到您的图片啦，请问您这边遇到什么问题了呢？”），严禁再向客户索要截图或要求客户同时发文字和截图。'
+          ? isFollowUp
+            ? '1. 客户在多轮对话中补发了图片、没有打字说明：结合首轮客户主旨和本张截图画面，直接自然推进核对或问清楚当前页面卡点，严禁重复索要截图，也不要当成全新会话泛泛问“遇到什么问题”。'
+            : '1. 客户本次仅直接发了图片、没有打字说明：自然礼貌地问清楚客户遇到什么问题即可（如“老师您好，收到您的图片啦，请问您这边遇到什么问题了呢？”），严禁再向客户索要截图或要求客户同时发文字和截图。'
           : '1. 客户本次已提供截图：只依据截图实际看到的页面与客户原话去问，先区分操作、操作对象和期望结果，缺哪项只问哪项；严禁向已发清晰截图的客户重复索要截图，也不要把截图摘要中的推测当成客户确认的事实。'
         : '1. 客户本次【未提供截图】：严禁凭空猜测或臆断客户未提及的业务对象、页面或模块（绝对不要在客户未提及的情况下自行猜成“处方”“药品”“打印”“入库”“收费”“单据”等词）！客户只说“这个怎么分开”“这里怎么改”“这里能去掉吗”等没有说明具体对象的话时，必须直接、自然地问清楚客户具体想操作什么内容、在哪个页面，不要替客户猜具体业务。',
       '2. 当客户只说“这个怎么分开”“这里能去掉吗”等省略主语的话时，尚不能认定是定制需求，禁止仅因信息不足或知识库未命中就直接转接。',
-      '3. 只问 1 个最关键的问题，18～70 字，自然有人情味；严禁编造操作步骤、菜单路径或功能承诺，严禁出现“AI / 机器人 / 人工客服 / 转人工 / 资料中提到”等字样。',
+      '3. 只问 1 个最关键的问题，18～70 字，自然有人情味；严禁编造操作步骤、菜单路径或功能承诺，严禁出现“AI / 机器人 / 人工客服 / 转人工 / 资料中提到”或 Markdown 星号。',
       input.allowScreenshotHint
         ? '4. 客户尚未发截图，可在问句末尾轻带一句“方便的话也可以顺手发张截图给我看看”。'
         : '4. 不要主动索要截图，直接顺着客户的意思把问题问清楚即可。',
@@ -822,6 +860,7 @@ export class AiReplyGenerator implements ReplyGenerator {
     ].join('\n');
 
     const userPrompt = [
+      firstUserAnchor ? `首轮客户主旨：${firstUserAnchor}` : '',
       recentHistory ? `最近对话：\n${recentHistory}` : '',
       input.knownFacts ? `已知事实（不要重复问）：${input.knownFacts}` : '',
       visionDesc ? `客户本次截图识别：${visionDesc}` : '',
@@ -842,7 +881,14 @@ export class AiReplyGenerator implements ReplyGenerator {
         max_tokens: 280,
         ...extraBodyForModel(this.config.baseUrl, this.config.model),
       });
-      return parseClarificationOutput(completion.choices[0]?.message?.content ?? '');
+      const parsed = parseClarificationOutput(completion.choices[0]?.message?.content ?? '');
+      if (parsed?.action === 'clarify') {
+        return {
+          action: 'clarify',
+          question: sanitizeReplyForQiyu(parsed.question, { isFollowUp }),
+        };
+      }
+      return parsed;
     } catch {
       return null;
     }
@@ -877,6 +923,9 @@ export class AiReplyGenerator implements ReplyGenerator {
                 isFollowUp
                   ? '当前为多轮续问：严禁以“老师您好”开头，也不要说“收到您这边电脑端操作”这种播报腔，直接顺着上文温和承接。'
                   : '当前为首轮对话：可用简短亲切称呼（客户着急时先半句安抚），避免生硬机器播报腔。',
+                ...(input.hasImagesThisTurn === false
+                  ? ['客户本轮只发了文字、没有发送图片：严禁虚构或提及“您发的截图没加载出来”“截图打不开”“没看到您发的图”等说法！']
+                  : []),
                 '严禁编造操作步骤、菜单路径、医疗建议或索取密码/验证码/远程码；严禁出现 AI/机器人/人工客服/转人工/Markdown 星号；只输出最终追问纯文本，不加引号或解释。',
                 ...(multiSpeaker ? [MULTI_SPEAKER_SYSTEM_HINT] : []),
               ].join('\n'),
@@ -911,6 +960,8 @@ export class AiReplyGenerator implements ReplyGenerator {
         /NEED_HANDOFF|AI|人工智能|机器人|智能客服|人工客服|转人工|用法用量|剂量|禁忌|根据资料|参考资料|密码|验证码|远程码/i.test(
           cleaned,
         ) ||
+        (input.hasImagesThisTurn === false &&
+          /(?:截图|图片).{0,8}(?:没加载|未加载|没看到|看不到|没收到|打不开|加载不出)/.test(cleaned)) ||
         /(?:^|\n)\s*[123][.、．]/.test(cleaned)
       ) {
         return safeFallback;

@@ -925,6 +925,7 @@ export class ReplyOrchestrator {
           visionSummary: vSum || undefined,
           clarifyGoal,
           knownFacts: known || undefined,
+          hasImagesThisTurn: Boolean(images?.length),
           fallbackText,
         });
         return natural?.trim() || fallbackText;
@@ -2154,6 +2155,7 @@ export class ReplyOrchestrator {
     let hits = initialHits;
 
     // 云端知识目录直选路由（全云端非向量模式下，用轻量路由模型直选目录 ID 并与 BM25 融合召回）
+    let catalogRouted = false;
     const catalogKb = kbRetriever as CatalogCapableRetriever | undefined;
     if (
       !guided &&
@@ -2178,6 +2180,7 @@ export class ReplyOrchestrator {
           })
           .catch(() => []);
         if (routedIds.length > 0) {
+          catalogRouted = true;
           hits = catalogKb.mergeRoutedHits(hits, routedIds, Math.max(poolSize, config.kb.topK));
         }
       }
@@ -2256,8 +2259,20 @@ export class ReplyOrchestrator {
     const queries = new Set(guided ? [] : intent.queries);
     let rankedBusiness: {rule:Workflow; hit:KnowledgeHit} | undefined;
     const options = !guided && !vision ? businessOptions(input.userText) : [];
-    const usePlanner = !guided && config.kb.enabled && kbRetriever?.size && replyGenerator.planSearch
-      && (complex || shouldRewrite) && !intent.queries.length;
+    const topHitScore = hits[0]?.score ?? 0;
+    const hasExplicitVisionError = Boolean(vision?.popupErrorText || vision?.errorText);
+    const skipRedundantPlanner =
+      guided ||
+      workflow.rules.length > 0 ||
+      (hasExplicitVisionError && topHitScore >= config.kb.minScore) ||
+      (!options.length && !visualFollowUpQuery && topHitScore >= 0.72 && (catalogRouted || !complex || history.length === 0));
+    const usePlanner =
+      !skipRedundantPlanner &&
+      config.kb.enabled &&
+      kbRetriever?.size &&
+      replyGenerator.planSearch &&
+      (complex || shouldRewrite) &&
+      !intent.queries.length;
     const effectiveVisionSummary = vision
       ? formatImageSummary(vision) || vision.summary
       : visualFollowUpQuery && prevVisual
@@ -2295,7 +2310,7 @@ export class ReplyOrchestrator {
         if(branch && hit)rankedBusiness={rule:branch,hit};
       }
       for (const q of plan?.queries ?? []) if (q !== searchQuery) queries.add(q);
-    } else if (shouldRewrite && replyGenerator.rewriteQuery && !intent.queries.length) {
+    } else if (!skipRedundantPlanner && shouldRewrite && replyGenerator.rewriteQuery && !intent.queries.length) {
       const rewritten = await replyGenerator.rewriteQuery({ userText, history, currentSpeaker, task, visionSummary: effectiveVisionSummary });
       if (rewritten && rewritten !== userText) queries.add(rewritten);
     }
@@ -2428,6 +2443,15 @@ export class ReplyOrchestrator {
       const prevSummary = formatVisualEvidenceSummary(prevVisual);
       contextParts.push(
         `【上一轮截图受控记录】${prevSummary || `页面:${prevVisual.page ?? '未知'} | 模块:${prevVisual.module ?? '未知'}`}。客户正在就上一轮截图继续追问，请结合正式资料给出具体操作指引，不要重复询问客户在哪个页面。`,
+      );
+    }
+    const paidPriceModifyIntent =
+      /(?:已经|已)(?:经)?(?:收完费|收费|结账|结算)|收完费了/.test(userText) &&
+      /改|修改|调价|改价|议价|金额|少收|多收/.test(userText) &&
+      !/未发药|没发药|没出库|未出库|追溯码|退钱|会不会真的退|退款到哪/.test(userText);
+    if (paidPriceModifyIntent) {
+      contextParts.push(
+        '【已收费改金额/议价操作边界】客户单据已收完费，不能直接点原单【收费】按钮做【整单议价】。请明确指引：先在【收费】对原单操作【退费】（若已发药/已执行需先完成退药/撤销执行）→ 点击【重新收费】退回待收状态 → 再操作【整单议价】或修改后重新收费。',
       );
     }
     if (hits.length > 0) {

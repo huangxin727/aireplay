@@ -1,5 +1,5 @@
 import { traceFacts, traceTaskChanged, type TraceProgress } from '../domain/traceProgress.js';
-import { missedCode as missed, soldMedicine } from '../domain/traceability.js';
+import { ambiguousOutboundScan, missedCode as missed, soldMedicine } from '../domain/traceability.js';
 import type { VisionAnalysis } from './vision.js';
 import { isScreenGuide } from './stockScreenGuide.js';
 import type { StockChapter } from './stockEvidence.js';
@@ -81,6 +81,8 @@ const prompts = {
   shortage:
     '请对照本次选中的药品和【库存信息】中有货的那一条。规格或生产厂家不同会对应不同档案。两边都一致吗？',
   dispensed: '请先在【药房】核对这笔单的发药记录，显示已发药、未发药，还是找不到这笔记录？',
+  missedOutbound: '先别重复出库。您说的漏扫，是这笔销售还没在系统里发药，还是已经发药、只漏扫了药盒的追溯码？请先看原单的发药状态。',
+  checkOutbound: '先别用盘点或报损抵这笔差额。请在【库存】→【库存信息】点开这款药，查看【变动记录】，对应时间有这笔发药出库明细吗？',
   locateMovement: '您找到的是变动记录入口，还是已经看到这笔出库明细了？',
   movement: '请在【库存】→【库存信息】打开对应药品，查看【变动记录】。有这笔发药对应的出库明细吗？',
   edit: editStatusQuestion,
@@ -117,6 +119,8 @@ const progressQuestions: Partial<Record<Step, string>> = {
   partial: '有货的那项在发药记录中显示已发药吗？',
   twoOrders: '未能发出的那张单里，这款药显示已发药还是未发药？',
   dispensed: '找到记录后请看一下，这张单显示已发药还是未发药？',
+  missedOutbound: '原单显示已发药、未发药，还是查不到这笔销售单？',
+  checkOutbound: '请看变动记录里是否有这笔发药出库明细。',
   filterDelivery: '找到了这张单后，药品行是否提示橙色的“未匹配”？',
   imported: '采购入库单上显示已完成入库，还是仅导入了发货单？',
   identifier: '请看看追溯码标识码一栏，是空的、与药盒前 7 位一致，还是不一致？',
@@ -542,6 +546,21 @@ export function stockSupport(
     );
   const step = stockStep(prior);
   const wasSold = soldMedicine(t);
+  if (ambiguousOutboundScan(t)) return ask(stock, 'missedOutbound');
+  if (step === 'missedOutbound' && !traceTaskChanged(t)) {
+    if (/未发药|没(?:有)?发药|查不到|没有单|未出库|没出库/.test(t))
+      return transfer('未确认系统发药出库，请核对原单及发药记录，不要重复收费或扣库');
+    if (/已(?:经)?发药|已出库/.test(t) && /追溯码/.test(t) && missed.test(t))
+      return explain('已售追溯补采', /补采|补扫|怎么办/.test(t) ? prompts.traceResale : stockQuantityAnswer(t), '已售追溯补采');
+    if (/盘点|报损|对不上|不一致|数量不对|已发药|已出库|库存没变/.test(t) && !/删除|退款|退费|医保|上传|部分|拆零/.test(t))
+      return ask(stock, 'checkOutbound');
+  }
+  if (/条形码|条码|69码/.test(t) && /追溯码/.test(t) && /一种|任意|都可以|代替|二选一/.test(t) &&
+      !/删除|退费|医保|报错|失败/.test(t))
+    return explain(scan, '扫码选药和采集追溯码是两件事。商品条形码用于识别药品，不能替代药盒的追溯码。要做追溯采集，请逐盒扫对应包装的完整追溯码，核对应采和已采数量。', '收费识别');
+  if (/^(?:就|只)?(?:录入|扫|采集)(?:一个|一次)(?:就)?(?:可以|行|够)(?:了)?[吧吗]?[?？]?$/.test(t) &&
+      /追溯码/.test(previous) && !/拆零|散装|大包装/.test(previous))
+    return explain(batch, '要看您录的是档案标识码还是每盒的追溯码。维护标识码只能帮助识别药品。若要采集多盒药的追溯码，每盒都要采集自己的完整码，不能用一个码代表整批。', '档案标识');
   if (
     /追溯码/.test(t) &&
     /已收费|收费了|已收款/.test(t) &&
@@ -720,6 +739,11 @@ export function stockSupport(
         if (/只有入口|是入口|只找到.*入口|怎么查/.test(t)) return ask(stock, 'movement');
         if (/看到.*明细/.test(t) && !negative.test(t)) return ask(stock, 'compare');
       // 已明确有无明细时，沿用出库记录的判断。
+      case 'checkOutbound':
+        if (negative.test(t) || absent.test(t) || failure.test(t))
+          return transfer('库存差异尚未查到对应出库记录，请核实原单和流水，避免直接调整库存');
+        if (yes.test(t) || /有这笔|有明细|有出库/.test(t)) return ask(stock, 'compare');
+        break;
       case 'movement':
         if (negative.test(t) || absent.test(t) || failure.test(t))
           return transfer('已确认发药，变动记录没有对应出库明细或数量不符，请比对发药单及库存流水');
