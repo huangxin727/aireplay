@@ -1,4 +1,5 @@
-import { rebuildPack } from '../domain/confirmedRules.js';
+import { receiptCashierReply } from './receiptCashier.js';
+import { rebuildPack, receiptCashier } from '../domain/confirmedRules.js';
 import { ambiguousOutboundScan, soldTraceQuery, traceCode, soldMedicine, tracePlatformQuery } from '../domain/traceability.js';
 import type { KnowledgeHit } from '../kb/retriever.js';
 
@@ -58,6 +59,9 @@ export function requiresIndependentReview(text:string) {
 
 export function checkAnswer(answer:string,sources:string[],rules:string[],question=''): string | undefined {
   const plain=answer.normalize('NFKC').replace(/\s/g,'');
+  if (receiptCashierReply(question) &&
+      /(?:可以|能直接|支持|可在|进入|打开|找到|点开|点击|查看|看看).{0,18}(?:修改|更改|调整|更换|打印设置|显示开关|模板)/.test(plain.replace(/不能直接|不可以|不支持/g,'')))
+    return receiptCashier;
   const claims=plain.replace(/(?:不代表|不能|未必|不等于|不能说明|不一定|无法|还未|没有|不要|请勿|先别)[^，,。！？]{0,35}/g,'');
   if (/零元|(?<![\d.])0(?:\.0+)?元/.test(question) && /退费/.test(question+plain) &&
       /(?:零元|(?<![\d.])0(?:\.0+)?元).{0,10}(?:不能退费|不支持退费)|(?:还在|还显示|仍显示).{0,12}(?:说明|就是|表示).{0,5}(?:未退|没退|退费失败)/.test(plain))

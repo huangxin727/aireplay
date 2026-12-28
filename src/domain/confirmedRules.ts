@@ -33,6 +33,8 @@ export const registrationTicket = {
   conditions: '这笔挂号要先指定医生，患者处于【候诊】状态才能打印。',
   button: '【打印】在弹窗右下角，就在【保存】左边。',
 } as const;
+// R18 收费小票的收费员来源，不能从打印设置推断可编辑。
+export const receiptCashier = '收费小票上的收费员默认是收费时登录账号的成员，不能直接修改。';
 export const labTruncated = '打印不全需要人工核对，我帮您转接售后。请在售后确认身份后，通过授权的私密渠道提供远程码，不要发到群里。';
 
 const paid = /已(?:经)?(?:收费|收款|结算|收完费)|收费了|收完费|结算了|收费完成/;

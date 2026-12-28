@@ -387,8 +387,10 @@ export function billingNavigation(text: string, session?: SessionDiagnosisState,
   if (stockError && /权限|失败|异常|扣款|医保/.test([v?.popupErrorText, v?.errorText].join(' '))) return;
   const visible = stockError ? undefined : display(t, last, v);
   if (visible) return visible;
-  if (/手机|平板|移动端|ipad|app|小程序/i.test(t + (v?.terminal ?? ''))) return;
   const issue = dispense(t, last, v, previous);
+  // R01 发药记录列表只能证明有记录。手机、平板也先核对药品明细，其他入口仍按终端分流。
+  if (issue?.workflow === '发药明细核对' && v && /发药记录/.test([v.pageTitle,v.state,v.summary].join(' '))) return issue;
+  if (/手机|平板|移动端|ipad|app|小程序/i.test(t + (v?.terminal ?? ''))) return;
   if (issue || stockError) return issue;
   return (
     (v && /已收费|部分收费|已退费|欠费|已执行/.test(v.state ?? '') ? undefined : held(t, last, v)) ??

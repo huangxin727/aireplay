@@ -5,6 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import {createServer} from 'node:http';
 import Fastify from 'fastify';
+import {receiptCashierReply} from '../src/ai/receiptCashier.js';
+import {publicReminder} from '../src/ai/publicGuidance.js';
 import {groupMessage} from '../src/ai/groupMention.js';
 import {registrationReply} from '../src/ai/registrationTicket.js';
 import {rejectsScreenshot} from '../src/ai/conversation.js';
@@ -1460,4 +1462,90 @@ test('R17 催问可纠正历史错误指引，新提问不延续挂号流程',as
   assert.equal(d.replyImages?.length??0,0);
   const change = await bot.decide({...input,userText:input.userText+'怎么开通AI语音病历'});
   if(change.action==='reply') assert.doesNotMatch(change.replyText,/挂号预约|候诊|58 mm/);
+});
+
+test('R17 甲发挂号凭证，乙只 @ 时仅用公开步骤，不传原图和个人信息',async()=>{
+  const deps=ticketSetup();
+  let calls=0;
+  const bot=new ReplyOrchestrator({...deps,visionAnalyzer:{async analyze(){
+    calls++;
+    return {...receipt,module:'挂号预约',pageTitle:'门诊挂号凭证',state:'测试姓名，流水号ABC999，金额123元'};
+  }}});
+  const input={sessionId:'public',uid:'u',speaker:'甲',userText:'版式在哪改，这明显是个50的版面，我要改成80的'};
+  const first=await bot.decide({...input,images:['fake'],deferState:true});
+  assert.equal(first.action,'reply');
+  assert.match(first.replyText,/58 mm.*80 mm.*挂号预约/);
+  bot.recordExchange(input.sessionId,input.userText,first.replyText,undefined,true,first.vision,
+    {workflowIds:first.workflowIds,speaker:'甲',recentImages:['data:image/jpeg;base64,SECRET']});
+  const ping={...input,speaker:'乙',userText:'@宇宇（无法接入语音）'};
+  const d=await bot.decide({...ping,deferState:true});
+  assert.equal(d.action,'reply');
+  assert.match(d.replyText,/指定医生.*候诊.*【打印】.*【保存】左边/);
+  assert.doesNotMatch(JSON.stringify(d),/测试姓名|ABC999|123元|SECRET|这笔|截图|语音|58 mm|80 mm/);
+  assert.deepEqual(d.hits,[]);assert.equal(d.replyImages,undefined);assert.equal(d.vision,undefined);
+  assert.equal(calls,1);
+  const history=deps.store.getHistory('public');
+  const now=history.at(-1)!.timestamp;
+  assert.equal(publicReminder(history,'乙',now+9000),d.replyText);
+  assert.equal(publicReminder(history,'乙',now+120000),undefined);
+  assert.equal(publicReminder(history,undefined,now+9000),undefined);
+  assert.equal(publicReminder(history,'乙',now-1),undefined);
+  const fresh=await bot.decide({...ping,userText:'@宇宇（无法接入语音）收费小票里的收费员怎么改'});
+  assert.equal(fresh.action,'reply');assert.match(fresh.replyText,/不能直接修改/);
+  bot.recordExchange('public',ping.userText,d.replyText,undefined,false,undefined,{speaker:'乙'});
+  assert.equal((await bot.decide(ping)).action,'silent');
+  assert.equal(deps.store.getDiagnosisState('public')?.visualTrail?.length??0,0);
+});
+
+test('R17 无公开步骤、成员不明或前一轮在收料和澄清时，不跨人复用',async()=>{
+  for(const [workflow,speaker,clarification] of [['挂号小票','甲',true],['挂号小票',undefined,false],['未知业务','甲',false]] as const){
+    const bot=new ReplyOrchestrator(ticketSetup());
+    bot.recordExchange('isolate','私人问题','挂号小票目前只支持 58 mm，不能改成 80 mm。',undefined,false,undefined,
+      {workflowIds:[workflow],speaker,clarification});
+    const d=await bot.decide({sessionId:'isolate',uid:'u',speaker:'乙',userText:'@客服'});
+    assert.equal(d.action,'reply');assert.equal(d.source,'greeting');
+  }
+  const deps=ticketSetup();
+  const bot=new ReplyOrchestrator(deps);
+  bot.recordExchange('collect','收料中','不公开',undefined,false,undefined,{speaker:'甲',workflowIds:['盘点选择范围']});
+  deps.store.mergeDiagnosisState('collect',{collectHandoffId:'pending'});
+  const d=await bot.decide({sessionId:'collect',uid:'u',speaker:'乙',userText:'@客服'});
+  assert.equal(d.action,'reply');assert.equal(d.source,'greeting');
+});
+
+test('R01 手机、未知终端与电脑的发药列表都不证明某种药已发，催问时不直接要求退费',async()=>{
+  for(const terminal of ['手机','未知','电脑'] as const){
+    const v={...receipt,module:'收费与药房',terminal,pageTitle:'发药记录',state:'成药处方,1种',summary:'发药记录列表，未见具体药品明细'};
+    const bot=new ReplyOrchestrator({...ticketSetup(),visionAnalyzer:{async analyze(){return v}}});
+    const input={sessionId:'pharm',uid:'u',speaker:'甲',userText:'氨氯地平不能重新发药吗'};
+    const d=await bot.decide({...input,images:['fake']});
+    assert.equal(d.action,'reply');assert.deepEqual(d.workflowIds,['发药明细核对']);
+    assert.match(d.replyText,/记录.*有没有这款药/);assert.doesNotMatch(d.replyText,/退费|退药/);
+    bot.recordExchange('pharm',input.userText,d.replyText,undefined,true,d.vision,{speaker:'甲',workflowIds:d.workflowIds});
+    for(const speaker of ['甲','乙']){
+      const next=await bot.decide({...input,speaker,userText:'@客服'});
+      assert.equal(next.action,'reply');assert.match(next.replyText,/明细/);
+      assert.doesNotMatch(next.replyText,/氨氯地平|退费|退药|重新收费|这笔/);
+      assert.equal(next.replyImages,undefined);
+    }
+  }
+});
+
+test('R18 收费小票收费员取自登录账号，文字、补图、短答均不猜打印开关',async()=>{
+  const v={...receipt,pageTitle:'收费小票',module:'收费与药房',focus:'收费员姓名',summary:'小票上标记了收费员'};
+  const bot=new ReplyOrchestrator({...ticketSetup(),visionAnalyzer:{async analyze(){return v}}});
+  const input={sessionId:'cashier',uid:'u',speaker:'甲',userText:'收费小票里的收费员怎么改'};
+  for(const q of [input,{...input,userText:'这个名字怎么改',images:['fake']},{...input,userText:'收据上能换收银员吗'},{...input,userText:'小票显示的收费员不是我'}]){
+    const d=await bot.decide(q);
+    assert.equal(d.action,'reply');assert.match(d.replyText,/收费员.*登录.*成员.*不能直接修改/);
+    assert.doesNotMatch(d.replyText,/开关|模板|打印设置|截图/);assert.equal(d.replyImages,undefined);
+    assert.equal(checkAnswer(d.replyText,[],[],input.userText),undefined);
+  }
+  bot.recordExchange('cashier',input.userText,'收费小票上的收费员默认是收费时登录账号的成员，不能直接修改。',undefined,false,undefined,
+    {speaker:'甲',workflowIds:['小票收费员']});
+  const again=await bot.decide({...input,userText:'那能改成别人吗'});
+  assert.equal(again.action,'reply');assert.match(again.replyText,/不能直接改/);
+  assert.ok(checkAnswer('在打印设置里可以修改收费员。',[],[],input.userText));
+  for(const q of ['收费员权限怎么改','收费小票纸张怎么改','收费员如何修改小票模板','收费员统计怎么筛选','收据上怎么隐藏收费员','挂号小票怎么打印','怎么修改收费员的密码'])
+    assert.equal(receiptCashierReply(q,undefined,'收费小票里的收费员怎么改'),undefined,q);
 });

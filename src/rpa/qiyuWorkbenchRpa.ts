@@ -3789,7 +3789,7 @@ export class QiyuWorkbenchRpa {
         Boolean(meta?.rawImageUrls.length),
         meta?.vision,
         {
-          workflowIds: meta.workflowIds,
+          workflowIds: draft.text===finalText ? meta.workflowIds : undefined,
           clarification: draft.source === 'clarify',
           askedSlot: draft.text===finalText ? meta.askedSlot : undefined,
           pendingTopics: meta.pendingTopics,

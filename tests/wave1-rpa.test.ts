@@ -974,6 +974,7 @@ test('RPA 将访客气泡 speaker 完整透传给 orchestrator.decide 与 record
   const store = new InMemorySessionStore();
   const seenDecideSpeakers: Array<string | undefined> = [];
   const seenRecordedSpeakers: Array<string | undefined> = [];
+  const recordedWorkflows: Array<string[] | undefined> = [];
   const pendingDrafts = new Map<string, Record<string, unknown>>();
   let runMode: 'auto' | 'dry_run' = 'auto';
 
@@ -1006,6 +1007,7 @@ test('RPA 将访客气泡 speaker 完整透传给 orchestrator.decide 与 record
         action: 'reply',
         source: 'kb_rag_llm',
         replyText: '收到，请先检查对应设置。',
+        workflowIds: ['间歇打印入口'],
         hits: [],
       };
     },
@@ -1016,9 +1018,10 @@ test('RPA 将访客气泡 speaker 完整透传给 orchestrator.decide 与 record
       _s: unknown,
       _h: unknown,
       _v: unknown,
-      meta?: { speaker?: string },
+      meta?: { speaker?: string; workflowIds?: string[] },
     ) => {
       seenRecordedSpeakers.push(meta?.speaker);
+      recordedWorkflows.push(meta?.workflowIds);
     },
   };
   const speakerRpa = new QiyuWorkbenchRpa({
@@ -1064,4 +1067,11 @@ test('RPA 将访客气泡 speaker 完整透传给 orchestrator.decide 与 record
   assert.equal(sendRes.ok, true);
   assert.deepEqual(seenDecideSpeakers, ['张医生', '王护士']);
   assert.deepEqual(seenRecordedSpeakers, ['张医生', '王护士']);
+  assert.deepEqual(recordedWorkflows.at(-1), ['间歇打印入口']);
+  currentSid = 'session-group-edited';
+  await (speakerRpa as any).processActiveSession({}, {}, {}, true);
+  const edited = await speakerRpa.sendPendingDraft(currentSid, '已改为其他处理方式。', pendingDrafts.get(currentSid)?.createdAt as number);
+  assert.equal(edited.ok, true);
+  assert.equal(recordedWorkflows.length, 3);
+  assert.equal(recordedWorkflows.at(-1), undefined, '人工改写后，不能按原草稿的流程给下一位成员续答');
 });

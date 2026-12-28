@@ -37,7 +37,8 @@ export function registrationReply(text: string, image?: VisionAnalysis, prior = 
     return button;
   }
   if ((size.test(t) || size.test(visual)) && !/点不了|不能打印|找不到打印|没有打印/.test(t))
-    return width + (continuing || registrationPage ? '' : entry);
+    // 实物凭证也会识别成挂号预约模块，但客户尚未进入软件的挂号弹窗。
+    return width + (continuing || (registrationPage && !/凭证|小票/.test(visual)) ? '' : entry);
   const current = t + ' ' + fields;
   if (/未指定医生|没(?:有)?选医生|未选择医生|医生(?:为空|未选)/.test(current) || /不指定医生/.test(t))
     return '这笔挂号要先指定医生。患者处于【候诊】状态后，点弹窗右下角的【打印】。';

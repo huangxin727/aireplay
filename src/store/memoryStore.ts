@@ -6,6 +6,8 @@ import { sanitizeVisionText } from '../ai/vision.js';
 import {blockers, briefTtlMs, goalTerms, steps, type TaskBrief} from './taskBrief.js';
 
 export interface ChatMessage {
+  /** 仅限已发送回复对应的固定公开指引编号，不包含原消息或业务数据。 */
+  publicStep?: import('../ai/publicGuidance.js').PublicStep;
   role: 'user' | 'assistant';
   content: string;
   timestamp: number;

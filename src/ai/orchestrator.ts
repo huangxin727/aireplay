@@ -1,4 +1,6 @@
 import { billingNavigation } from './billingNavigation.js';
+import { nextPublicStep, publicReminder } from './publicGuidance.js';
+import { receiptCashierReply } from './receiptCashier.js';
 import { groupMessage, groupReminder } from './groupMention.js';
 import { registrationReply, isRegistrationTicket } from './registrationTicket.js';
 import { uploadCounts } from './screenEvidence.js';
@@ -1100,6 +1102,12 @@ export class ReplyOrchestrator {
       Date.now()-lastStaff.timestamp < FOLLOW_UP_WINDOW_MS && !speakerSwitched && !topicReset;
     const ticketStep = (image?:VisionAnalysis): OrchestratorDecision | undefined => {
       if (pendingList.length || activeCollectFlow || input.subCall || revision) return;
+      const cashier = !reminder && receiptCashierReply(input.userText, image,
+        recentTurn ? previous.content : '', recentTurn ? prevDiagnosis?.workflowId : undefined);
+      if (cashier) {
+        if (!input.deferState) store.resetClarificationCount?.(sessionId);
+        return {action:'reply',source:'kb_faq_direct',workflowIds:['小票收费员'],hits:[],replyText:cashier,vision:image};
+      }
       const prior = recentTurn ? [previous.content,prevDiagnosis?.workflowId,lastStaff.content].join(' ') : '';
       const replyText = registrationReply(input.userText,image,prior,lastStaff?.content,reminder);
       if (!replyText) return;
@@ -1111,6 +1119,12 @@ export class ReplyOrchestrator {
     if (!images?.length && !input.expectedImages) {
       if (reminder && recentTurn && previous.content===groupReminder)
         return {action:'silent',reason:'本轮已补充下一步，等待客户反馈'};
+      // 跨成员只查紧邻已发送回复的公开步骤，不恢复前一位的诊断或图片。
+      if (reminder && (speakerSwitched || recentTurn) && !input.subCall && !input.priorSolution?.reopened &&
+          !saved?.collectHandoffId && !saved?.pendingTopics?.length && !saved?.fromStaff && !followUp) {
+        const hint = publicReminder(messages, currentSpeaker, Date.now());
+        if (hint) return {action:'reply',source:'kb_faq_direct',replyText:hint,hits:[]};
+      }
       const ticket = ticketStep();
       if (ticket) return ticket;
       if (reminder) {
@@ -3157,6 +3171,8 @@ export class ReplyOrchestrator {
         store.resetClarificationCount?.(sessionId);
       }
     }
+    const publicStep = cleanSpeaker && !mention.ping && !nextPending && !collectFlow && !meta?.clarification &&
+      !vision?.conflict && vision?.stepTransition !== 'unrelated' && nextPublicStep(workflowId, assistantText);
     const max = this.deps.config.session.maxHistoryMessages;
     this.deps.store.appendHistory(
       sessionId,
@@ -3172,7 +3188,7 @@ export class ReplyOrchestrator {
     );
     this.deps.store.appendHistory(
       sessionId,
-      { role: 'assistant', content: assistantText, timestamp: now, ...(meta?.clarification ? {clarification:true} : {}) },
+      { role: 'assistant', content: assistantText, timestamp: now, ...(publicStep ? {publicStep} : {}), ...(meta?.clarification ? {clarification:true} : {}) },
       max,
     );
   }
