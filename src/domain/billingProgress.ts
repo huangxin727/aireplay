@@ -88,9 +88,14 @@ function status(text: string) {
     if (/未执行|没(?:有)?执行|没有诊疗|只有药|已撤销执行/.test(s)) set('executed', false);
     else if (/已(?:经)?执行|执行过了|执行了/.test(s)) set('executed', true);
   }
-  if (/仅退费|(?:未|没|没有)(?:开|勾选|开启)(?:退费)?同时退药/.test(text)) set('simultaneous', false);
-  else if (/已(?:经)?(?:开启|勾选)(?:了)?退费同时退药/.test(text) && !/如果|是否|吗|没|未|[?？]/.test(text))
-    set('simultaneous', true);
+  // 只认明示的选中状态，不能仅凭复选框名称判断开关。
+  for (const part of text.replace(/[【】\s]/g, '').split(/[，,。；;！!]/)) {
+    if (/如果|是否|吗|[?？]|筛选|不是|不确定/.test(part)) continue;
+    if (/仅退费|(?:未|没|没有|取消)(?:勾选|开启|开|勾)(?:退费)?同时退药|同时退药[：:]?(?:未勾选|没勾选|已?关闭|未开启|未选中)/.test(part))
+      set('simultaneous', false);
+    else if (/已(?:经)?(?:开启|勾选)了?(?:退费)?同时退药|同时退药[：:]?已(?:勾选|开启|选中)/.test(part))
+      set('simultaneous', true);
+  }
   return { facts, conflict };
 }
 

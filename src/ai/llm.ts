@@ -1,4 +1,4 @@
-import { heldOrderRules, uploadSetting } from '../domain/confirmedRules.js';
+import { labTemplate, identifierRule, packCorrection, regulatorSetting, heldOrderRules, resumeDispensing, saleUpload, uploadSetting, zeroItemRefund } from '../domain/confirmedRules.js';
 import { traceInstructions } from '../domain/traceability.js';
 import { reviewResponse, type ReviewInput, type ReviewResult } from './answerCheck.js';
 import { parseSearchPlan, type SearchPlan } from './clinicIntent.js';
@@ -324,7 +324,18 @@ export function buildRagSystemPrompt(
 
   if (knowledgeContext) {
     if (/挂单/.test(userText)) systemParts.push(heldOrderRules.unknown);
-    if (/码上放心|自动上传/.test(userText)) systemParts.push(uploadSetting);
+    if (/零元|(?<![\d.])0(?:\.0+)?元/.test(userText)) systemParts.push(zeroItemRefund + '实收或应退显示零元不能证明项目定价为零或退费成功。');
+    if (/不退了|撤回退药|重新发药|取消退药/.test(userText)) systemParts.push(resumeDispensing + '已退费、已重新发药或状态冲突时不要引导再次发药。');
+    if (/码上放心|自动上传|追溯码|销售发药|自动同步/.test(userText))
+      systemParts.push(uploadSetting + saleUpload + '只看本笔上传记录判断结果。不能把平台入驻、绑定或验证等同已上传。入驻审核中不要索取证件或账号。');
+    if (/化验单/.test(userText)) systemParts.push(labTemplate + '打印不全要转人工核对，不在聊天里索取远程码。');
+    if (/拆零|包装/.test(userText)) systemParts.push('不能仅凭禁止符号或库存为零让客户删除档案。拆零记录锁定后的重建由专门流程处理。');
+    if (/标识码|前[七7]位/.test(userText)) systemParts.push(identifierRule);
+    if (/药监局/.test(userText)) systemParts.push(regulatorSetting + '开通对接不代表监管方已收到某笔数据。');
+    if (/单位录错|支.{0,6}成.{0,4}盒|包装单位填错/.test(userText))
+      systemParts.push('先区分采购入库和销售发药。' + packCorrection.purchase + packCorrection.sale);
+    if (isFollowUp)
+      systemParts.push('先回应本轮新增的信息。已问过的问题不要换个说法再问，截图能读到的直接用。客户已经按步骤尝试时，只说下一步，不复述整套流程。确实缺少影响操作的关键信息时，一次只问一项。');
     systemParts.push(
       [
         '【资深客服三段式回复规范】',

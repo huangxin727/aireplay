@@ -1,3 +1,4 @@
+import { rebuildPack } from '../domain/confirmedRules.js';
 import { ambiguousOutboundScan, soldTraceQuery, traceCode, soldMedicine, tracePlatformQuery } from '../domain/traceability.js';
 import type { KnowledgeHit } from '../kb/retriever.js';
 
@@ -58,6 +59,12 @@ export function requiresIndependentReview(text:string) {
 export function checkAnswer(answer:string,sources:string[],rules:string[],question=''): string | undefined {
   const plain=answer.normalize('NFKC').replace(/\s/g,'');
   const claims=plain.replace(/(?:不代表|不能|未必|不等于|不能说明|不一定|无法|还未|没有|不要|请勿|先别)[^，,。！？]{0,35}/g,'');
+  if (/零元|(?<![\d.])0(?:\.0+)?元/.test(question) && /退费/.test(question+plain) &&
+      /(?:零元|(?<![\d.])0(?:\.0+)?元).{0,10}(?:不能退费|不支持退费)|(?:还在|还显示|仍显示).{0,12}(?:说明|就是|表示).{0,5}(?:未退|没退|退费失败)/.test(plain))
+    return '已收费零元项目可退，不能从明细仍在推断失败';
+  if (/已(?:经)?退费|退费成功|退费中/.test(question) &&
+      /(?:可以|直接|点击|打开|勾选).{0,26}重新发药/.test(claims) && !/重新收费/.test(plain))
+    return '已退费或退费中不能按未退费的原单直接重新发药';
   if (/禁止符号|禁止标志|不能勾选|没法勾选|勾选不了|灰色/.test(question) &&
       /(?:就是因为|说明|代表|证明|肯定).{0,20}(?:已发药|已发货|已发[”」了]|已经发过药)/.test(claims))
     return '控件不可用不能证明已经发药';
@@ -84,7 +91,12 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       /删除|删掉|删单|清空记录/.test(plain.replace(/(?:不要|先别|请勿|无需|不能|不可|禁止|避免|不用)[^，,。！？]{0,30}/g,'')) &&
       /流向|报错|失败|重复上传|重建|重新导入|重新建单/.test(question+plain))
     return '追溯异常不能据此删除原单或重新导入';
-  if (/盘点|库存/.test(plain) && /(?:库存|数量|实盘数).{0,8}(?:调|改|填|置|设|清)(?:整|写|为|成|到|至){0,3}(?:0(?![.\d])|零)/.test(plain.replace(/(?:不要|先别|不能|请勿|避免)[^，,。！？]{0,30}/g,'')) &&
+  // 只有 R14 的完整固定指引能引用负责人确认的重建步骤。自由生成的建议仍走清零和删除校验。
+  const confirmedRebuild = rules.includes('拆零字段锁定') && answer === rebuildPack;
+  if (!confirmedRebuild && /拆零|最小包装/.test(question + plain) &&
+      /删除(?:旧|原|药品)*档案|删掉(?:旧|原|药品)*档案/.test(claims))
+    return '拆零档案重建需先核对锁定原因与修改意图';
+  if (!confirmedRebuild && /盘点|库存/.test(plain) && /(?:库存|数量|实盘数).{0,8}(?:调|改|填|置|设|清)(?:整|写|为|成|到|至){0,3}(?:0(?![.\d])|零)/.test(plain.replace(/(?:不要|先别|不能|请勿|避免)[^，,。！？]{0,30}/g,'')) &&
       !/清零|清空|(?:库存|实际|实物|数量|剩余)[^\d，。]{0,6}(?:0(?![.\d])|零)|一盒都没有/.test(question))
     return '尚未确认实际数量，不能建议把库存盘为零';
   if (ambiguousOutboundScan(question) &&
@@ -149,6 +161,17 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       !/未售出|仅限在库|(?:不要|不能|不可).{0,15}(?:批次|库存)/.test(plain))
     return '不能用在库补录替代已售出药品的追溯核查';
   if (saleTrace || rules.includes('追溯排查') || traceCode.test(question + plain) || /码上放心/.test(question+plain)) {
+    for (const line of plain.split(/[。！？\n]/)) {
+      if (!/(?:会|即可|自动|直接|保证|一定)(?:被|自动)?(?:同步|上传)/.test(line) ||
+          /不会|不能|不一定|未必|不代表|不保证|不会自动/.test(line)) continue;
+      if (/绑定|采码|扫码|采集|销售发药/.test(line) &&
+          !/开启|勾选|打开.{0,6}开关|启用/.test(line) &&
+          !/已(?:经)?开启|已勾选|开关开启/.test(question))
+        return '自动上传须在同一条说明中给出对应开关前提，销售还需已收费并采码';
+      if (/销售发药.{0,6}(?:关闭|没开|未开|未勾选)|关闭.{0,6}销售发药/.test(question) &&
+          !/开启后|打开后|勾选后|开启时/.test(line))
+        return '销售发药自动上传已关闭，不能承诺自动同步';
+    }
     if (/只要[^。！？]{0,35}(?:绑定|采集)[^。！？]{0,60}(?:就会|即可|一定会|肯定会)(?:自动)?(?:同步|上传)/.test(plain) &&
         !/只要[^。！？]*(?:勾选|开启|上传设置|上传选项)[^。！？]*(?:同步|上传)/.test(plain))
       return '不能先承诺绑定即同步，再补充前提条件';
@@ -169,7 +192,7 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
     if (saleTrace && /新建零售单|新开一单|另开一单/.test(plain.replace(/(?:不要|不能|不用|无需).{0,5}(?:新建零售单|新开一单|另开一单)/g,'')))
       return '已售补采不能新建销售单';
   }
-  const docs=sources.map(s=>s.normalize('NFKC').replace(/\s/g,''));
+  const docs=(confirmedRebuild ? [...sources,rebuildPack] : sources).map(s=>s.normalize('NFKC').replace(/\s/g,''));
   if (/部分收费|部分收款|改.{0,4}实收|实收.{0,5}改/.test(question) &&
       /(?:产生了?|变成了?|就是|属于|说明).{0,12}(?:欠费|欠款)/.test(claims))
     return '改实收或部分收费不能推断已经挂欠费';

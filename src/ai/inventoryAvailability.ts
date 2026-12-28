@@ -66,14 +66,17 @@ export function availability(t: string, last?: string, v?: VisionAnalysis) {
         : '图里没有锁定数量，不用解锁。',
     );
 
-  const reply = t.replace(/[。！!，,、\s]/g, '');
+  const reply = t.replace(/[。！!，,、\s]/g, '').replace(/[啊呀呢哈啦]+$/, '');
+  const answer = reply
+    .replace(/^(?:我这边|我)?(?:已经|刚才|刚)?(?:查|看|核对)(?:过)?了/, '')
+    .replace(/^(?:两边|两个|两项)我?都?[看查](?:过)?了/, '两边');
   // 菜单角标是全店计数，不能用于认定这款药有单或无单。
   const none =
-    /^(?:我?[看查]了)?(?:两边|两个|两项)?(?:都|也)?(?:没有|没|无)(?:了|的|单子|待发药和待收费|待收费和待发药)?$/.test(
-      reply,
+    /^(?:两边|两个|两项)?(?:都|也)?(?:没有|没|无)(?:了|的|单子?|待发药和待收费|待收费和待发药)?$/.test(
+      answer,
     ) ||
-    /^(?:待收费和?待发药|待发药和?待收费)(?:都|也)?(?:没有|没了|无)$/.test(reply) ||
-    /^(?:没有待收费也?没有待发药|没有待发药也?没有待收费)$/.test(reply);
+    /^(?:待收费和?待发药|待发药和?待收费)(?:都|也)?(?:没有|没了|无)$/.test(answer) ||
+    /^(?:没有待收费也?没有待发药|没有待发药也?没有待收费)$/.test(answer);
   const yes =
     /^(?:有|还有|有一笔|有一个|都有)(?:的|呢|单子)?$/.test(reply) ||
     /(?:^|[^没无])有(?:一笔|一单|一个)?待(?:发药|收)|(?:待发药|待收费?)还?有|^(?:待发药|待收费)(?:的)?(?:一笔|一个)?$/.test(
@@ -111,8 +114,8 @@ export function availability(t: string, last?: string, v?: VisionAnalysis) {
   )
     return guide('可售库存占用', checkBoth + '有单就先别解锁。');
 
-  const noDispense = /^(?:没(?:有)?待发药的?|待发药的?没(?:有)?)了?$/.test(reply);
-  const noCharge = /^(?:没(?:有)?待收费?的?|待收费?的?没(?:有)?)了?$/.test(reply);
+  const noDispense = /^(?:没(?:有)?待发药的?|待发药的?也?没(?:有)?)了?$/.test(answer);
+  const noCharge = /^(?:没(?:有)?待收费?的?|待收费?的?也?没(?:有)?)了?$/.test(answer);
   if (noDispense && last !== '可售库存查待发')
     return guide('可售库存查待收', '再看一下【收费】里有没有这款药待收费的单子。');
   if (noCharge && last !== '可售库存查待收')

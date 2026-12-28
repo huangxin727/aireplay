@@ -1,4 +1,4 @@
-import { canCollectAtPharmacy, pharmacyCollection, notIssued, uploadSetting } from '../domain/confirmedRules.js';
+import { canCollectAtPharmacy, pharmacyCollection, notIssued, pendingStock, stockOnly, uploadSetting } from '../domain/confirmedRules.js';
 import { traceFacts, traceTaskChanged, type TraceProgress } from '../domain/traceProgress.js';
 import { ambiguousOutboundScan, missedCode as missed, soldMedicine } from '../domain/traceability.js';
 import type { VisionAnalysis } from './vision.js';
@@ -240,7 +240,7 @@ export function traceContinuation(text: string, prior?: TraceProgress): SupportS
     );
   if (prior.task !== 'sale') return;
   if (canCollectAtPharmacy(t) && !prior.refunded && !prior.returned)
-    return explain('药房发药采码', pharmacyCollection, '发药方式');
+    return stockOnly(t) ? explain(stock, pendingStock) : explain('药房发药采码', pharmacyCollection, '发药方式');
   if (/未发药|没(?:有)?发药|没(?:有)?出库|未出库/.test(t))
     return {
       reason: '客户更正了原单发药状态，请核实原单',
@@ -355,7 +355,7 @@ function saleTraceStep(t: string, step: Step | undefined, wasSold: boolean): Sup
     return explain(sync, prompts.tracePlatform, '追溯上传记录');
   if (/码上放心|平台|上传|同步|补传|凭证/.test(t)) return;
   if (stage && canCollectAtPharmacy(t, step === 'traceDispensed'))
-    return explain('药房发药采码', pharmacyCollection, '发药方式');
+    return stockOnly(t) ? explain(stock, pendingStock) : explain('药房发药采码', pharmacyCollection, '发药方式');
   // 兼容升级前未保存结构化进度的会话。
   if (afterSale && /^(?:已经|已)退药了?(?:还没退费|然后呢|下一步呢)?$/.test(t))
     return saleGuide('traceRefundNext');
@@ -615,7 +615,7 @@ export function stockSupport(
       /追溯码/.test(previous) && !/拆零|散装|大包装/.test(previous))
     return explain(batch, '要看您录的是档案标识码还是每盒的追溯码。维护标识码只能帮助识别药品。若要采集多盒药的追溯码，每盒都要采集自己的完整码，不能用一个码代表整批。', '档案标识');
   if (/追溯码/.test(t) && /扫|补采|补录|采集/.test(t) && canCollectAtPharmacy(t))
-    return explain('药房发药采码', pharmacyCollection, '发药方式');
+    return stockOnly(t) ? explain(stock, pendingStock) : explain('药房发药采码', pharmacyCollection, '发药方式');
   const sale = saleTraceStep(t, step, wasSold);
   if (sale) return sale;
   if (

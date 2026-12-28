@@ -1,4 +1,6 @@
+import { regulatorSetting } from '../domain/confirmedRules.js';
 import { availability } from './inventoryAvailability.js';
+import { hasPriceWarning, salePackShortage } from './screenEvidence.js';
 export { stockBreakdown } from './inventoryAvailability.js';
 import type { SessionDiagnosisState } from '../store/memoryStore.js';
 import type { StockChapter } from './stockEvidence.js';
@@ -66,6 +68,12 @@ function prescription(t: string, last: string | undefined, v?: VisionAnalysis) {
 }
 
 function stockImport(t: string, last: string | undefined, v?: VisionAnalysis) {
+  if (!v && (last === '全量盘点' || last === '盘点选择范围') &&
+      /^(?:是的?|对的?|嗯)?[，,]?(?:整个库房|整个仓库|全库|全部药品|全部都盘|所有药品)[。！!]*$/.test(t))
+    return step('全库盘点范围', '对，选【全量盘点】，把整个库房要盘的分类都勾上，再点【下载模板】。', '盘点模板');
+  if (v && /全量盘点/.test(t) && /是点|选哪|点哪|怎么选|选全量/.test(t) &&
+      v.module === '库存管理' && !v.errorText && !v.popupErrorText && !/导入|报错|盘错|已完成/.test(t))
+    return step('盘点选择范围', '要盘整个库房，就点【全量盘点】。下一步按实际要盘的药品分类选择范围。', '盘点模板');
   const fields = [v?.state, v?.formAnomaly, v?.popupErrorText, v?.errorText].join(' ');
   if (/不在(?:本次)?盘点范围/.test(fields + t))
     return step(
@@ -171,8 +179,27 @@ function stockImport(t: string, last: string | undefined, v?: VisionAnalysis) {
     );
 }
 
+export function waitingForPlatform(t: string, last?: string) {
+  return (last === '药监设置' || last === '药监对接') && /等待审核|等审核|审核中|正在入驻/.test(t) &&
+    !/驳回|代办|失败|不通过|资料|手机号|证件|医保|另外|换个|多久/.test(t);
+}
+
 function platform(t: string, last: string | undefined) {
   const bind = (id: string, message: string) => step(id, message, '码上放心同步设置', '发货单筛选');
+  if (/药监局/.test(t) && /码上放心|追溯码/.test(t) && /对接|连接|接入/.test(t) &&
+      !/查不到|看不到|收不到|没收到|没有记录|失败|异常|医保|卫健/.test(t))
+    return bind('药监对接', regulatorSetting);
+  if (/药监|监管|医保|卫健/.test(t)) return;
+  if (last === '药监对接' && /怎么连|怎么开|怎么对接|在哪|如何/.test(t))
+    return bind('药监设置', '登录码上放心，在平台的对接设置里找到当地药监局，打开对应开关。云诊里的“销售发药”只管上传到码上放心。');
+  if (waitingForPlatform(t, last))
+    return bind('药监等待审核', '先等码上放心入驻审核通过。通过后再去平台开启当地药监局对接，不用重复申请。');
+  if (/导入(?:到|至|进)?码上放心/.test(t) && !/供应商|发货单|从码上放心|采购单|导入到云诊|历史库存|删|补传/.test(t))
+    return bind('平台上传方向', '从云诊传到码上放心，看【管理】→【诊所设置】里的码上放心设置。销售发药开关开启时，已收费且已采码的销售单会自动上传。入库单看“追溯码入库”开关。');
+  if (last === '平台上传方向' && /接口|授权|怎么连|怎么对接/.test(t))
+    return bind('平台授权入口', '可以通过接口对接。入驻审核通过后，管理员在电脑端打开【管理】→【诊所设置】→【码上放心设置】，按【操作指引】完成授权绑定。');
+  if (last === '平台授权入口' && /绑定|对接/.test(t) && /码上放心/.test(t))
+    return bind('平台绑定说明','可以绑定。先在码上放心完成入驻审核，再按云诊里的【操作指引】绑定。要自动上传销售记录，记得保留“销售发药”勾选。');
   if (
     /码上放心/.test(t) &&
     /对接|怎么绑定|能直接连/.test(t) &&
@@ -199,6 +226,12 @@ function platform(t: string, last: string | undefined) {
 }
 
 function device(t: string, last: string | undefined, v?: VisionAnalysis) {
+  if (!v && /蓝牙打印机/.test(t) && /什么样|样张|打印效果/.test(t))
+    return step('蓝牙打印样张', '想看实际排版，先选要打印的单据，点【打印】看预览。纸上能打多宽，还要看打印机和纸张尺寸。', '打印排查', '打印标签');
+  if (!v && last === '蓝牙打印样张' && /图|样张/.test(t) && /怎么打|如何打/.test(t))
+    return step('蓝牙样张来源', '我这里看不到那两张样图，没法确定当时用的设备。您可以发一张遮住姓名和联系方式的样图，我帮您看对应哪种单据。', '打印标签');
+  if (!v && (last === '蓝牙样张来源' || last === '蓝牙打印样张') && /手机还是电脑|电脑还是手机/.test(t))
+    return step('蓝牙打印终端', '用安卓手机打印，直接配对支持的蓝牙打印机，在云诊 App 打印时选这台设备就行，不用先连电脑。用电脑打印，则在电脑安装驱动并选择打印机。', '终端', '打印连接');
   if (
     !v &&
     /另一部手机|换了手机|另外一部手机|新手机/.test(t) &&
@@ -306,10 +339,30 @@ function device(t: string, last: string | undefined, v?: VisionAnalysis) {
     );
 }
 
+function intermittentPrint(t: string, state?: SessionDiagnosisState, v?: VisionAnalysis) {
+  if (v?.conflict || v?.stepTransition === 'unrelated' || v?.issueType === 'system_bug' ||
+      v?.errorText || v?.popupErrorText || (v && !/^(未知|打印设置)$/.test(v.page ?? '未知')) ||
+      /投诉|换个问题|另外|人工|权限|发票|医保|收费失败|扣款|退款|打印机坏|卡纸|脱机|蓝牙|手机|平板|报错|重装|试过|重启/.test(t + (v?.terminal ?? ''))) return;
+  if (!v && /^(?:我的)?打印机(?:不工作|没反应|没响应)(?:该|要)?(?:怎么办|怎么弄)[呀啊?？。]*$/.test(t))
+    return step('打印故障定位', '电脑端先试打系统测试页。能出纸，就看云诊打印时有没有预览。测试页也不出纸，先检查打印机是否脱机。', '打印排查');
+  const follow = /^间歇打印/.test(state?.workflowId ?? '') ||
+    /打印/.test(state?.lastQuestion ?? '') && /打印/.test(state?.lastReply ?? '');
+  if (!/打印/.test(t) && !follow) return;
+  if (follow && /同一时间|这个时间|那个时间|每到|每天|时间段|昨天也/.test(t) &&
+      /打印|打不了|打不出|也这样/.test(t))
+    return step('间歇打印复现', '如果总在同一时段出现，下次记下具体时间。电脑测试页也不出纸，先查打印机是否脱机。只有云诊没反应，保留当时的页面和时间，方便定位。', '打印排查');
+  if (/偶尔|有时|有时候|时好时坏|一会儿能/.test(t) && /点不|打不|没反应|没有反应|无反应|打印不了/.test(t))
+    return step('间歇打印预览', '偶尔出现时，能看到预览却不出纸，就试打电脑测试页。没有预览，就留意当时选的是哪种单据、按钮有没有变灰。', '打印排查','打印连接');
+  if (!v && /打印机(?:没问题|正常|是好的)/.test(t) && /点不了|点不动|按不动/.test(t))
+    return step('间歇打印入口', '如果打印按钮是灰色的，先选中要打印的单据。按钮能点却没反应时，先看有没有弹出打印预览，别反复点。', '打印排查');
+}
+
 export function operationGuidance(text: string, state?: SessionDiagnosisState, v?: VisionAnalysis) {
   const t = text.replace(/\s/g, '');
   const last = state?.workflowId;
   const error = v?.popupErrorText || v?.errorText || '';
+  const print = intermittentPrint(t, state, v);
+  if (print) return print;
   if (
     v?.conflict ||
     v?.stepTransition === 'unrelated' ||
@@ -327,6 +380,10 @@ export function operationGuidance(text: string, state?: SessionDiagnosisState, v
     ((/管理员/.test(t) && /屏蔽|隐藏/.test(t)) ||
       (last === '数据可见性' && /^就.{0,9}权限[。!！]*$/.test(t)));
   if (/权限/.test(t + error) && !visibility && !(!v && last === '数据权限范围' && /互相屏蔽/.test(t))) return;
+  if (!v && state?.askedSlots?.includes('loginGoal') && /^(?:还是|都)?(?:没找到|找不到|没看到|看不到)[。！!]*$/.test(t) &&
+      /要找哪个功能/.test(state.lastReply ?? '')) {
+    return step('工作台找入口', '电脑端先看顶部菜单。开处方点【问诊】，收款点【收费】，查药品数量点【库存】。', '处方类型','同时发药','库存变动');
+  }
   const next = stockImport(t, last, v);
   if (next) return next;
   if (error && !/库存不足|不在库/.test(error)) return;
@@ -386,7 +443,7 @@ export function operationGuidance(text: string, state?: SessionDiagnosisState, v
       )
         return step(
           '处方采集时机',
-          '开处方时不用扫。先把处方开完，实际收费发药时再扫本次售出的药盒码。已收费并采码后，销售发药开关开启时会自动上传，可到【码上放心】查看记录。',
+          '开处方时不用扫，收费发药时再扫。销售发药开关开启时，已收费并采码的单据会自动上传。',
           '收费前采集',
           '码上放心同步设置',
           '追溯上传记录',
@@ -394,7 +451,7 @@ export function operationGuidance(text: string, state?: SessionDiagnosisState, v
       if (last === '开方扫码入口' && /没.*地方|没有入口|找不到|哪里补|哪里扫/.test(t))
         return step(
           '开方扫码位置',
-          '不用在处方里找补录。先完成接诊，再打开【收费】。电脑端选待收的原单，点【收费】后采集，手机端打开待收的收费单，点底部【追溯码】。',
+          '采码入口在【收费】。电脑端选待收原单，点【收费】后采集。手机端打开待收单，点底部【追溯码】。',
           '收费前采集',
           '同时发药',
         );
@@ -406,7 +463,7 @@ export function operationGuidance(text: string, state?: SessionDiagnosisState, v
       if (prescribing && /怎么扫|在哪扫|哪里扫|如何扫|怎么采集/.test(t) && /追[溯朔]码/.test(t))
         return step(
           '开方扫码入口',
-          '图里是问诊开方页。先完成接诊，再到【收费】选这笔待收单，扫本次发药的药盒追溯码，核对采集数量后再完成收费发药。',
+          '图里是问诊开方页，开处方时不用扫。完成接诊后，到【收费】选这笔待收单，扫实际发出的药盒追溯码，再完成收费发药。',
           '收费前采集',
           '同时发药',
         );
@@ -454,28 +511,30 @@ export function operationGuidance(text: string, state?: SessionDiagnosisState, v
       );
   }
   if (
-    v?.page === '零售收费' &&
-    ((/库存不足|不在库/.test(error) && (!t || /库存|不在库/.test(t))) ||
-      (/单价[^\d.]{0,8}(?:0(?:\.0+)?(?![.\d])|零)/.test(v.formAnomaly ?? '') &&
-        /感叹号/.test(v.formAnomaly ?? '') &&
-        !t))
-  )
+    v && ((/库存不足|不在库/.test(error) && (!t || /库存|不在库/.test(t)) &&
+      (v.page === '零售收费' || v.page === '收费单' || (v.page === '未知' && /是否继续收费/.test(error)))) ||
+      (!error && hasPriceWarning(v) && (!t || /不在库|库存不足|库存不对/.test(t))))
+  ) {
+    const shortage = error && salePackShortage(v.state ?? '');
     return step(
       '零售选药核对',
-      (error ? '图里是收费时的库存提示。' : '图里是零售收费，单价为零并带感叹号，单凭这个不能判断缺货。') +
-        '先别提交收费。到【库存信息】查同规格、同厂家的可售数量，再回收费页选对应的药品档案，核对单位和数量。',
+      shortage || (error ? '图里是收费时的库存提示。' : '图里单价为零并带感叹号，单凭这个不能判断缺货。') +
+        '先别提交收费。到【库存信息】查同规格、同厂家的可售数量，再回收费页核对单位和数量。',
       '选药档案',
       '出库设置',
       '库存变动',
     );
+  }
   if (
-    (last === '零售选药核对' || state?.page === '零售收费') &&
-    /不在库|库存不足/.test(t) &&
-    /搜索.*有|有库存|库存.*有/.test(t)
+    !v && (last === '零售选药核对' || state?.page === '零售收费' || /收费|零售/.test(t) ||
+      (last === '库存导入核对' && state?.module === '收费与药房')) &&
+    (/不在库|库存不足|库存不够/.test(t) || last === '零售选药核对') &&
+    /搜(?:索)?.{0,8}(?:有|得到|到了)|(?<!没)有库存|库存(?:里面?|中|又|明明|显示|却|查了){0,4}有/.test(t) &&
+    !/入库失败|盘点|未入库|已出库|已发药|重新入库/.test(t)
   )
     return step(
       '零售批次核对',
-      '能搜到档案，还要看这条的可售数量。把鼠标放在收费页的单价上看批次，对照库存中有货的批号、厂家和规格。完全一致仍提示不足就先保留原单，不要重复入库或强行收费。',
+      '能搜到药品，还要看同厂家、同规格这一行的可售数量。把鼠标移到收费页的单价上，核对批次和开单单位。先别重复入库。',
       '出库设置',
       '库存变动',
       '选药档案',

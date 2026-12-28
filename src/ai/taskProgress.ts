@@ -97,7 +97,7 @@ export function briefText(brief:TaskBrief){
 export function askedDetails(question:string):SlotKey[]{
   const result=new Set(inferSlotsFromQuestion(question));
   if(/(?:电脑|手机|网页)(?:端|客户端|版)?(?:操作的?)?[，,、 ]*(?:还是|或是|或者|或|和|还是用)(?:用)?(?:手机|电脑|网页)|什么终端|哪个端操作/.test(question))result.add('terminal');
-  if(/(?:能否|能不能|可以|能|有没有).{0,4}(?:看到|打开).{0,3}(?:打印)?预览|预览.{0,5}(?:出来吗|正常吗)/.test(question))result.add('preview');
+  if(/(?:能否|能不能|可以|能|有没有).{0,4}(?:看到|打开|弹出|出现).{0,3}(?:打印)?预览|(?:是否|有没|会不会).{0,5}(?:弹出|出现).{0,3}预览|预览.{0,5}(?:出来吗|正常吗|有没有)/.test(question))result.add('preview');
   if(/(?:是否|有没有|已经|您|现在).{0,5}打开.{0,6}(?:原单|入库单).{0,4}(?:吗|没有|了吗)|原单打开了吗/.test(question))result.add('orderOpened');
   if(/(?:哪种|哪个|什么)(?:账号|角色)|管理员还是店员|店员还是管理员/.test(question))result.add('account');
   if(/(?:单据|入库单|原单).{0,8}(?:什么状态|状态是什么|状态是啥)/.test(question))result.add('orderStatus');

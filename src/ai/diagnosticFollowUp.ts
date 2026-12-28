@@ -1,3 +1,5 @@
+import { labTemplate, labTruncated, packCorrection } from '../domain/confirmedRules.js';
+import type { StockChapter } from './stockEvidence.js';
 import type { SessionDiagnosisState, VisualEvidence } from '../store/memoryStore.js';
 import type { SupportStep } from './stockSupport.js';
 import type { VisionAnalysis } from './vision.js';
@@ -79,7 +81,7 @@ export function verifiedNavigation(
 }
 
 // 本模块只核对现场事实。查单、修改和提交等操作仍走资料匹配和独立复核。
-type FollowUp = { slot: string; question: string } | { reason: string; notice: string };
+type FollowUp = { guide: { id: string; text: string; chapters: StockChapter[] } } | { slot: string; question: string } | { reason: string; notice: string; sendHandoffReply?: boolean };
 type Input = {
   text: string;
   previous: string;
@@ -182,6 +184,24 @@ export function diagnosticFollowUp({
     return ask('chargeBlocked','先别重复收款。如果已经扣款，保留原单。请只发收费页面的提示文字或遮住患者信息的提示截图。');
   if(!v && /电脑/.test(t) && /安装不了|装不上/.test(t) && /那个软件|这个软件/.test(t))
     return ask('installProduct','先不用反复安装。看一下安装窗口最上方的软件名称，告诉我名称和提示文字就行，不用发账号或收费数据。');
+  if (!v && /^(?:我|已经|已|刚刚)*(?:登陆|登录)(?:了|成功了?)(?:下[一1]步|然后呢|接下来|怎么操作)(?:在不|在吗|[？?。])*$/u.test(t))
+    return ask('loginGoal','登录后您要找哪个功能？告诉我名字就行，比如问诊、收费或库存。');
+  if (!v && state?.workflowId === '工作台找入口' && /^(?:我|还是|一直|都)*(?:没找到|找不到|看不到|没看到)[啊呀。！!]*$/.test(t))
+    return ask('loginView','可以只发当前页面顶部的截图，遮住姓名和手机号，我帮您指位置。');
+  // R15 “是的”只接上一轮明确问过的打印内容，不推断设备或检验状态。
+  const labFollow = seen('labContent') && /修改化验单.*内容/.test(state?.lastReply ?? '');
+  const labFields = [v?.pageTitle, v?.formAnomaly, v?.state, error].join(' ');
+  if (!fallback && (/化验单/.test(t + labFields) || labFollow || state?.workflowId === '化验单打印模板') &&
+      !/换个问题|另一个|处方|收费单|票据|医保|密码/.test(t)) {
+    if (/打印不全|打不全|印不完整|打印不完整|只打出一半|打印内容被截断|缺了半[页张]|^不全[。！!]*\s*$/.test(t + labFields) &&
+        !/不是(?:打印|打)不全|没有打印不全/.test(t))
+      return {reason:'化验单打印不全，需要售后远程核对', notice:labTruncated, sendHandoffReply:true};
+    if (/模板|改.{0,8}(?:打印内容|格式|排版)|打印.{0,6}内容.{0,6}(?:改|变)|修改化验单内容|化验单.{0,6}(?:内容|格式).{0,6}(?:改|变)|化验单.{0,6}改.{0,4}内容/.test(t) ||
+        (labFollow && /^(?:是的?|对的?|嗯|就是|没错)[。！!]*$/.test(t)))
+      return { guide: {id:'化验单打印模板', text:labTemplate, chapters:['打印标签']} };
+    if (!v && /^(?:不能打印化验单|化验单(?:不能打印|打印不出来|打印不了))[。！!？?]*$/.test(t))
+      return ask('labContent','您是想修改化验单上打印的内容吗？如果纸上少了一部分，直接说“打印不全”就行。');
+  }
   const paymentPending = /欠费|挂单|未结算|已挂账/;
   if (/不在盘点范围内/.test(error) && /盘点|导入/.test(t + prev))
     return ask('inventoryRange',
@@ -189,23 +209,34 @@ export function diagnosticFollowUp({
   if (seen('inventoryRange') && v && !t && !error && /表格|工作表|excel|包装数量/i.test(observations+' '+v.summary))
     return ask('inventorySheet',
       '收到表格了。先看报错行对应的药品，不用再发整张表。实际数量填对了也可能不在选定范围内，这个药所属的分类在盘点范围内吗？');
-  if (
-    /追溯码|扫码/.test(t) &&
-    /(?:支|片|粒|袋|瓶).{0,7}(?:下成|开成|选成|按成|录成|错成).{0,5}(?:盒|箱|包)/.test(t)
-  )
-    return ask(
-      'packMismatch',
-      '先别按错误的包装数量补扫。支、盒等单位填错时要先核对实际数量和原单，不能直接按差额推算漏扫盒数。是采购入库填错了，还是给患者收费发药时填错了？',
-    );
-  if (seen('packMismatch') && /改不了|已下|下单|发出|出库了/.test(t))
-    return stop(
-      '包装单位填错且不能修改，需核对原单状态和实物数量',
-      '先不要按录错的盒数退药或补码。请保留原单和实际药盒，我请同事核对发药记录、包装换算和原单可改范围。',
-    );
+  // R11 单位录错不是漏扫。只用当前单据标题和客户说明区分业务，不能从“已下单”猜销售。
+  const unitsChanged = t.match(/([支片粒袋瓶盒箱包]).{0,7}?(?:下成|开成|选成|按成|录成|错成|填成|写成).{0,5}?([支片粒袋瓶盒箱包])/);
+  const mismatch = unitsChanged && unitsChanged[1] !== unitsChanged[2] &&
+    /追溯码|扫码|扫了|入库|发药|销售|收费|药房/.test([t, v?.page].join(' '));
+  const packFollow = seen('packMismatch') && (!state?.lastReply || /录错的盒数/.test(state.lastReply)) &&
+    ((!t && v) || /^(?:[12一二]|第[一二]个)[。！!]*$/.test(t) ||
+      /改不了|已下|下单|提交|发出|出库|入库|销售|发药|收费|零售|采购|药房/.test(t) && !/退费|退药|漏扫|补采|上传|换个|另外|挂单|报错/.test(t));
+  if (!fallback && (mismatch || packFollow) && !/已退|已作废|权限不足|删除|串码/.test(t + error)) {
+    const numbered = packFollow && state?.lastReply?.includes('1 采购入库') && !v;
+    const source = numbered && /^(?:1|一|第一个)[。！!]*$/.test(t) ? '采购入库' :
+      numbered && /^(?:2|二|第二个)[。！!]*$/.test(t) ? '销售发药' : [t, v?.page, v?.pageTitle].join(' ');
+    const purchase = /采购|入库/.test(source);
+    const saleOrder = /销售|零售|药房|发药|收费/.test(source);
+    if (purchase === saleOrder) {
+      if (!packFollow)
+        return ask('packMismatch', '先别按录错的盒数补扫。这笔在哪录的？回 1 采购入库，或回 2 收费发药。');
+      // 客户无法说清单据来源时，直接给两个短分支，避免再问一次。
+      return { guide: { id: '单位纠正分流', chapters: ['拆零入库','收费前采集'],
+        text: '看原单标题就行。①【采购入库】打开原单点【修改】，改入库单位。实际一盒扫一次就够了。② 销售发药先改实际数量，再到【收费】核对已录的追溯码。' } };
+    }
+    return { guide: purchase
+      ? { id: '采购单位纠正', chapters: ['拆零入库'], text: packCorrection.purchase }
+      : { id: '销售数量纠正', chapters: ['收费前采集'], text: packCorrection.sale } };
+  }
   if (/追溯码采集/.test(page) && /应采|待采/.test(observations) && /已(?:经)?收费/.test(prev))
     return ask(
       'traceDispense',
-      '图里的“应采”是要求采集的数量。收费和采集都完成后，直接到码上放心看上传记录。只看到应采数时先别重复出库。',
+      '图里的“应采”是需要扫的数量。看同一行的“已采”，数量已够就不用再扫。已收费还没发药的，在【药房】发药时采集，别重复出库。',
     );
   if (/码上放心/.test(t) && /扫上去|扫码|扫了|采集/.test(t) && /会显示|能看到|会上传|能同步|会同步/.test(t))
     return ask(

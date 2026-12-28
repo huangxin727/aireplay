@@ -1,4 +1,6 @@
-import { canCollectAtPharmacy, pharmacyCollection, saleUpload, uploadSetting } from '../domain/confirmedRules.js';
+import { identifierRule, rebuildPack } from '../domain/confirmedRules.js';
+import { identifierField, uploadCounts } from './screenEvidence.js';
+import { canCollectAtPharmacy, notIssued, pendingStock, pharmacyCollection, saleUpload, stockOnly, uploadSetting } from '../domain/confirmedRules.js';
 import type { SessionDiagnosisState } from '../store/memoryStore.js';
 import type { StockChapter } from './stockEvidence.js';
 import type { VisionAnalysis } from './vision.js';
@@ -107,33 +109,52 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
   if (!mobile && /药师帮.*(?:有数量|有库存|正常).*(?:其它|其他|别的).*(?:是0|为0|没有库存)/.test(t))
     return step(
       '其他采购渠道库存',
-      '药师帮的不用动。在【库存信息】搜其他公司进的药，点同厂家、同规格的药名，再点【变动记录】看进货当天的数量。',
+      '药师帮的不用动。在【库存信息】只看其他公司进的药。按厂家和规格选对那一行，点【变动记录】。有同名药时，留意是否入到了另一行。',
       '库存变动',
     );
-  if (last === '其他采购渠道库存' && image && !t && /库存.*(?:为0|是0|均为0)/.test(screen))
+  if (last === '其他采购渠道库存' && image?.page === '库存信息' && !t && !err &&
+      /库存.*(?:为0|是0|均为0|都是0)/.test(screen + image.summary))
     return step(
       '其他采购渠道入库记录',
-      '就在这张图里点库存为零的蓝色药品名，再点【变动记录】。有入库就看后面有没有出库，没看到入库记录先别重复录入。',
+      '图里选库存为 0 的那行，点蓝色药品名。进货当天有增加，就往后看哪笔出库了。没有增加，先查原采购单是否完成入库，别重复录。',
       '库存变动',
     );
   const pack = last === '拆零包装换算' || last === '拆零字段说明';
   if (!mobile && !/追溯码|已发药|已收费|退药|退费|报损/.test(q)) {
     if (
       /拆零记录|不支持修改最小包装|最小包装.*(?:锁定|禁止修改)/.test(err + screen) ||
-      (pack && /改不了|灰色|不能改|不让改|点不动/.test(t))
-    )
-      return step(
-        '拆零字段锁定',
-        /有过拆零记录|已有拆零记录/.test(err)
-          ? '图里提示有过拆零记录，原档案的最小包装数量已锁定。先保留原档案和库存。新批次需按正确比例建档，旧库存不要直接清零或删档，请售后协助处理历史拆零记录。'
-          : '这个字段锁定时先别改库存。把鼠标放到最小包装数量旁的提示图标上。有过拆零记录的原档案不能直接改比例，请保留原库存和历史记录。',
-        '包装修改',
-      );
+      (pack && /改不了|灰色|不能改|不让改|点不动/.test(t)) ||
+      /拆零记录.*不支持修改最小包装/.test(t)
+    ) {
+      // R14 必须同时有修改意图和明确的拆零历史。禁止符号或普通库存问题不触发重建。
+      const lock = err || t;
+      if (/有过拆零记录|已有拆零记录|存在拆零记录/.test(lock) &&
+          !/没有|未有|不存在|无拆零|未拆零|可售|待发药|锁定库存|库存不足|负库存|其他药|另一种|权限/.test(q) &&
+          /不支持修改最小包装|最小包装.{0,8}(?:不能改|无法修改|禁止修改)/.test(lock) &&
+          !/不想改|不用改|不需要改|别改|只查|换个|另外|已改好|不改了/.test(t) &&
+          ((pack && !t) || /改不了|想改|怎么改|如何改|要修改|改包装|换单位|不能改/.test(t)) &&
+          (!image || image.page === '库存信息' || (image.page === '未知' && image.module === '库存管理')))
+        return step('拆零字段锁定', rebuildPack, '包装修改', '数量调整', '拆零入库');
+      return step('拆零字段锁定', '先别改库存。把鼠标放到最小包装数量旁的提示图标上。有过拆零记录的原档案不能直接改比例。', '包装修改');
+    }
     if (
       (pack || /最小包装|拆零|拆开卖|最小数量|包装换算/.test(t)) &&
       !err &&
       !/入错|下成|开成|库存不对|已售|退货|盘点/.test(t)
     ) {
+      if (image && pack && !t && /库存管理/.test(image.module) &&
+          /最小包装|包装单位/.test(screen + image.summary)) {
+        const previous = state?.lastQuestion?.replace(/\s/g, '') ?? '';
+        const outer = previous.match(/(?:一|1|每)(大包|盒|箱)(?:里面|里|内)?(?:装有|有|含|是|装)?(\d{1,4})(小袋|小包|袋|瓶|板)/);
+        const inner = [image.state, image.formAnomaly, image.summary].join(' ').replace(/\s/g, '')
+          .match(/最小包装数量[为是：:(（]*([1-9]\d{0,3})(片|粒|支)[，,）)、和与]*包装单位[是为：:(（]*(袋|包|瓶|板)/);
+        if (outer && inner && outer[3]!.endsWith(inner[3]!) && packExample(previous))
+          return step('拆零字段说明',
+            '图里是每' + inner[3] + inner[1] + inner[2] + '，您说的是每' + outer[1] + outer[2] + outer[3] +
+              '。这是两层包装，先别把' + inner[1] + '改成' + outer[2] + '。请先看最小包装数量旁的提示，核对要按哪一层拆零。',
+            '包装单位', '拆零入库');
+        return step('拆零字段说明', '先看最小包装数量旁的提示。要按小包装卖，先对照这里的包装单位和拆开后卖的单位。两层单位不同，别直接改数量。', '包装单位','拆零入库');
+      }
       const example = packExample(t);
       if (!example && /板/.test(t) && /粒|片/.test(t) && /\d/.test(t))
         return step(
@@ -142,6 +163,9 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
           '包装单位',
           '拆零入库',
         );
+      if (example && /大包.{0,10}小袋/.test(t))
+        return step('拆零包装换算', '先在【库存信息】点开药品，看包装单位。只有原档案按“大包”拆成“小袋”时，才按这个比例核对。' +
+          example + ' 如果档案已经按袋拆成片，不要改原比例。', '包装单位', '拆零入库');
       if (example)
         return step(
           '拆零包装换算',
@@ -196,14 +220,37 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
   }
 
   const syncing = last?.startsWith('平台上传');
+  // 在档案里识别药品和销售时逐盒采集是两个任务，不能从档案记录推断本单已采。
+  if (!mobile && !err && !/入库失败|漏扫|补采|未发药|退药|退费|拆零|已售|已发药|上传|代扫|未收费/.test(q)) {
+    if ((image ? identifierField(image) : /标识码|前[七7]位/.test(t) || last === '档案标识解释') &&
+        /每一?个|每一?盒|逐盒|都要扫|挨个|新增|几个|每次/.test(t) && /扫|采集|录|添加|维护|填/.test(t))
+      return step('档案标识说明',
+        (image ? '图里是药品档案，不用逐盒录。' : '档案里不用逐盒录。') + identifierRule, '档案标识', '收费前采集');
+    if (image && /零售收费|收费单/.test(image.page ?? '') && /追溯码/.test(t) &&
+        /搜不到|不能搜|不可以搜|搜索不了|搜不出/.test(t))
+      return step('扫码找药', '在【库存信息】找到这款药，点药品名打开【库存详情】，核对条形码和“追溯码标识码（前7位）”。已填的先别重复录。', '档案标识', '收费识别');
+    if (last === '扫码找药' && !image && /什么标识码|标识码.*(?:什么|在哪|哪个)|哪几位/.test(t))
+      return step('档案标识解释', '就是药盒上完整追溯码的前7位。到【库存详情】找“追溯码标识码（前7位）”这一栏，别把整串码填进去。', '档案标识');
+  }
+  if (last === '平台上传失败' && image && !t && uploadCounts(image))
+    return traceStep('平台上传明细', '图里是上传数量和已验证数量，单看这两列查不到失败原因。请回到刚才的上传记录，点开显示“上传失败”的那一行看提示，不用重新入库。');
   const checking = last === '平台验证说明';
   const paidFollow = state?.trace?.task === 'pending' && /已(?:经)?收费|收费了|收完费/.test(state.lastQuestion ?? '');
   const collecting = /追溯码/.test(q) && /扫|采集|补采|补录|已采[:：]?0|未采/.test(q);
+  const facts = [t, image?.state].filter(Boolean).join(' ');
+  if (last === '待发药库存扣减' && !err && !image && /^(?:那|现在|这个码)?(?:怎么|在哪|如何)补(?:采集?|扫|录)?(?:追溯码)?[呢吗?？。]*$/.test(t))
+    return step('药房发药采码', pharmacyCollection, '发药方式');
+  if (!err && collecting && notIssued.test(facts) && /已(?:经)?收费/.test(facts) &&
+      /已(?:经)?采(?:了|集了?|码)|已(?:经)?扫过/.test(facts) && /再扫|重复扫|还要扫/.test(t) &&
+      !/入库|部分|漏扫|未采|已采集?[：:]?\s*0|应采|筛选|列表|退药|退费|已发药|已出库/.test(q))
+    return step('药房已采核对', '在【药房】打开这张待发单，核对这款药的已采数量。实际要发的药盒都已采齐，就不用重复扫。', '发药方式');
   if (!err && !state?.trace?.refunded && !state?.trace?.returned &&
       (collecting || paidFollow || (/已采[:：]?0|未采集/.test(screen) && /药房|收费单/.test(screen))) &&
       !/上传|绑定|怎么退费/.test(q) &&
-      canCollectAtPharmacy(t + ' ' + (image?.state ?? ''), paidFollow))
+      canCollectAtPharmacy(facts, paidFollow)) {
+    if (stockOnly(t)) return step('待发药库存扣减', pendingStock, '库存变动');
     return step('药房发药采码', pharmacyCollection, '发药方式');
+  }
   if (last === '药房发药采码' && !err && !image && /^(?:那|还)?(?:在哪(?:里)?扫|哪里扫|怎么扫|怎么采集|下一步|需要退费吗|要退费吗)[?？。]*$/.test(t))
     return step('药房发药采码位置', (/退费/.test(t) ? '不用退费。' : '') +
       '打开【药房】选这笔待发单，在发药时扫这盒药的追溯码，核对数量后再确认发药。', '发药方式');
@@ -211,6 +258,9 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
   // 关闭开关和本笔上传失败是不同情况。不能把入库开关当成销售发药开关。
   const salesSetting = (trace || /销售发药|销售自动上传/.test(q)) &&
     (!/入库/.test(q) || /销售发药/.test(q)) && !/监管|导入|供应商|发货单|重复流向/.test(q);
+  if (!err && salesSetting && (last === '平台上传关闭' || /重新开|重新打|又开|再打开/.test(t)) &&
+      /之前|以前|旧单|原来|漏传|补传|补上/.test(t) && !/入库|重复|失败|未绑定/.test(q))
+    return traceStep('平台上传旧单', '之前的单据先到【码上放心】按原收费日期查上传记录。重新打开开关不能证明旧单已经上传，先别重复发药或提交。');
   const disabled = /(?:销售发药|自动上传|自动同步)(?:的?开关|设置|功能|选项)?[：:（( ]*(?:已?关(?:闭)?了?|未开[启]?|没开[启]?|没勾选|未勾选|取消勾选)|(?:关闭|关掉|关了|取消勾选|没开|未开启).{0,6}(?:销售发药|自动上传|自动同步)/;
   if (salesSetting && (disabled.test(t) || disabled.test(image?.state?.replace(/追溯码入库[^，,。；;]*/g, '') ?? '') ||
     (syncing && /^(?:那|如果)?(?:关了|关闭了?|已关闭|没勾选|没开)(?:还会(?:上传|传|同步)吗|呢|怎么办)?[。！!？?]*$/.test(t))))
@@ -284,8 +334,10 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
     if (syncing)
       return traceStep(
         '平台上传复核',
-        '请点开失败记录看原因。提示供应商名称不符就对照随货单全称。提示未绑定就到【管理】→【诊所设置】完成绑定。若设置正确仍失败，保留原单和报错交售后查回执，别重做出入库。',
+        '提示供应商名称不符，就对照随货单上的全称。提示未绑定，就到【管理】→【诊所设置】完成绑定。如果只有“上传失败”几个字，请保留原单时间和提示，方便查回执，不用重做出入库。',
       );
+    if (image && /采购入库/.test(screen) && !/发药出库|销售发药/.test(screen))
+      return traceStep('平台上传失败', '图里是采购入库上传失败。到【管理】→【诊所设置】→【码上放心设置】，看“追溯码入库”是否勾选。已勾选就点开失败记录看原因，别重复入库。');
     return traceStep('平台上传失败', failureHelp);
   }
   if (syncing && image && !t && !err && !/已上传|上传成功/.test(screen))
@@ -316,12 +368,12 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
   if (checking && /不让勾选|不能勾选|勾选不了|灰色/.test(t))
     return traceStep(
       '平台上传筛选',
-      '已绑定的账号不用重新绑定。先打开【码上放心】按日期查上传记录。已经上传的单据不用再勾选，只有显示失败的才看失败原因。',
+      '先看对应入库单的上传状态。显示已上传就不用再勾选，显示失败再点开该行看原因。',
     );
   if (trace && /已上传|上传成功/.test(screen) && !/未上传|上传失败|筛选|按钮/.test(screen))
     return traceStep(
       '平台上传结果',
-      '图里显示已上传，不用再勾选或重新入库。' + record + ' 若平台找不到对应记录，请保留原单交售后查回执。',
+      last === '平台上传筛选' ? '图里这行已上传，不用再勾选或重新入库。“未验证”不能说明没上传。' : '图里显示已上传，不用再勾选或重新入库。' + record + ' 若平台找不到对应记录，请保留原单交售后查回执。',
     );
   if (
     trace &&
@@ -334,7 +386,7 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
   if (syncing && last !== '平台上传关闭' && /多久|多长时间|几分钟/.test(t))
     return traceStep(
       '平台上传时限',
-      '系统自动上传，不需要重复点。具体同步时长以平台显示为准。请刷新码上放心变动记录，按这笔业务的日期和药品查看。',
+      '原单已提示上传成功就不用重复点。具体同步时长以平台显示为准。请刷新码上放心变动记录，按这笔业务的日期和药品查看。',
     );
   if (syncing && /就行了|这样可以|对吗|还是没有|查不到/.test(t))
     return traceStep(
@@ -348,7 +400,7 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
     /已发药|已出库/.test(screen) &&
     /已采(?:集)?[:：]?\s*0(?!\d)|未采集/.test(screen) &&
     !/未发药|未出库|部分|筛选|列表/.test(screen) &&
-    !/退药|退费|没有.*码|码丢/.test(t)
+    !/退药|退费|没有.*码|码丢/.test(t) && !stockOnly(t)
   )
     return step(
       '销售漏采补码',

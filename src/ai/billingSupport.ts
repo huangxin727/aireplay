@@ -1,4 +1,5 @@
 import { billingFacts, mixedRefund } from '../domain/billingProgress.js';
+import { resumeDispensing, zeroItemRefund } from '../domain/confirmedRules.js';
 import { refundImpact } from '../domain/traceProgress.js';
 import { workflowHit } from '../domain/workflows.js';
 import type { KnowledgeBaseRetriever } from '../kb/retriever.js';
@@ -43,10 +44,18 @@ export function billingEvidence(index: KnowledgeBaseRetriever, key: Chapter, min
 }
 export function billingScreen(v?: VisionAnalysis) {
   return v && !v.conflict && v.stepTransition !== 'unrelated' && /^(收费单|药房|零售收费)$/.test(v.page ?? '')
-    ? v.state
+    ? v.state?.replace(/(?:未见|未显示|没有显示|看不到|未标注|无)(?:明显|明确|任何|“|「|【|的|标记|标签|状态|[:： ])*(?:已退费|已发药|已退药|已收费|待发药)(?:或(?:已退费|已发药|已退药|已收费|待发药))*/g, '')
     : undefined;
 }
 const guide = (text: string, ...sources: Chapter[]) => ({ text, sources });
+// R10 的操作依据只绑定到本分支，不能授权其他场景或模型生成的重新发药建议。
+const conditionalResume =
+  '如果这笔还没退费，回【药房】打开原单，核对刚退回的药品和数量，重新发药即可。已退费或已经重新发过的，先别再发。';
+const resumeGuide = (confirmed: boolean) => ({
+  ...guide(confirmed ? resumeDispensing : conditionalResume, 'refund', 'manual', 'split'),
+  confirmedRule: resumeDispensing,
+  ...(confirmed ? {} : { slot: 'resumeDispensing' }),
+});
 const stop = (
   reason: string,
   notice = '先保留原单，不要重复收款、退费或发药。我请同事核对原单状态后再继续。',
@@ -132,7 +141,7 @@ export function billingOperation(text: string, session?: SessionDiagnosisState, 
       '这笔已显示退费，不要再点退费。原单有药品时到【药房】查看退药记录，避免重复退药。',
       'refund',
     );
-  const retailRefund = /现金结账.*不能退费|零售.*不能退费/.test(t) && (!v || v.page === '零售收费');
+  const retailRefund = /现金结账.*不能退费|零售.*不能退费/.test(t) && (!v || v.page === '零售收费' || (v.page === '未知' && v.module === '收费与药房'));
   if (
     session?.billing?.task === 'refund' &&
     /^(?:怎么退|咋退|如何退)[?？。]*$/.test(t) &&
@@ -155,11 +164,13 @@ export function billingOperation(text: string, session?: SessionDiagnosisState, 
         '这项不用再退药。回【收费】选中原来的已收单，点【退费】，只勾未退项目。仍是灰色就保留原单，请售后核实可退范围。',
         'refund',
       );
-    if (/同时退药/.test(info) || session?.billing?.simultaneous)
+    if (result?.state.simultaneous)
       return guide(
         '已设置退费同时退药时，不要再单独退药。请在【收费】打开原已收单，只处理未退行。按钮仍不可用时保留原单交售后核实。',
         'refund',
       );
+    if (retailRefund && !disabled && !medicine)
+      return guide('先到【收费】选中这笔已收的零售单，看右下角【退费】。如果药已经发出，且需要分开办理，先到【药房】按实际退回数量退药，再回原单退费。', 'refund');
     return guide(
       medicine === 'issued'
         ? '这笔已发药，先退药再退费。\n' + refundSteps
@@ -361,19 +372,25 @@ export function billingRecovery(text: string, session?: SessionDiagnosisState, v
       'ledger',
       'refund',
     );
-  if (
-    /药房|退药/.test(t) &&
-    /不退了|取消退药|撤回退药|撤销退药/.test(t) &&
-    /退了药|退的.*药|已退药|退药成功|退过药/.test(t)
-  )
-    return stop(
-      '退药后要求撤回，需核对实物、原单及流水',
-      '您是想撤回已经办理的退药。请先保留原单，核对药品实际在谁手里、药房退药记录和收费单是否已退费。先别重新发药或收款，我请同事核实这笔能否恢复。',
-    );
+  const detail = t + ' ' + screen;
+  const resume = seen('resumeDispensing') && session?.lastReply === conditionalResume &&
+    (/^(?:没有|没|已|未|已经|还没|还没有)退费了?[。！!]*$/.test(t) || (!t && /已退费|未退费/.test(screen)));
+  if (resume || /不(?:想)?退了|取消退药|撤回退药|撤销退药|重新发药|再发一次药/.test(t)) {
+    const facts = billingFacts(session?.billing ?? { task: 'refund' }, t, screen);
+    const returned = facts?.state.medicine === 'returned' ||
+      /退了药|药房里?退的.{0,6}药|已(?:经)?退药|退药成功|退过药|药房退药了/.test(detail);
+    if (returned || resume) {
+      if (!facts || facts.conflict || screenError ||
+          /部分|已(?:经)?发药|已(?:经)?重新发|已出库|已交付|退费中|退费成功|已(?:经)?退费|退完费|退了费|(?<!没|没有|未)退费了|未退药|没(?:有)?退药|没退成功|欠费|筛选|列表|不确定|如果|权限|失败|未选中|另一单|不同单/.test(detail) ||
+          (facts.state.payment && facts.state.payment !== 'paid') || session?.billing?.payment === 'refunded')
+        return stop('退药恢复条件不明确或已退费，核对原单和发药记录');
+      return resumeGuide(/未退费|没(?:有)?退费/.test(detail));
+    }
+  }
   if (seen('refundReceipt') && /去药房|查退药|看退药|查药房|^\d{1,2}月/.test(t))
     return guide(
-      /月/.test(t)
-        ? '查历史单请按当时的日期范围核对同一药品和原单的发药、退药记录。找不到时保留原单请售后核实，不要再退一次。'
+      /^(?:[1-9]|1[0-2])月/.test(t)
+        ? '把日期范围选到对应年份的' + t.match(/^\d+月/)![0] + '，按药名和原单日期查退药记录。有退药记录就不用再退。'
         : '在【药房】按原单日期找到同一笔，先核对发药、退药记录和数量。有退药记录就别重复退。',
       'refund',
       'stock',
@@ -391,27 +408,23 @@ export function billingRecovery(text: string, session?: SessionDiagnosisState, v
       '在【收费】选原单，打开【退费】只查看未退行。勾选可退项目，填本次退的数量，核对金额后点【确定】。药品不能勾选时，先到【药房】办理退药。已执行项目请先保留。',
       'refund',
     );
-  if (/(?:实收|收费)(?:为|是)?0(?:\.0+)?元/.test(t) && /退费/.test(t))
-    return ask(
-      'refundZero',
-      '零元项目也会显示在原单上。只退这一项时，在【收费】打开原单，点【退费】，只选该项。其他药品别勾，已有“已退费”标记的不用再退。',
-      'refund',
-      'ledger',
-    );
-  if (
-    seen('refundZero') &&
-    (/没反应|没有退费|挂在/.test(t) || /应退(?:金额)?[：:]?\s*[￥¥]?0(?:\.0+)?(?![\d.])/.test(screen))
-  ) {
-    if (/没反应|没有退费|挂在|已经点过|点了确定/.test(t))
-      return stop(
-        '零元单状态未更新，需要核实项目记录',
-        '这笔零元单操作后状态仍没变化，请保留原单，不要再点退费或另开单。我请同事核对项目状态。',
-      );
-    return ask(
-      'refundReceipt',
-      '图里应退 0 元，不能证明退费完成。若仅选了可退的零元项目且还没提交，点一次【确定】。已提交的直接回原单看“已退费”标记，不要再点。',
-      'refund',
-    );
+  // R09 项目本身免费与只把实收改为零分开处理。保留明细不代表退费失败。
+  const selectedZero = /已收费/.test(screen) && !/多行|多项|筛选|列表|未选中/.test(screen) &&
+    /(?:选中|当前)(?:的)?(?:项目|诊察费)(?:金额|单价)?[为：:\s]*[￥¥]?0(?:\.0+)?(?![\d.])/.test(screen);
+  const zero = selectedZero || /(?:零|(?<![\d.])0(?:\.0+)?)元(?:的)?项目|(?:项目|收费|单价|诊察费)(?:金额)?(?:为|是|改成|改为|[：:])?(?:零|0(?:\.0+)?)元/.test(t);
+  const zeroFollow = seen('refundZero') && (!session?.lastReply || /零元|应退 0 元/.test(session.lastReply));
+  if ((zero && /退费|退完/.test(t)) || zeroFollow) {
+    if (screenError || /退费失败|退费不成功|退费中|提示.*未退费|仍显示未退费/.test(detail))
+      return stop('零元项目有退费错误或状态未更新，核实原单记录');
+    if (/实收|部分收费|未收费|待收|欠费|已执行|退药|药品|另一个|其他项目/.test(detail)) return;
+    if (/已退费|退费成功|退完了/.test(detail) && !/是否|如果|不是|有没有|筛选|列表/.test(detail))
+      return guide('零元项目退完费仍会保留记录。已退费的项目不用再退。', 'refund', 'ledger');
+    if (/没反应|没有退费|挂在|已经点过|点了确定|还在|仍在|还显示|记录还/.test(t))
+      return guide('零元项目退完费，原单仍会保留记录。先别重复点。到【收费看板】按日期查【退费记录】，有这一项就退好了。没有记录请保留原单让售后核实。', 'refund', 'ledger');
+    if (zeroFollow && /应退(?:金额)?[：:]?\s*[￥¥]?0(?:\.0+)?(?![\d.])/.test(screen))
+      return ask('refundZero', '图里应退 0 元。只选了这个零元项目、还没提交的话，点一次【确定】。退完后记录仍会保留。', 'refund');
+    if (zero && /退费/.test(t))
+      return ask('refundZero', zeroItemRefund + '在【收费】打开原已收单，点【退费】，只勾这项，核对后点【确定】。已退费的不用再退。', 'refund', 'ledger');
   }
   if (!screenError && !/手机|移动端|平板|小程序|app/i.test(t)) {
     if (/^处方单[：:]?.*(?:调配|审核).*发药/.test(t) && !/代签|补签|修改历史/.test(t))
@@ -463,7 +476,7 @@ export function billingRecovery(text: string, session?: SessionDiagnosisState, v
         );
       if (/药房.*退[的了]?.{0,4}药.*退费/.test(t) && /还能|能再|没法|可以/.test(t))
         return guide(
-          '药房退药和收费退费要分开核对。已退药的不用再退。请在【收费】选原单，若该项已收且未退费，打开【退费】查看可退数量。没有可退项目时请先保留原单核实。',
+          '可以。药房退药后，如果这项已收、还没退费，回【收费】打开原单，点【退费】，只选刚退的药品，核对后确定。',
           'refund',
         );
     }

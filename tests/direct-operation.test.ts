@@ -1,3 +1,4 @@
+import { hasPriceWarning, salePackShortage, uploadCounts } from '../src/ai/screenEvidence.js';
 import { billingNavigation } from '../src/ai/billingNavigation.js';
 import { operationGuidance, stockBreakdown } from '../src/ai/operationGuidance.js';
 import test from 'node:test';
@@ -52,6 +53,16 @@ test('R05 纯截图可识别退费按钮，已退药和未发药不重复退药'
   ])
     assert.equal(billingOperation('', undefined, { ...bill, ...patch }), undefined);
 });
+test('R05 同时退药只读明确勾选状态，不把未选中或标签当成开启', () => {
+  for (const mode of ['未勾选退费同时退药', '退费同时退药：未勾选', '退费同时退药已关闭', '退费同时退药']) {
+    const d = billingOperation('', undefined, {...bill,state:'已收费，已发药，'+mode});
+    assert.ok(d && 'text'in d && /先退药再退费/.test(d.text),mode);
+  }
+  const d = billingOperation('退费点不了', undefined, {...bill,state:'已收费，已发药，退费同时退药：已勾选'});
+  assert.ok(d && 'text'in d && /不要再单独退药/.test(d.text));
+  const next = billingOperation('退费同时退药未勾选，退费点不了', {updatedAt:1,billing:{task:'refund',medicine:'issued',simultaneous:true}});
+  assert.ok(next && 'text'in next && /先退药再退费/.test(next.text));
+});
 test('R06 修改实收的部分收费单只收差额，按收齐、退药、退费逐步推进', () => {
   const t = '实收改了想优惠，怎么弄';
   const guide = billingOperation(t, undefined, partial);
@@ -88,14 +99,28 @@ test('包装换算保留大小单位，不用药品规格或矛盾的总数计�
   for (const t of ['12粒两板共30粒', '每天2粒一板', '0粒两板', '12mg两板', '0.5粒一板', '一盒24粒两板'])
     assert.equal(packExample(t), undefined);
 });
-test('拆零字段锁定时不能建议清零，退货选择与负号核查分开', () => {
+test('R14 拆零锁定需明确修改意图和拆零记录，退货选择与负号核查分开', () => {
   const locked = directStockOperation(
     '改不了',
     { updatedAt: 1, workflowId: '拆零字段说明' },
     { ...bill, page: '库存信息', state: '', errorText: '有过拆零记录不支持修改最小包装数量' },
   );
   assert.ok(locked && 'text' in locked && locked.id === '拆零字段锁定');
-  assert.doesNotMatch(locked.text, /完成盘点|停用并删除/);
+  assert.match(locked.text,/记下.*数量.*盘点.*旧档库存调为0.*确认旧档库存为0.*删除旧档案.*重新建档.*采购入库/);
+  const chapters=['最小包装数量修改','库存数量调整与盘点','拆零入库'];
+  assert.match(checkAnswer(locked.text,[],[locked.id],'改不了')!,/缺少正式资料/);
+  assert.equal(checkAnswer(locked.text,chapters,[locked.id],'改不了'),undefined);
+  assert.ok(checkAnswer(locked.text,chapters,[],'改不了'));
+  assert.ok(checkAnswer(locked.text+'直接删除旧档案。',chapters,[locked.id],'改不了'));
+  for (const [t,errorText] of [
+    ['改不了','最小包装禁止修改'],
+    ['不想改','有过拆零记录不支持修改最小包装数量'],
+    ['有待发药','有过拆零记录不支持修改最小包装数量'],
+    ['改不了','没有拆零记录，不支持修改最小包装数量'],
+  ] as const){
+    const item=directStockOperation(t,current('拆零字段说明'),{...inventory,errorText});
+    assert.ok(item&&'text'in item&&!/盘点|删除|重新建档/.test(item.text));
+  }
   const first = directStockOperation('退货出库在哪里');
   assert.ok(first && 'id' in first);
   for (const [t, match] of [
@@ -256,7 +281,7 @@ test('R02 可售库存多轮排查承接短答，待办未排除不让客户点�
   assert.match(start.text,/待发药.*待收费.*可售库存.*解锁/);
   const ctx=current(start.id);
   assert.match(operationGuidance('？',ctx)!.text,/药房.*收费/);
-  for(const t of ['没有','都没有','待收费、待发药都没有','没有待收费也没有待发药'])
+  for(const t of ['没有','都没有','待收费、待发药都没有','没有待收费也没有待发药','我查过了，待发药和待收费都没有啊','两边我都看了，都没单'])
     assert.match(operationGuidance(t,ctx)!.text,/库存信息.*鼠标.*可售库存.*蓝色【解锁】/);
   for(const t of ['有','有待收费的','待发药还有','没有待发药的，还有待收费的','不确定','找不到采购入库单'])
     assert.doesNotMatch(operationGuidance(t,ctx)!.text,/【解锁】/);
@@ -265,6 +290,8 @@ test('R02 可售库存多轮排查承接短答，待办未排除不让客户点�
   assert.doesNotMatch(b.text,/【解锁】/);
   assert.match(operationGuidance('也没有',current(b.id))!.text,/【解锁】/);
   assert.match(operationGuidance('没有待收费',current(b.id))!.text,/【解锁】/);
+  assert.match(operationGuidance('待收费也没有',current(b.id))!.text,/【解锁】/);
+  assert.doesNotMatch(operationGuidance('待收费还有一笔',current(b.id))!.text,/【解锁】/);
   assert.equal(operationGuidance('没有'),undefined);
   assert.equal(operationGuidance('没有',current('拍单匹配')),undefined);
 });
@@ -353,6 +380,22 @@ test('R04 挂单按零售、处方、项目分流，连续短答沿用来源',()
   assert.equal(billingNavigation('要加药',current('发药明细核对')),undefined);
 });
 
+test('R03 明确已补库存后仍打不上勾，检查同一药品的可售数',()=>{
+  const a=billingNavigation('发药时这个药不能打勾')!;
+  assert.match(a.text,/库存不足/);
+  for(const t of ['补好了还是发不了','库存已经补了还是勾选不了']){
+    const b=billingNavigation(t,current(a.workflow))!;
+    assert.match(b.text,/别重复入库.*规格.*厂家.*可售库存/);
+    assert.doesNotMatch(b.text,/采购入库/);
+  }
+});
+test('R04 项目和药品切换时保留挂单来源',()=>{
+  const project=billingNavigation('我只想加项目找不到',current('挂单处方修改'))!;
+  assert.match(project.text,/收费.*挂单.*项目/);
+  assert.doesNotMatch(project.text,/问诊/);
+  assert.match(billingNavigation('那药呢',current(project.workflow))!.text,/问诊.*保存/);
+  assert.doesNotMatch(billingNavigation('药品呢',current('挂单零售项目'))!.text,/问诊/);
+});
 test('R04 截图明确单据来源就直接指路，局部截图不推断零售',()=>{
   const v={...bill,page:'零售收费' as const,state:'已挂单',disabledOrMissingControls:[]};
   const retail=billingNavigation('能加药吗',undefined,v);
@@ -386,6 +429,9 @@ test('R08 绑定默认开启，销售发药关闭时不承诺自动上传',()=>{
   assert.ok(a&&'text'in a&&/不会自动上传.*销售发药/.test(a.text));
   const off=directStockOperation('关了还会传吗', current('平台上传销售'));
   assert.ok(off&&'text'in off&&/不会自动上传/.test(off.text));
+  const earlier=directStockOperation('我打开了，之前的会补传吗', current('平台上传关闭'));
+  assert.ok(earlier&&'text'in earlier&&/码上放心.*原收费日期.*上传记录/.test(earlier.text));
+  assert.doesNotMatch(earlier.text,/自动补传|一定会/);
   const missing=directStockOperation('已收费已采集，码上放心为什么没上传');
   assert.ok(missing&&'text'in missing&&/销售发药.*关闭后不会自动上传/.test(missing.text));
   const screen={...bill,page:'码上放心' as const,state:'销售发药：未勾选，追溯码入库：已勾选'};
@@ -475,4 +521,71 @@ test('连续图中自验证提示不会原样重复上一轮，检验下单不�
   const b=operationGuidance('是',current(a.id),v)!;
   assert.match(b.text,/不用填患者资料/);
   assert.equal(operationGuidance('是',current(a.id),{...v,conflict:true}),undefined);
+});
+
+test('R01 零售价局部截图能继续排查，不把零价当缺货或把新话题当旧单',()=>{
+  const v:VisionAnalysis={...bill,page:'未知',state:'药品单价￥0.00',formAnomaly:'有感叹号',disabledOrMissingControls:[]};
+  assert.ok(hasPriceWarning(v));
+  const a=operationGuidance('',undefined,v)!;
+  assert.match(a.text,/单价为零.*可售数量/);
+  assert.match(operationGuidance('库存里面又有',current(a.id))!.text,/批次/);
+  for(const state of ['单价0.01','已收费，单价0','单价0，未见感叹号'])
+    assert.equal(hasPriceWarning({...v,state}),false);
+  assert.equal(operationGuidance('',undefined,{...v,stepTransition:'unrelated'}),undefined);
+  assert.equal(operationGuidance('',undefined,{...v,conflict:true}),undefined);
+});
+
+test('R01 收费弹窗只用同一行的规格和可售数，不能跨行、跨单位比较',()=>{
+  assert.match(salePackShortage('药品 24支/盒，可售库存为7支')!,/每盒24支.*7支.*不够一盒/);
+  for(const text of ['30袋/包,可售30袋','30袋/包,可售6包','30袋/包,可售6袋,20袋/包','30袋/包，另一行可售6袋','30袋/包,可售6.5袋'])
+    assert.equal(salePackShortage(text),undefined);
+});
+
+test('R01 同一收费项目的另一行不等于换单，未标记行不能推断整单已退',()=>{
+  const v:VisionAnalysis={...bill,page:'未知',disabledOrMissingControls:[],state:'一行未见标签，另一行已退费'};
+  const r=billingNavigation('',current('原单重新收费'),v);
+  assert.ok(r&&'text'in r&&/已退费.*待收/.test(r.text)&&!/[？?]|整单已退/.test(r.text));
+  assert.equal(billingNavigation('另一笔单',current('原单重新收费'),v),undefined);
+});
+
+test('R01 间歇打印按新增条件推进，不重复问预览，换题时结束',()=>{
+  const a=operationGuidance('最近打印点不了，打印机没问题')!;
+  const b=operationGuidance('有时点不动，打不出来',current(a.id))!;
+  const c=operationGuidance('昨天也这个时间段打印不了',current(b.id))!;
+  assert.match(b.text,/测试页/);
+  assert.match(c.text,/具体时间/);
+  assert.doesNotMatch(c.text,/预览|[？?]/);
+  assert.equal(operationGuidance('换个问题，收费失败',current(c.id)),undefined);
+});
+
+test('R08 补图的上传和验证数量不能证明上传成功，开关条件不能漏',()=>{
+  const v:VisionAnalysis={...inventory,page:'码上放心',state:'上传数量 3 已验证数量 2'};
+  assert.equal(uploadCounts(v),true);
+  const next=directStockOperation('',current('平台上传失败'),v);
+  assert.ok(next&&'text'in next&&/失败.*提示/.test(next.text)&&!/换题|上传成功/.test(next.text));
+  assert.equal(uploadCounts({...v,page:'库存信息'}),false);
+  assert.equal(uploadCounts({...v,conflict:true}),false);
+  assert.ok(checkAnswer('已收费且已采码的销售单会自动上传。',[],[],'码上放心怎么上传'));
+  assert.equal(checkAnswer('开关开启时，已收费且已采码的销售单会自动上传。',[],[],'码上放心怎么上传'),undefined);
+});
+
+test('R12 对接设置和等待审核给下一步，不替监管端确认收件',()=>{
+  const a=operationGuidance('码上放心能连接到当地药监局吗')!;
+  const b=operationGuidance('怎么连？',current(a.id))!;
+  const c=operationGuidance('入驻码上放心，在等待审核',current(b.id))!;
+  assert.match(a.text,/可以对接.*对接设置/);
+  assert.match(b.text,/平台.*开关/);
+  assert.match(c.text,/等.*审核通过/);
+  assert.doesNotMatch(c.text,/证件|手机号/);
+  assert.equal(operationGuidance('码上放心对接药监局了但查不到记录'),undefined);
+  assert.equal(operationGuidance('怎么连？'),undefined);
+});
+
+test('R13 档案标识码只维护一次，销售按实际药盒采集',()=>{
+  const v:VisionAnalysis={...inventory,state:'追溯码标识码（前7位）已录入1'};
+  const a=directStockOperation('每一盒都要扫吗',undefined,v);
+  assert.ok(a&&'text'in a);
+  assert.match(a.text,/维护一次.*新增.*完整追溯码/);
+  assert.doesNotMatch(a.text,/[？?]/);
+  assert.equal(directStockOperation('每一盒都要扫吗',undefined,{...v,state:'库存总量 1盒'}),undefined);
 });

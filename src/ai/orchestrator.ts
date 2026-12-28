@@ -1,10 +1,11 @@
 import { billingNavigation } from './billingNavigation.js';
+import { uploadCounts } from './screenEvidence.js';
 import { billingEvidence, billingOperation, billingRecovery, billingFlow, billingScreen, billingStep } from './billingSupport.js';
 import { billingFacts } from '../domain/billingProgress.js';
 import { diagnosticFollowUp, partialDisplayQuestion, newScreenEvidence, verifiedNavigation } from './diagnosticFollowUp.js';
 import {traceFacts,refundImpact} from '../domain/traceProgress.js';
 import { stockScreenGuide, mobileExampleQuestion, mobileStockGuide, stockIntegrityRisk, stockVisualCheck } from './stockScreenGuide.js';
-import { operationGuidance } from './operationGuidance.js';
+import { operationGuidance, waitingForPlatform } from './operationGuidance.js';
 import { directStockOperation } from './directStockOperation.js';
 import { stockEvidence } from './stockEvidence.js';
 import {unresolvedOutboundAdjustment, traceContinuation, declinedTraceHelp, traceScreenStep, stockSupport, editStatusQuestion, isStockPrompt, stockProgressQuestion, locateMovementQuestion, scannerConnectionQuestion} from './stockSupport.js';
@@ -1076,6 +1077,10 @@ export class ReplyOrchestrator {
             },
           });
         }
+        if (/退款/.test(guard.reason ?? '') && /还没.{0,5}退款|还不退款|退款.{0,6}(?:没到账|多久到账|什么时候到)/.test(input.userText))
+          return handoff(guard.reason!, [], undefined, {
+            replyText: '我请同事核对这笔退款进度。请先查看原支付渠道的退款记录，保留原单，不用重复申请。'
+          });
         return handoff(guard.reason ?? '命中转人工规则');
       }
     }
@@ -1129,7 +1134,9 @@ export class ReplyOrchestrator {
         store.mergeDiagnosisState?.(sessionId,{collectHandoffId:undefined});
         store.resetClarificationCount?.(sessionId);
       }
-      const matched = matchCollectHandoffFlow(input.userText,collectFlows);
+      // R12 正在等平台审核是进度说明，不要启动代办资料收集。
+      const matched = waitingForPlatform(input.userText, prevDiagnosis?.workflowId)
+        ? null : matchCollectHandoffFlow(input.userText,collectFlows);
       const flow = switched ? (matched?.id!==activeCollectFlow.id ? matched : null) : activeCollectFlow ?? matched;
       if (flow) {
         const continuing = flow===activeCollectFlow && !switched;
@@ -1322,8 +1329,11 @@ export class ReplyOrchestrator {
       if (!config.kb.enabled || !kbRetriever?.size || pendingList.length || input.subCall || revision ||
           prevDiagnosis?.collectHandoffId || kbRetriever.correctionFor?.(input.userText) ||
           (previous && lastStaff && kbRetriever.exchangeFor?.(reviewKey(input.userText,{previous:previous.content,prior:lastStaff.content,clarification:followUp})))) return;
-      const recovery = !fallback && (billingNavigation(input.userText,prevDiagnosis,image,previous?.content || prevDiagnosis?.lastQuestion) ?? billingOperation(input.userText,prevDiagnosis,image) ?? billingRecovery(input.userText,prevDiagnosis,image));
-      const bill = recovery || (!fallback && billingStep(input.userText,prevDiagnosis,image));
+      const result=diagnosticFollowUp({text:input.userText,previous:previous?.content || prevDiagnosis?.lastQuestion || '',
+        state:prevDiagnosis,image,fallback});
+      const confirmedGuide=result && 'guide' in result ? result.guide : undefined;
+      const recovery = !confirmedGuide && !fallback && (billingNavigation(input.userText,prevDiagnosis,image,previous?.content || prevDiagnosis?.lastQuestion) ?? billingOperation(input.userText,prevDiagnosis,image) ?? billingRecovery(input.userText,prevDiagnosis,image));
+      const bill = recovery || (!confirmedGuide && !fallback && billingStep(input.userText,prevDiagnosis,image));
       if (bill) {
         if ('reason' in bill) return handoff(bill.reason,[],image,{replyText:bill.notice});
         const hits:KnowledgeHit[]=[];
@@ -1339,7 +1349,9 @@ export class ReplyOrchestrator {
           }
           hits.push(hit);
         }
-        const issue=checkAnswer(bill.text,hits.map(sourceText),[billingFlow],input.userText);
+        const sources = hits.map(sourceText);
+        if ('confirmedRule' in bill && typeof bill.confirmedRule === 'string') sources.push(bill.confirmedRule);
+        const issue=checkAnswer(bill.text,sources,[billingFlow],input.userText);
         if (issue) return handoff('收费步骤复核未通过：'+issue,hits,image);
         if (lastStaff?.content===bill.text)
           return handoff('原单状态未能进一步确认，请接续核对',hits,image,{replyText:'这一步仍未确认，请先保留原单，不要重复提交。我请同事接着核对。'});
@@ -1350,7 +1362,7 @@ export class ReplyOrchestrator {
         return {action:'reply',source:ask?'clarify':'kb_faq_direct',askedSlot:ask||'slot' in bill?slot:undefined,
           replyText:bill.text,workflowIds:['workflow' in bill && typeof bill.workflow==='string' ? bill.workflow : billingFlow],hits,vision:image};
       }
-      const direct = !fallback && (operationGuidance(input.userText,prevDiagnosis,image) ?? directStockOperation(input.userText,prevDiagnosis,image));
+      const direct = confirmedGuide || !fallback && (operationGuidance(input.userText,prevDiagnosis,image) ?? directStockOperation(input.userText,prevDiagnosis,image));
       if (direct) {
         if ('reason' in direct) return handoff(direct.reason,[],image,{replyText:direct.notice});
         const evidence:KnowledgeHit[]=[];
@@ -1366,10 +1378,8 @@ export class ReplyOrchestrator {
         if (!input.deferState) store.resetClarificationCount?.(sessionId);
         return {action:'reply',source:'kb_faq_direct',workflowIds:[direct.id],hits:evidence,replyText:direct.text,vision:image};
       }
-      const result=diagnosticFollowUp({text:input.userText,previous:previous?.content || prevDiagnosis?.lastQuestion || '',
-        state:prevDiagnosis,image,fallback});
-      if (!result) return;
-      if ('reason' in result) return handoff(result.reason,[],image,{replyText:result.notice});
+      if (!result || 'guide' in result) return;
+      if ('reason' in result) return handoff(result.reason,[],image,{replyText:result.notice,sendHandoffReply:result.sendHandoffReply});
       if (exhaustedClarifications || result.question===lastStaff?.content) return;
       recordClarifySlot(result.slot);
       return {action:'reply',source:'clarify',askedSlot:result.slot,replyText:result.question,hits:[],vision:image};
@@ -1666,6 +1676,11 @@ export class ReplyOrchestrator {
           /已匹配|已配对/.test(prevVisual?.state ?? '') && /打印机|蓝牙/.test(previous?.content ?? '') &&
           prevVisual?.terminal===vision.terminal && vision.terminal==='手机') {
         vision={...vision,conflict:false};
+      }
+      // 上传失败后补发验证数量表，即使看不到页眉也可继续解释两列含义。
+      if (vision.stepTransition==='unrelated' && images.length===1 && !input.userText.trim() &&
+          prevDiagnosis?.workflowId==='平台上传失败' && uploadCounts(vision)) {
+        vision={...vision,stepTransition:'switched_page'};
       }
       // 导入报错后切到表格是查看原始数据。仅延续核对范围，不从表格推断单据已提交。
       if (vision.stepTransition==='unrelated' && !vision.conflict && !input.userText.trim() && images.length===1 &&
@@ -3038,8 +3053,11 @@ export class ReplyOrchestrator {
       };
       nextTrail = [...(nextTrail ?? []), entry].slice(-3);
     }
-    // 复合问句只消费本轮主问题，客户只回答第一项时，可单独核对尚未回答的第二项。
-    const askedSlot=meta?.askedSlot??(meta?.clarification || /[？?]|请问/.test(assistantText)?askedDetails(assistantText)[0]:undefined);
+    // 只记实际提出的问题。预览和报错常被一起询问，避免下轮换个说法再问。
+    // 设备和型号是两个独立条件，客户只回答终端时仍需允许补充型号。
+    const sentQuestions=assistantText.split(/(?<=[。！？!?\n])/).filter(s=>/[？?]|请问/.test(s));
+    const details=sentQuestions.flatMap(askedDetails);
+    const askedSlot=meta?.askedSlot??details[0]??(meta?.clarification?askedDetails(assistantText)[0]:undefined);
     const collectFlow = resolvedCollectHandoffId && this.getCollectHandoffFlows().find(f=>f.id===resolvedCollectHandoffId);
     const collectedFields = collectFlow ? collectProgress(collectFlow,userText,hadImage,
       !speakerSwitched && before?.collectHandoffId===resolvedCollectHandoffId ? before?.collectedFields : []).fields : undefined;
@@ -3053,7 +3071,7 @@ export class ReplyOrchestrator {
       trace,
       collectedFields,
       ...patch, progress, fromStaff:false,
-      ...(askedSlot ? { askedSlots:[askedSlot] } : {}),
+      ...(askedSlot ? { askedSlots:[...new Set([askedSlot,...details.filter(x=>x==='preview' || x==='errorText')])] } : {}),
       ...(hasExplicitCollectMeta
         ? { collectHandoffId: resolvedCollectHandoffId }
         : resolvedCollectHandoffId
