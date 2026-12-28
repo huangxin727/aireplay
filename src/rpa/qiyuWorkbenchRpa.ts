@@ -270,6 +270,20 @@ export class QiyuWorkbenchRpa {
       speaker?: string;
     }
   >();
+  /** 暂存后台异步决策发起时的会话快照，供会话洪峰/同名行无法回切时在演练模式下保底落盘草稿 */
+  private readonly pendingJobContext = new Map<
+    string,
+    {
+      sessionTitle: string;
+      decisionKey: string;
+      fingerprint: string;
+      displayVisitorText: string;
+      effectiveCleanText: string;
+      latestSpeaker?: string;
+      reopened?: boolean;
+      rawImageUrls: string[];
+    }
+  >();
   /** 自动登录冷却与次数控制（防止出现验证码时反复点击） */
   private lastAutoLoginAt = 0;
   private autoLoginAttempts = 0;
@@ -1475,6 +1489,7 @@ export class QiyuWorkbenchRpa {
       if (handledCurrent) {
         const activeId = await this.readActiveSessionId(page, frame);
         if (this.deps.runtime.getSessionDetail(activeId)?.aiStage !== 'debouncing') {
+          this.flushOverdueDryRunDrafts();
           this.hasBacklog = sidebar.rows.length > 1;
           return;
         }
@@ -1502,6 +1517,76 @@ export class QiyuWorkbenchRpa {
           this.sidebarRowSnapshots.set(row.key, {snapshot:row.snapshot, checkedAt:Date.now(), sessionId:opened});
         }
       }
+    }
+    this.flushOverdueDryRunDrafts();
+  }
+
+  /**
+   * 演练模式（dry_run）会话洪峰保底落盘：
+   * 当会话数量极多或存在无 data-session-id 的同名访客行导致后台已算完的 ready 结果超过 8 秒仍未能回切会话时，
+   * 直接将结果落盘为控制台待确认草稿（点击确认发送时 sendPendingDraft 会再次核对会话与最新消息），彻底消除草稿饿死。
+   */
+  private flushOverdueDryRunDrafts(minWaitMs = 8_000, now = Date.now()): void {
+    if (this.deps.runtime.getMode() !== 'dry_run') return;
+    for (const sessionId of this.decisions.readyOverdueIds(minWaitMs, now)) {
+      const job = this.decisions.get(sessionId, now);
+      const ctx = this.pendingJobContext.get(sessionId);
+      this.decisions.cancel(sessionId);
+      this.pendingJobContext.delete(sessionId);
+      if (!job?.result || !ctx) continue;
+      if (job.turn !== `dry_run:${ctx.fingerprint}`) continue;
+      if (this.deps.store.isHumanTakeover(sessionId) || this.deps.store.isSessionMuted?.(sessionId)) continue;
+
+      const decision = job.result;
+      this.lastVisitorFingerprint.set(sessionId, ctx.fingerprint);
+      if (decision.action === 'silent') {
+        this.deps.runtime.clearPendingDraft(sessionId);
+        this.pendingDraftMeta.delete(sessionId);
+        this.deps.runtime.setSessionAiStage(sessionId, ctx.sessionTitle, 'skipped', `已静默跳过：${decision.reason}`, false);
+        continue;
+      }
+      this.deps.runtime.recordDecision(
+        decision.action === 'handoff' ? 'handoff' : decision.source === 'clarify' ? 'clarify' : 'answer',
+        job.elapsed ?? 0,
+        decision.action === 'handoff' ? decision.reason : undefined,
+      );
+      const diagnosisText = decision.vision
+        ? `视觉诊断[${decision.vision.page || decision.vision.module} / ${decision.vision.terminal || '终端未知'} | ${decision.vision.issueType === 'system_bug' ? '疑似系统Bug' : decision.vision.issueType === 'user_operation' ? '操作问题' : '待确认'}]: ${decision.vision.summary}`
+        : undefined;
+      if (decision.action === 'handoff') {
+        if (diagnosisText) this.deps.runtime.upsertSession(sessionId, { diagnosis: diagnosisText });
+        this.deps.runtime.setSessionAiStage(sessionId, ctx.sessionTitle, 'handoff', `已触发转人工：${decision.reason}`, false);
+        this.deps.runtime.setSessionTakeover(sessionId, true, decision.reason, decision.handoffSummary);
+        continue;
+      }
+      const carry =
+        decision.source === 'clarify' &&
+        decision.vision?.issueType === 'user_operation' &&
+        !decision.vision.conflict &&
+        ctx.rawImageUrls.length > 0;
+      this.deps.runtime.recordPendingDraft(sessionId, ctx.sessionTitle, {
+        text: decision.replyText,
+        source: decision.source,
+        visitorText: ctx.displayVisitorText,
+        rawVisitorText: ctx.effectiveCleanText,
+        diagnosis: diagnosisText,
+        replyImages: decision.replyImages,
+        createdAt: Date.now(),
+      });
+      this.pendingDraftMeta.set(sessionId, {
+        fingerprint: ctx.fingerprint,
+        reopened: ctx.reopened,
+        vision: decision.vision,
+        carry,
+        rawImageUrls: ctx.rawImageUrls,
+        workflowIds: decision.workflowIds,
+        sources: decision.hits.map((h) => h.item.source),
+        askedSlot: decision.askedSlot,
+        pendingTopics: decision.pendingTopics,
+        collectHandoffId: decision.collectHandoffId,
+        speaker: ctx.latestSpeaker,
+      });
+      this.deps.runtime.addLog('info', `[演练模式] 多会话后台已生成草稿并推送至控制台待确认`, sessionId);
     }
   }
 
@@ -1942,8 +2027,19 @@ export class QiyuWorkbenchRpa {
           ? `正在分析 ${visionImageUrls.length}${rawImageUrls.length > 2 ? `/${rawImageUrls.length}` : ''} 张客户截图`
           : '正在检索知识库并核验回复');
     }
+    this.pendingJobContext.set(sessionId, {
+      sessionTitle,
+      decisionKey,
+      fingerprint,
+      displayVisitorText,
+      effectiveCleanText,
+      latestSpeaker,
+      reopened: latestMsg.priorSolution?.reopened,
+      rawImageUrls,
+    });
     const job = await this.decisions.prepare(sessionId, decisionKey, async () => {
-      const imageDataUrls = needsVision ? await this.fetchImagesAsDataUrls(frame, visionImageUrls) : undefined;
+      const targetFrame = typeof frame.isDetached === 'function' && frame.isDetached() ? page.mainFrame() : frame;
+      const imageDataUrls = needsVision ? await this.fetchImagesAsDataUrls(targetFrame, visionImageUrls) : undefined;
       return this.deps.orchestrator.decide({
         sessionId,
         uid: sessionId,
@@ -1958,6 +2054,7 @@ export class QiyuWorkbenchRpa {
     if (!job?.result) {
       if (job?.state === 'failed') {
         job.failureShown = true;
+        if (!job.retryAt) this.pendingJobContext.delete(sessionId);
         // 重试耗尽后清理过期的旧草稿，避免旧草稿残留且点击发送一直报过期
         const staleMeta = this.pendingDraftMeta.get(sessionId);
         if (!job.retryAt && staleMeta && staleMeta.fingerprint !== fingerprint) {
@@ -1971,6 +2068,7 @@ export class QiyuWorkbenchRpa {
     }
     const decision = job.result;
     this.decisions.cancel(sessionId);
+    this.pendingJobContext.delete(sessionId);
 
     const hasUniqueUrlId = /^session-\d+$/.test(sessionId);
     const latestTurnAfterDecide = visitorTurn(await this.readVisitorMessages(frame));
@@ -3891,6 +3989,8 @@ export class QiyuWorkbenchRpa {
       ?? (named.length === 1 ? named[0] : undefined)
       ?? rows.find(row => !row.sessionId && this.sidebarRowSnapshots.get(row.key)?.sessionId === activeId);
     const now = Date.now();
+    const inFlightJobs = this.decisions.activeCount(now);
+    const saturated = inFlightJobs >= 8;
     const pending = [];
     for (const row of rows) {
       if (row === current) {
@@ -3903,23 +4003,50 @@ export class QiyuWorkbenchRpa {
         continue;
       }
       const prev = this.sidebarRowSnapshots.get(row.key);
-      const uniqueTitleMatches = !row.sessionId && !prev?.sessionId
-        ? sessions.filter((s) => s.title === row.title && (s.status === 'ai' || s.status === 'human'))
+      // 仅对活跃 AI 会话做唯一标题回填，绝不把历史/演练态遗留的同名 human 会话 ID 强绑到尚未点击的新进线会话行上
+      const uniqueAiMatches = !row.sessionId && !prev?.sessionId
+        ? sessions.filter((s) => s.title === row.title && s.status === 'ai')
         : [];
-      const id = row.sessionId || prev?.sessionId || (uniqueTitleMatches.length === 1 ? uniqueTitleMatches[0].sessionId : undefined);
-      if (sessions.some(s => s.status === 'human' && !this.transferredSessionIds.has(s.sessionId)
-        && (id ? s.sessionId === id : row.title === s.title))) continue;
+      const confirmedId = row.sessionId || prev?.sessionId;
+      const id = confirmedId || (uniqueAiMatches.length === 1 ? uniqueAiMatches[0].sessionId : undefined);
+      if (
+        confirmedId &&
+        sessions.some((s) => s.sessionId === confirmedId && s.status === 'human' && !this.transferredSessionIds.has(s.sessionId))
+      ) {
+        continue;
+      }
       if (id && this.deps.store.isSessionMuted?.(id)) continue;
       const attempt = this.sidebarAttempts.get(row.key) ?? 0;
       if (attempt && now - attempt < 3000) continue;
       const changed = !prev || prev.snapshot !== row.snapshot;
-      const due = id && (this.decisions.needsVisit(id, now) ||
-        (sessions.some(s => s.sessionId === id && s.aiStage === 'debouncing')
-          && this.debounce.isDue(id, this.deps.config.session.debounceMs, now)));
-      // 同文、同秒的连续图片也要兜底复查。常驻角标不能一直挤掉后面的客户。
+      const readyDecision = Boolean(id && this.decisions.needsVisit(id, now));
+      const dueDebounce = Boolean(
+        id &&
+          !readyDecision &&
+          sessions.some((s) => s.sessionId === id && s.aiStage === 'debouncing') &&
+          this.debounce.isDue(id, this.deps.config.session.debounceMs, now),
+      );
+      const due = readyDecision || dueDebounce;
+      // 优先级：已完成推理待落盘/发送(5) > 防抖已到期发起推理(4) > 新进/未读变化会话(3) > 背压下排队(2/1) > 周期巡检(0)
+      // 彻底解决演练模式多会话下一直开新会话导致已算完草稿和到期防抖会话被无限饿死的问题
       if (noActiveChat || changed || due || now - prev.checkedAt >= (row.hasUnread ? 8000 : 30000)) {
-        pending.push({row, attempt, priority:!prev || changed && row.hasUnread ? 3 : due ? 2 : changed ? 1 : 0,
-          checkedAt:prev?.checkedAt ?? 0});
+        const priority = readyDecision
+          ? 5
+          : dueDebounce && !saturated
+            ? 4
+            : (!prev || (changed && row.hasUnread)) && !saturated
+              ? 3
+              : dueDebounce
+                ? 2
+                : changed
+                  ? 1
+                  : 0;
+        pending.push({
+          row,
+          attempt,
+          priority,
+          checkedAt: prev?.checkedAt ?? 0,
+        });
       }
     }
     pending.sort((a,b) => Number(!!a.attempt) - Number(!!b.attempt)

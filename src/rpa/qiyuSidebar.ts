@@ -17,23 +17,34 @@ async function scanVisible(frame: Frame, clickKey?: string) {
     const section = /^(?:[>v▼▶\s]*)(会话中|已离线|已结束|排队中)\s*[（(]\s*(\d+)\s*[)）]/;
     const exclude = '.msg,.msg-bubble,[class*="msg-list"],[class*="message-list"]';
     let activeHeaderCount: number | null = null;
+    let seenActiveHeader = false;
+    let scrolledIntoNextSection = false;
     let top = 40;
     const ends: number[] = [];
     for (const el of document.querySelectorAll<HTMLElement>('div,li,span,p,header')) {
       const r = el.getBoundingClientRect();
       if (r.left < w * .025 || r.right > w * .42 || r.height < 14 || r.height > 54 ||
-          r.top < 36 || r.top >= h || el.closest(exclude)) continue;
+          r.top >= h || el.closest(exclude)) continue;
       const label = el.innerText.trim().replace(/\s+/g,' ');
       const match = label.length <= 40 && label.match(section);
       if (!match) continue;
       if (match[1] === '会话中') {
         activeHeaderCount = Number(match[2]);
-        top = Math.max(top, r.bottom);
-      } else ends.push(r.top);
+        seenActiveHeader = true;
+        if (r.bottom > 36) {
+          top = Math.max(top, r.bottom);
+        }
+      } else if (seenActiveHeader || r.top >= 36) {
+        if (seenActiveHeader && r.top < top - 4) {
+          scrolledIntoNextSection = true;
+        } else if (r.top >= 36) {
+          ends.push(r.top);
+        }
+      }
     }
-    const bottom = Math.min(h, ...ends.filter(y => y >= top - 4));
+    const bottom = scrolledIntoNextSection ? top - 10 : Math.min(h, ...ends.filter(y => y >= top - 4));
     const idSelector = '[data-session-id],[data-sessionid],[data-conversation-id]';
-    const candidates = activeHeaderCount === 0 ? [] : Array.from(document.querySelectorAll<HTMLElement>('li,div,a')).filter(el => {
+    const candidates = (activeHeaderCount === 0 || bottom < top) ? [] : Array.from(document.querySelectorAll<HTMLElement>('li,div,a')).filter(el => {
       const r = el.getBoundingClientRect();
       if (r.left < w*.025 || r.right > w*.4 || r.top < top-4 || r.bottom > bottom+4 ||
           r.width < 110 || r.width > 360 || r.height < 40 || r.height > 104 || el.closest(exclude)) return false;
@@ -96,11 +107,11 @@ async function scanVisible(frame: Frame, clickKey?: string) {
   }, clickKey);
 }
 
-/** 只在「会话中」数量未读全时检查其滚动区。支持滚动后复用 DOM 的列表。 */
+/** 只在「会话中」数量未读全或列表已发生滚动偏移时检查其滚动区。支持滚动后复用 DOM 的长列表。 */
 export async function readQiyuSidebar(frame: Frame, clickKey?: string) {
   const first = await scanVisible(frame, clickKey);
   const total = first.activeHeaderCount;
-  if (first.clicked || !total || total <= first.rows.length) return first;
+  if (first.clicked || (total !== null && total <= first.rows.length)) return first;
   const scrollBox = await frame.evaluateHandle(() => {
     for (const el of document.querySelectorAll<HTMLElement>('div,ul,section,aside')) {
       const r = el.getBoundingClientRect();
@@ -108,9 +119,12 @@ export async function readQiyuSidebar(frame: Frame, clickKey?: string) {
           r.height < 40 || r.top >= innerHeight || r.bottom < 40 ||
           el.closest('.msg,[class*="msg-list"],[class*="message-list"]') ||
           el.scrollHeight <= el.clientHeight + 2 || !/auto|scroll/.test(getComputedStyle(el).overflowY)) continue;
+      const selfText = el.innerText || '';
       const group = el.closest('aside') ?? el.parentElement;
-      if (group && /会话中\s*[(（]\s*\d+/.test(group.innerText) &&
-          !/^(已离线|已结束|排队中)/.test(el.innerText.trim())) return el;
+      const hasActiveHeader = /会话中\s*[(（]\s*\d+/.test(selfText) || Boolean(group && /会话中\s*[(（]\s*\d+/.test(group.innerText));
+      if (hasActiveHeader && (/会话中\s*[(（]\s*\d+/.test(selfText) || !/^(已离线|已结束|排队中)/.test(selfText.trim()))) {
+        return el;
+      }
     }
     return null;
   });
@@ -119,6 +133,7 @@ export async function readQiyuSidebar(frame: Frame, clickKey?: string) {
       saved:el.scrollTop, step:Math.max(40, el.clientHeight - 90), end:el.scrollHeight - el.clientHeight,
     }));
     if (!dimensions) return first;
+    if (total === null && dimensions.saved <= 0) return first;
     const move = async (top:number) => scrollBox.evaluate(async (el,y) => {
       if (!el?.isConnected) return;
       el.scrollTop = y;
@@ -130,26 +145,35 @@ export async function readQiyuSidebar(frame: Frame, clickKey?: string) {
         }));
       });
     },top);
+    let knownTotal = total;
     const rows = new Map(first.rows.map(row => [row.key,row]));
     try {
-      // 限制单次滚动，避免列表不断变化时长期占用工作台。
-      for (let i=0; i<24; i++) {
+      // 支持高峰期大批量并发会话（60 页滚动可覆盖 300+ 会话），遇到下一分组（已离线/已结束）提前结束。
+      for (let i=0; i<60; i++) {
         const y = Math.min(i * dimensions.step, dimensions.end);
         if (y !== dimensions.saved) {
           await move(y);
           const part = await scanVisible(frame);
-          if (part.activeHeaderCount !== total) break;
+          if (knownTotal === null && part.activeHeaderCount !== null) {
+            knownTotal = part.activeHeaderCount;
+          }
+          if (knownTotal === 0) {
+            rows.clear();
+            break;
+          }
+          if (part.activeHeaderCount !== null && knownTotal !== null && part.activeHeaderCount !== knownTotal) break;
           if (clickKey && part.rows.some(row => row.key === clickKey)) {
             return await scanVisible(frame, clickKey);
           }
           for (const row of part.rows) rows.set(row.key,row);
+          if (y > 0 && part.rows.length === 0 && rows.size > 0) break;
         }
-        if (y === dimensions.end || rows.size >= total) break;
+        if (y === dimensions.end || (knownTotal !== null && rows.size >= knownTotal)) break;
       }
     } finally {
       await move(dimensions.saved).catch(() => {});
     }
-    return {...first, rows:[...rows.values()]};
+    return {...first, activeHeaderCount: knownTotal ?? first.activeHeaderCount, rows:[...rows.values()]};
   } finally {
     await scrollBox.dispose().catch(()=>{});
   }

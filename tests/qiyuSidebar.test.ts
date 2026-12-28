@@ -494,3 +494,118 @@ test('模型请求有并发上限，撤销后丢弃旧结果，失败只重试�
   jobs.clear();
   assert.equal(jobs.get('b'),undefined);
 });
+
+test('演练模式多会话长列表（含标题滚出视口、滚动到底部与历史同名人工会话）不失明不饿死，全部生成草稿', async t => {
+  const browser = await chromium.launch({headless:true, ...(process.platform === 'win32' ? {channel:'chrome'} : {})})
+    .catch(error => {
+      if (!/Executable doesn't exist|not found at/.test(String(error))) throw error;
+    });
+  if (!browser) return t.skip('未安装本地浏览器');
+  t.after(() => browser.close());
+  const page = await browser.newPage({offline:true});
+  await page.route('**/*', route => route.fulfill({contentType:'text/html;charset=utf-8', body:`
+    <style>
+      body { margin: 50px 0 0 120px; width: 280px; }
+      #unified-sidebar { height: 260px; overflow-y: auto; border: 1px solid #ccc; }
+      header { height: 30px; line-height: 30px; font-weight: bold; }
+      .row { height: 58px; cursor: pointer; }
+      .dot { display: inline-block; width: 14px; height: 14px; background: rgb(220, 50, 50); color: #fff; }
+      main { position: absolute; left: 500px; top: 80px; }
+    </style>
+    <aside id="unified-sidebar">
+      <header>会话中(16)</header>
+      <div id="active-rows"></div>
+      <header>已离线(2)</header>
+      <div class="row" data-session-id="901">离线诊所A<br>旧消息 10:00</div>
+      <div class="row" data-session-id="902">离线诊所B<br>旧消息 10:01</div>
+    </aside>
+    <main>
+      <div class="chat-header"><div class="title"></div></div>
+      <div class="msg-list"></div>
+      <textarea></textarea>
+      <button>发送</button>
+    </main>
+    <script>
+      const count = 16;
+      const box = document.getElementById('active-rows');
+      box.innerHTML = Array.from({ length: count }, (_, idx) => {
+        const id = idx + 1;
+        const name = id === count ? '微信用户' : '诊所客户' + id;
+        // 最后一条模拟侧栏无 data-session-id，仅点击后通过 URL 暴露真实 sessionId
+        const attr = id === count ? '' : ' data-session-id="' + id + '"';
+        return '<div class="row" data-real-id="' + id + '"' + attr + '>' + name + '<br>咨询问题' + id + ' 15:' + String(10 + idx).padStart(2, '0') + '<span class="dot">1</span></div>';
+      }).join('');
+      function openChat(id) {
+        const name = id === count ? '微信用户' : '诊所客户' + id;
+        history.replaceState(null, '', '/chat/?id=' + id);
+        document.querySelectorAll('#active-rows .row').forEach((r) => r.classList.toggle('active', Number(r.dataset.realId) === id));
+        document.querySelector('.title').textContent = name;
+        document.querySelector('.msg-list').innerHTML =
+          '<div class="msg msg-left" data-msg-id="m-' + id + '"><div class="msg-bubble">咨询问题' + id + '</div></div>';
+        document.querySelector('textarea').value = '';
+      }
+      box.onclick = (e) => {
+        const row = e.target.closest('.row');
+        if (row) openChat(Number(row.dataset.realId));
+      };
+      openChat(1);
+      // 模拟坐席已把左侧列表滚到最底部（「会话中(16)」标题完全滚出视口上方，底部露出「已离线(2)」）
+      const sb = document.getElementById('unified-sidebar');
+      sb.scrollTop = sb.scrollHeight;
+    </script>`}));
+  await page.goto('https://example.invalid/chat/?id=1');
+
+  // 1. 验证即使侧栏滚在最底部（会话中标题 top < 0），readQiyuSidebar 仍能完整找回全部 16 条会话且不误收已离线会话
+  const scanned = await readQiyuSidebar(page.mainFrame());
+  assert.equal(scanned.activeHeaderCount, 16);
+  assert.equal(scanned.rows.length, 16);
+  assert.equal(scanned.rows.some((r) => r.sessionId === 'session-901' || r.sessionId === 'session-902'), false);
+
+  // 2. 验证 TurnDebounce 超过 60 秒不会被 hasPending 误删导致重新防抖死循环
+  const { TurnDebounce } = await import('../src/rpa/visitorTurn.js');
+  const deb = new TurnDebounce();
+  assert.equal(deb.ready('s-busy', 'fp-a', 2500, 1_000), false);
+  assert.equal(deb.hasPending(75_000), true, '超过 60 秒仍应保留到期防抖记录');
+  assert.equal(deb.isDue('s-busy', 2500, 75_000), true);
+  assert.equal(deb.ready('s-busy', 'fp-a', 2500, 75_000), true, '巡检一圈超过 60 秒回到该会话时应立即放行而非重开防抖');
+
+  // 3. 验证演练模式下存在历史同名 human 会话（“微信用户”）+ 16 个并发异步会话时，全部 16 个会话都能生成草稿
+  const cfg = loadConfig();
+  Object.assign(cfg.console, {stateFile:'', metricsFile:'', alertWebhookUrl:''});
+  cfg.session.debounceMs = 0;
+  const store = new InMemorySessionStore();
+  const runtime = new RpaRuntimeController(cfg, store);
+  runtime.setMode('dry_run');
+  // 注入一条历史同名“微信用户”人工接管旧会话，确保不会误阻塞新进线的无 ID “微信用户”会话(session-16)
+  store.setHumanTakeover('session-old-wx', true);
+  runtime.upsertSession('session-old-wx', { title: '微信用户', status: 'human' });
+
+  const rpa = new QiyuWorkbenchRpa({
+    config: cfg,
+    store,
+    runtime,
+    orchestrator: {
+      decide: async ({ userText }: { userText: string }) => {
+        await new Promise((r) => setTimeout(r, 25));
+        return { action: 'reply', source: 'kb_rag_llm', hits: [], replyText: '草稿:' + userText };
+      },
+      recordExchange() {},
+    },
+  } as any);
+  const api = rpa as any;
+  api.resolveWorkbenchPage = () => page;
+  api.ensureOnlineStatus = async () => {};
+
+  for (let round = 0; round < 40; round++) {
+    await api.scanOnce(page);
+    await new Promise((r) => setTimeout(r, 15));
+    const readyCount = Array.from({ length: 16 }, (_, idx) => runtime.getSessionDetail('session-' + (idx + 1))?.pendingDraft).filter(Boolean).length;
+    if (readyCount === 16) break;
+  }
+
+  for (let id = 1; id <= 16; id++) {
+    const detail = runtime.getSessionDetail('session-' + id);
+    assert.equal(detail?.pendingDraft?.text, '草稿:咨询问题' + id, `session-${id} 应在演练模式下成功生成草稿`);
+  }
+  assert.equal(runtime.getSessionDetail('session-901'), undefined);
+});

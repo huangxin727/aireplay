@@ -72,9 +72,9 @@ export class TurnDebounce {
     const prev = this.pending.get(session);
     if (!prev || prev.fingerprint !== fingerprint) {
       this.pending.set(session, { fingerprint, since: now, delay });
-      if (this.pending.size > 200) {
+      if (this.pending.size > 500) {
         for (const [k, v] of this.pending.entries()) {
-          if (now - v.since > 10 * 60_000) this.pending.delete(k);
+          if (now - v.since > 30 * 60_000) this.pending.delete(k);
         }
       }
       return false;
@@ -96,12 +96,17 @@ export class TurnDebounce {
     return now - pending.since >= (pending.delay || delay);
   }
   hasPending(now = Date.now()) {
+    // 会话较多时巡检一圈可能超过 60 秒，绝不可在 60 秒就删掉已到期的防抖记录，否则下次切回会重新从 0 秒开始无限防抖
+    let hasRecent = false;
     for (const [k, v] of this.pending.entries()) {
-      if (now - v.since > 60_000) {
+      const age = now - v.since;
+      if (age > 30 * 60_000) {
         this.pending.delete(k);
+      } else if (age <= 5 * 60_000) {
+        hasRecent = true;
       }
     }
-    return this.pending.size > 0;
+    return hasRecent;
   }
 }
 

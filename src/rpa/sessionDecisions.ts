@@ -3,6 +3,7 @@ import type { OrchestratorDecision } from '../ai/orchestrator.js';
 interface PendingDecision {
   turn: string;
   created: number;
+  readyAt?: number;
   state: 'queued' | 'running' | 'failed' | 'ready';
   run: () => Promise<OrchestratorDecision>;
   result?: OrchestratorDecision;
@@ -17,18 +18,42 @@ export class SessionDecisions {
   private readonly items = new Map<string, PendingDecision>();
   private running = 0;
 
-  constructor(private readonly limit = 2) {}
+  constructor(private readonly limit = 4, private readonly taskTimeoutMs = 75_000) {}
 
   clear() { this.items.clear(); }
   cancel(id: string) { this.items.delete(id); }
 
   get(id: string, now = Date.now()) {
     const item = this.items.get(id);
-    if (item && item.state !== 'failed' && now - item.created > 180_000) {
+    if (item && item.state !== 'failed' && now - item.created > 600_000) {
       this.cancel(id);
       return;
     }
     return item;
+  }
+
+  /** 返回所有处于 ready 状态且超过指定等待毫秒数的任务 ID（供演练模式会话过多切不回来时保底落盘草稿） */
+  readyOverdueIds(minWaitMs: number, now = Date.now()): string[] {
+    const ids: string[] = [];
+    for (const id of [...this.items.keys()]) {
+      const item = this.get(id, now);
+      if (item?.state === 'ready' && item.result && item.readyAt && now - item.readyAt >= minWaitMs) {
+        ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  /** 当前正在排队或执行中的后台决策任务数，用于多会话背压调度 */
+  activeCount(now = Date.now()): number {
+    let count = 0;
+    for (const id of [...this.items.keys()]) {
+      const item = this.get(id, now);
+      if (item && (item.state === 'queued' || item.state === 'running')) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   needsVisit(id: string, now = Date.now()) {
@@ -71,17 +96,31 @@ export class SessionDecisions {
       item.state = 'running';
       this.running++;
       const start = Date.now();
-      return Promise.resolve().then(item.run).then(result => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const guardedRun =
+        this.taskTimeoutMs > 0
+          ? Promise.race([
+              Promise.resolve().then(item.run),
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error('后台决策超时')), this.taskTimeoutMs);
+              }),
+            ])
+          : Promise.resolve().then(item.run);
+      return guardedRun.then(result => {
         item.result = result;
+        item.readyAt = Date.now();
         item.state = 'ready';
       }, () => {
         item.state = 'failed';
         // 未提交前的模型请求只自动重试一次。七鱼发送绝不在后台重试。
         if (item.attempts < 2) item.retryAt = Date.now() + 3000;
       }).finally(() => {
+        if (timer) clearTimeout(timer);
         item.elapsed = Date.now() - start;
-        this.running--;
-        void this.startNext();
+        this.running = Math.max(0, this.running - 1);
+        while (this.running < this.limit) {
+          if (!this.startNext()) break;
+        }
       });
     }
   }
