@@ -495,7 +495,7 @@ test('模型请求有并发上限，撤销后丢弃旧结果，失败只重试�
   assert.equal(jobs.get('b'),undefined);
 });
 
-test('演练模式多会话长列表（含标题滚出视口、滚动到底部与历史同名人工会话）不失明不饿死，全部生成草稿', async t => {
+test('演练模式长列表滚到底部，跨屏同名无编号访客与历史人工同名，全部生成独立草稿', async t => {
   const browser = await chromium.launch({headless:true, ...(process.platform === 'win32' ? {channel:'chrome'} : {})})
     .catch(error => {
       if (!/Executable doesn't exist|not found at/.test(String(error))) throw error;
@@ -530,13 +530,14 @@ test('演练模式多会话长列表（含标题滚出视口、滚动到底部�
       const box = document.getElementById('active-rows');
       box.innerHTML = Array.from({ length: count }, (_, idx) => {
         const id = idx + 1;
-        const name = id === count ? '微信用户' : '诊所客户' + id;
-        // 最后一条模拟侧栏无 data-session-id，仅点击后通过 URL 暴露真实 sessionId
-        const attr = id === count ? '' : ' data-session-id="' + id + '"';
+        const anonymous = id === 2 || id === count;
+        const name = anonymous ? '微信用户' : '诊所客户' + id;
+        // 两个同名访客不在同一屏，点击后 URL 才会暴露真实编号
+        const attr = anonymous ? '' : ' data-session-id="' + id + '"';
         return '<div class="row" data-real-id="' + id + '"' + attr + '>' + name + '<br>咨询问题' + id + ' 15:' + String(10 + idx).padStart(2, '0') + '<span class="dot">1</span></div>';
       }).join('');
       function openChat(id) {
-        const name = id === count ? '微信用户' : '诊所客户' + id;
+        const name = id === 2 || id === count ? '微信用户' : '诊所客户' + id;
         history.replaceState(null, '', '/chat/?id=' + id);
         document.querySelectorAll('#active-rows .row').forEach((r) => r.classList.toggle('active', Number(r.dataset.realId) === id));
         document.querySelector('.title').textContent = name;
@@ -559,6 +560,28 @@ test('演练模式多会话长列表（含标题滚出视口、滚动到底部�
   const scanned = await readQiyuSidebar(page.mainFrame());
   assert.equal(scanned.activeHeaderCount, 16);
   assert.equal(scanned.rows.length, 16);
+  const anonymous = scanned.rows.filter(row => row.title === '微信用户');
+  assert.equal(anonymous.length, 2);
+  assert.notEqual(anonymous[0].key, anonymous[1].key);
+  for (const row of anonymous) {
+    assert.equal((await readQiyuSidebar(page.mainFrame(), row.key)).clicked, true);
+    assert.equal(new URL(page.url()).searchParams.get('id'), row.snapshot.match(/咨询问题(\d+)/)?.[1]);
+  }
+  // 同名行预览完全相同（两人只发图）也应独立发现，点击后核对真实编号。
+  await page.evaluate(() => {
+    for (const el of document.querySelectorAll('#active-rows .row:not([data-session-id])')) {
+      el.innerHTML = '微信用户<br>[图片] 15:30';
+    }
+  });
+  const imageRows = (await readQiyuSidebar(page.mainFrame())).rows.filter(row => !row.sessionId);
+  assert.equal(imageRows.length, 2);
+  const opened = new Set<string | null>();
+  for (const row of imageRows) {
+    assert.equal((await readQiyuSidebar(page.mainFrame(),row.key)).clicked,true);
+    opened.add(new URL(page.url()).searchParams.get('id'));
+  }
+  assert.deepEqual(opened,new Set(['2','16']));
+  await page.evaluate(() => (window as any).openChat(1));
   assert.equal(scanned.rows.some((r) => r.sessionId === 'session-901' || r.sessionId === 'session-902'), false);
 
   // 2. 验证 TurnDebounce 超过 60 秒不会被 hasPending 误删导致重新防抖死循环

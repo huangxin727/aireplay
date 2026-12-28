@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { VideoExtractor, readVideo } from './videoEvidence.js';
 import {startsNewTask} from '../ai/conversation.js';
 import { readQiyuSidebar, type SidebarRow } from './qiyuSidebar.js';
 import { SessionDecisions } from './sessionDecisions.js';
@@ -5,6 +7,7 @@ import { solutionSteps } from '../ai/solutionFollowUp.js';
 import {fieldUpload} from '../learning/fieldGuides.js';
 import {
   computeEffectiveDebounceMs,
+  imageIdentity,
   resolveTurnImages,
   TurnDebounce,
   visitorTurn,
@@ -235,7 +238,13 @@ export class QiyuWorkbenchRpa {
 
   /** 记录每个会话最后一次由 AI 看到的访客消息指纹，防止重复回复 */
   private readonly debounce = new TurnDebounce();
-  private readonly decisions = new SessionDecisions();
+  private readonly video = new VideoExtractor();
+  // 语音发完紧接着补文字/截图时复用已启动的转写，不缓存媒体字节。
+  private readonly speech = new Map<string,Promise<string | undefined>>();
+  private readonly decisions = new SessionDecisions(4,75_000,8,(id,state)=>{
+    this.deps.runtime?.responses?.transition(id,state==='failed'?'retrying':state);
+  });
+  private readonly previewTimes = new Map<string,{snapshot:string;since:number}>();
   private readonly lastVisitorFingerprint = new Map<string, string>();
   /** 记录每个会话建立基线的时间戳（用于过滤刚进会话前 5 秒七鱼分批加载的历史消息） */
   private readonly sessionBaselineAt = new Map<string, number>();
@@ -268,20 +277,6 @@ export class QiyuWorkbenchRpa {
       askedSlot?: string;
       collectHandoffId?: string;
       speaker?: string;
-    }
-  >();
-  /** 暂存后台异步决策发起时的会话快照，供会话洪峰/同名行无法回切时在演练模式下保底落盘草稿 */
-  private readonly pendingJobContext = new Map<
-    string,
-    {
-      sessionTitle: string;
-      decisionKey: string;
-      fingerprint: string;
-      displayVisitorText: string;
-      effectiveCleanText: string;
-      latestSpeaker?: string;
-      reopened?: boolean;
-      rawImageUrls: string[];
     }
   >();
   /** 自动登录冷却与次数控制（防止出现验证码时反复点击） */
@@ -556,6 +551,8 @@ export class QiyuWorkbenchRpa {
       this.attachedChatAt = 0;
       this.sidebarAttempts.clear();
       this.sidebarRowSnapshots.clear();
+      this.previewTimes.clear();
+      this.speech.clear();
       await this.launchBrowserContext(headless, display);
       this.deps.runtime.recordPollHeartbeat();
     } finally {
@@ -565,6 +562,7 @@ export class QiyuWorkbenchRpa {
 
   async stop(): Promise<void> {
     this.decisions.clear();
+    this.deps.runtime.responses?.clear();
     this.running = false;
     this.vncManualSessionActive = false;
     this.deps.runtime.updateBrowserStatus(false, '服务正常停止/重启中', { graceful: true });
@@ -728,10 +726,7 @@ export class QiyuWorkbenchRpa {
         }
       }
 
-      const fastPoll =
-        this.hasBacklog ||
-        (this.deps.runtime.getMode() !== 'paused' && (this.decisions.hasActive() || this.debounce.hasPending()));
-      await new Promise((r) => setTimeout(r, fastPoll ? Math.min(interval, 400) : interval));
+      await new Promise((r) => setTimeout(r, this.nextPollDelay(interval)));
     }
   }
 
@@ -1428,6 +1423,7 @@ export class QiyuWorkbenchRpa {
 
     if (!isChatPage) {
       this.decisions.clear();
+      this.deps.runtime.responses?.clear();
       // 离开 /chat（如退出登录）时立即重置在线状态与绑定标记，重新登录后无需等待冷却直接切在线
       this.attachedChatUrl = undefined;
       this.onlineConfirmed = false;
@@ -1459,6 +1455,7 @@ export class QiyuWorkbenchRpa {
 
     if (this.attachedChatUrl !== chatPageBase) {
       this.decisions.clear();
+      this.deps.runtime.responses?.clear();
       this.attachedChatUrl = chatPageBase;
       this.attachedChatAt = Date.now();
       this.hadNoActiveChat = false;
@@ -1478,18 +1475,32 @@ export class QiyuWorkbenchRpa {
     const sidebarFrame = chat?.frame ?? page.mainFrame();
     const sidebar = await this.scanSidebar(page, sidebarFrame);
     this.deps.runtime.reconcileActiveQiyuSessions(sidebar.activeHeaderCount, sidebar.rows.map(row => row.title));
+    const observedAt = Date.now();
+    const keys = new Set<string>();
+    for (const row of sidebar.rows) {
+      keys.add(row.key);
+      const prev = this.sidebarRowSnapshots.get(row.key);
+      if (prev?.snapshot === row.snapshot) continue;
+      if (this.previewTimes.get(row.key)?.snapshot !== row.snapshot) {
+        this.previewTimes.set(row.key,{snapshot:row.snapshot,since:observedAt});
+      }
+    }
+    for (const [key,preview] of this.previewTimes) {
+      if (!keys.has(key) && (sidebar.activeHeaderCount===sidebar.rows.length || observedAt-preview.since>60000)) {
+        this.previewTimes.delete(key);
+      }
+    }
     let inspected = false;
     if (chat) {
       const { frame, input: inputLocator } = chat;
       await this.runDomDiagnostic(page, frame);
 
       // 防抖按会话独立计时。客户连发期间仍可读取其他会话，到期后再回到原会话。
-      const handledCurrent = await this.processActiveSession(page, frame, inputLocator, false);
+      const handledCurrent = await this.processActiveSession(page, frame, inputLocator, false, sidebar.rows);
       inspected = handledCurrent !== undefined;
       if (handledCurrent) {
         const activeId = await this.readActiveSessionId(page, frame);
         if (this.deps.runtime.getSessionDetail(activeId)?.aiStage !== 'debouncing') {
-          this.flushOverdueDryRunDrafts();
           this.hasBacklog = sidebar.rows.length > 1;
           return;
         }
@@ -1511,83 +1522,28 @@ export class QiyuWorkbenchRpa {
       }
       if (freshChat && await this.readActiveSessionId(page, freshChat.frame) === switchedFromUnread.opened) {
         await this.runDomDiagnostic(page, freshChat.frame);
-        const handled = await this.processActiveSession(page, freshChat.frame, freshChat.input, true);
+        const handled = await this.processActiveSession(page, freshChat.frame, freshChat.input, true, sidebar.rows, switchedFromUnread.row);
         const {row, opened} = switchedFromUnread;
         if (handled !== undefined && await this.readActiveSessionId(page, freshChat.frame) === opened) {
           this.sidebarRowSnapshots.set(row.key, {snapshot:row.snapshot, checkedAt:Date.now(), sessionId:opened});
+          this.previewTimes.delete(row.key);
         }
       }
     }
-    this.flushOverdueDryRunDrafts();
   }
 
-  /**
-   * 演练模式（dry_run）会话洪峰保底落盘：
-   * 当会话数量极多或存在无 data-session-id 的同名访客行导致后台已算完的 ready 结果超过 8 秒仍未能回切会话时，
-   * 直接将结果落盘为控制台待确认草稿（点击确认发送时 sendPendingDraft 会再次核对会话与最新消息），彻底消除草稿饿死。
-   */
-  private flushOverdueDryRunDrafts(minWaitMs = 8_000, now = Date.now()): void {
-    if (this.deps.runtime.getMode() !== 'dry_run') return;
-    for (const sessionId of this.decisions.readyOverdueIds(minWaitMs, now)) {
-      const job = this.decisions.get(sessionId, now);
-      const ctx = this.pendingJobContext.get(sessionId);
-      this.decisions.cancel(sessionId);
-      this.pendingJobContext.delete(sessionId);
-      if (!job?.result || !ctx) continue;
-      if (job.turn !== `dry_run:${ctx.fingerprint}`) continue;
-      if (this.deps.store.isHumanTakeover(sessionId) || this.deps.store.isSessionMuted?.(sessionId)) continue;
+  private nextPollDelay(interval: number) {
+    if (this.deps.runtime.getMode() === 'paused' || this.waitingForDraft) return interval;
+    if (this.hasBacklog) return Math.min(interval, 55);
+    if (this.decisions.hasActive() || this.debounce.hasPending()) return Math.min(interval, 150);
+    return interval;
+  }
 
-      const decision = job.result;
-      this.lastVisitorFingerprint.set(sessionId, ctx.fingerprint);
-      if (decision.action === 'silent') {
-        this.deps.runtime.clearPendingDraft(sessionId);
-        this.pendingDraftMeta.delete(sessionId);
-        this.deps.runtime.setSessionAiStage(sessionId, ctx.sessionTitle, 'skipped', `已静默跳过：${decision.reason}`, false);
-        continue;
-      }
-      this.deps.runtime.recordDecision(
-        decision.action === 'handoff' ? 'handoff' : decision.source === 'clarify' ? 'clarify' : 'answer',
-        job.elapsed ?? 0,
-        decision.action === 'handoff' ? decision.reason : undefined,
-      );
-      const diagnosisText = decision.vision
-        ? `视觉诊断[${decision.vision.page || decision.vision.module} / ${decision.vision.terminal || '终端未知'} | ${decision.vision.issueType === 'system_bug' ? '疑似系统Bug' : decision.vision.issueType === 'user_operation' ? '操作问题' : '待确认'}]: ${decision.vision.summary}`
-        : undefined;
-      if (decision.action === 'handoff') {
-        if (diagnosisText) this.deps.runtime.upsertSession(sessionId, { diagnosis: diagnosisText });
-        this.deps.runtime.setSessionAiStage(sessionId, ctx.sessionTitle, 'handoff', `已触发转人工：${decision.reason}`, false);
-        this.deps.runtime.setSessionTakeover(sessionId, true, decision.reason, decision.handoffSummary);
-        continue;
-      }
-      const carry =
-        decision.source === 'clarify' &&
-        decision.vision?.issueType === 'user_operation' &&
-        !decision.vision.conflict &&
-        ctx.rawImageUrls.length > 0;
-      this.deps.runtime.recordPendingDraft(sessionId, ctx.sessionTitle, {
-        text: decision.replyText,
-        source: decision.source,
-        visitorText: ctx.displayVisitorText,
-        rawVisitorText: ctx.effectiveCleanText,
-        diagnosis: diagnosisText,
-        replyImages: decision.replyImages,
-        createdAt: Date.now(),
-      });
-      this.pendingDraftMeta.set(sessionId, {
-        fingerprint: ctx.fingerprint,
-        reopened: ctx.reopened,
-        vision: decision.vision,
-        carry,
-        rawImageUrls: ctx.rawImageUrls,
-        workflowIds: decision.workflowIds,
-        sources: decision.hits.map((h) => h.item.source),
-        askedSlot: decision.askedSlot,
-        pendingTopics: decision.pendingTopics,
-        collectHandoffId: decision.collectHandoffId,
-        speaker: ctx.latestSpeaker,
-      });
-      this.deps.runtime.addLog('info', `[演练模式] 多会话后台已生成草稿并推送至控制台待确认`, sessionId);
-    }
+  private canApplyDecision(sessionId: string, decisionKey: string, fingerprint: string): boolean {
+    const mode = this.deps.runtime.getMode();
+    return mode !== 'paused' && decisionKey === mode + ':' + fingerprint
+      && this.deps.runtime.getSessionDetail(sessionId)?.status === 'ai'
+      && !this.deps.store.isHumanTakeover(sessionId) && !this.deps.store.isSessionMuted?.(sessionId);
   }
 
   /** undefined 表示尚未读到本轮气泡，不能消费未读预览。 */
@@ -1596,9 +1552,12 @@ export class QiyuWorkbenchRpa {
     frame: Frame,
     inputLocator: Locator,
     switchedFromUnread: boolean,
+    rows: SidebarRow[] = [],
+    openedRow?: SidebarRow,
   ): Promise<boolean | undefined> {
     const sessionId = await this.readActiveSessionId(page, frame);
     if (!sessionId || sessionId === 'active-session') return;
+    if (!sessionId.startsWith('session-') && rows.filter(row => row.title === sessionId).length > 1) return;
     const sessionTitle = await this.readActiveSessionTitle(frame, sessionId);
 
     if (await this.hasTransferNotice(frame, sessionId)) {
@@ -1608,6 +1567,26 @@ export class QiyuWorkbenchRpa {
 
     // 读取当前会话的访客消息（含文本和图片截图）与真实客服消息（自动过滤七鱼系统提示）
     const visitorMsgs = await this.readVisitorMessages(frame);
+    // 归档后的旧气泡不能重新触发推理。先取归档时的末条消息，再同步新气泡。
+    const archived = this.deps.runtime.getSessionDetail(sessionId);
+    if (archived?.status === 'resolved') {
+      this.decisions.cancel(sessionId);
+      this.debounce.clear(sessionId);
+      this.pendingDraftMeta.delete(sessionId);
+      const previousVisitor = archived.messages.filter(m => m.role === 'visitor').at(-1);
+      const latest = visitorMsgs.at(-1);
+      if (!latest || await this.readActiveSessionId(page, frame) !== sessionId) return;
+      const current = visitorTurn(visitorMsgs).fingerprint;
+      const baseline = this.lastVisitorFingerprint.get(sessionId);
+      const newTurn = previousVisitor?.messageId && latest.messageId
+        ? !archived.messages.some(m => m.role === 'visitor' && m.messageId === latest.messageId)
+        : !!baseline && baseline !== current;
+      if (!newTurn || !await this.isLastMessageFromVisitor(frame)) {
+        this.lastVisitorFingerprint.set(sessionId, current);
+        return false;
+      }
+      this.deps.runtime.upsertSession(sessionId, { status: 'ai' });
+    }
     // 会话记录按页面气泡顺序同步；AI 合并的本轮文本和借用的上一轮截图只用于推理。
     const synced = await this.syncSessionTimelineFromDom(frame, sessionId, sessionTitle);
     if (synced === 'switched' || visitorMsgs.length === 0) return;
@@ -1632,7 +1611,7 @@ export class QiyuWorkbenchRpa {
       !this.hadNoActiveChat &&
       this.attachedChatAt > 0 &&
       Date.now() - this.attachedChatAt < 15_000;
-    if (lastFp === undefined && !switchedFromUnread && isStartupHistoricalSession) {
+    if (lastFp === undefined && !previousDecision && !switchedFromUnread && isStartupHistoricalSession) {
       const lastIsVisitorAtStartup = await this.isLastMessageFromVisitor(frame);
       if (!lastIsVisitorAtStartup) {
         this.lastVisitorFingerprint.set(sessionId, fingerprint);
@@ -1826,7 +1805,15 @@ export class QiyuWorkbenchRpa {
     if (work && (work.state === 'running' || work.state === 'queued')) return false;
     if (work?.state === 'failed' && !this.decisions.needsVisit(sessionId)) return false;
     const effectiveDebounceMs = computeEffectiveDebounceMs(this.deps.config.session.debounceMs, turn);
-    if (!work && !this.debounce.ready(sessionId, fingerprint, effectiveDebounceMs)) {
+    const row = openedRow ?? rows.find(r=>r.sessionId===sessionId || (!r.sessionId && r.isActive));
+    const preview = row && this.previewTimes.get(row.key);
+    const now = Date.now();
+    const matches = row?.hasUnread && preview && !turn.imageUrls.length && turn.text.length>=4
+      && !turn.text.includes('\n') && preview.snapshot.includes(turn.text.trim());
+    const seen = matches ? preview.since : now;
+    if (!work) this.deps.runtime.responses?.track(sessionId,'merging',row?.hasUnread && preview ? preview.since : now);
+    // 预览只用于折抵合并等待；所有推理输入和发送判断都取自打开后的原始气泡。
+    if (!work && !this.debounce.ready(sessionId, fingerprint, effectiveDebounceMs, now, seen)) {
       // 保留已处理的指纹，合并完成前不把新消息记成已回复。
       this.lastVisitorFingerprint.set(sessionId, lastFp ?? '');
       const mergedPreviewText = groupMessage(turn.text).text || turn.text;
@@ -1870,8 +1857,8 @@ export class QiyuWorkbenchRpa {
     const pending = !mention.ping && sameSpeaker && !latestMsg.priorSolution?.reopened && Boolean(this.deps.store.getClarificationCount?.(sessionId)) &&
       !startsNewTask(history, cleanText) && !diagnosis?.pendingTopics?.length &&
       !evidence?.page && !evidence?.errorText;
-    const rawImageUrls = resolveTurnImages(turn, history.at(-2), pending);
-    const displayVisitorText =
+    const rawImageUrls = resolveTurnImages(turn, history.at(-2), pending && !cleanText.includes(VIDEO_MEDIA_PLACEHOLDER));
+    let displayVisitorText =
       cleanText && rawImageUrls.length > 0
         ? `${cleanText} [+${rawImageUrls.length}张截图]`
         : cleanText || `[发送了 ${rawImageUrls.length} 张截图]`;
@@ -1903,182 +1890,98 @@ export class QiyuWorkbenchRpa {
       return false;
     }
 
-    // 非文本媒体（纯语音/纯视频/纯文件）兜底承接：
-    // 若语音气泡抓到了音频链接且已开启云端 ASR，优先尝试语音转文字；失败或无音频流时 100% 无缝降级回原引导/转人工逻辑
-    const currentBubbles = visitorMsgs.filter((m) => m.afterStaff);
+    const currentBubbles = visitorMsgs.filter(m=>m.afterStaff);
     const turnBubbles = currentBubbles.length ? currentBubbles : [latestMsg];
     const latestSpeaker = turn.speaker;
-    let effectiveCleanText = cleanText;
-    const turnAudioUrls = Array.from(
-      new Set(turnBubbles.flatMap((b) => b.audioUrls ?? []).filter(Boolean)),
-    ).slice(0, 2);
-    if (
-      effectiveCleanText.includes(VOICE_MEDIA_PLACEHOLDER) &&
-      turnAudioUrls.length > 0 &&
-      this.deps.config.asr?.enabled
-    ) {
-      const transcripts = await this.transcribeTurnVoiceUrls(frame, turnAudioUrls, sessionId);
-      if (transcripts.length > 0) {
-        const asrSegment = `[客户语音转文字]: ${transcripts.join('；')}`;
-        const nonVoicePart = effectiveCleanText.replace(/\[客户发送了语音消息\]/g, '').trim();
-        effectiveCleanText = nonVoicePart ? `${nonVoicePart}\n${asrSegment}` : asrSegment;
-        this.deps.runtime.upsertSession(sessionId, {
-          title: sessionTitle,
-          lastVisitorText: effectiveCleanText,
-        });
-        this.deps.runtime.addLog(
-          'info',
-          `已通过云端 ASR 转写客户语音 (${transcripts.length}条)`,
-          sessionId,
-        );
-      }
-    }
-
-    // 若会话正处于前置收料状态（collectHandoffId），纯文件附件需透传给编排器以触发收齐秒转人工
-    const hasPendingCollectHandoff = sameSpeaker && Boolean(
-      (diagnosis as { collectHandoffId?: string } | undefined)?.collectHandoffId,
-    );
-    const recentUserTexts = history.filter((m) => m.role === 'user' && m.speaker===latestSpeaker).map((m) => m.content);
-    const mediaFallback =
-      hasPendingCollectHandoff && effectiveCleanText.includes(FILE_MEDIA_PLACEHOLDER)
-        ? null
-        : evaluateNonTextMediaFallback(effectiveCleanText, rawImageUrls.length, {
-            turnBubbles,
-            recentUserTexts,
-          });
-    if (mediaFallback) {
-      this.lastVisitorFingerprint.set(sessionId, fingerprint);
-      if (mediaFallback.action === 'handoff') {
-        this.deps.runtime.recordDecision('handoff', 0, mediaFallback.reason);
-        this.deps.runtime.setSessionAiStage(
-          sessionId,
-          sessionTitle,
-          'handoff',
-          `已触发转人工：${mediaFallback.reason}`,
-          true,
-        );
-        this.deps.runtime.appendSessionMessage(sessionId, sessionTitle, {
-          role: 'system',
-          text: `触发转人工：${mediaFallback.reason}`,
-        });
-        this.deps.runtime.setSessionTakeover(sessionId, true, mediaFallback.reason, mediaFallback.reason);
-        this.dispatchHandoffTicket({
-          sessionId,
-          visitorName: sessionTitle,
-          category: mediaFallback.category,
-          customerQuery: effectiveCleanText,
-          reason: mediaFallback.reason,
-          handoffSummary: mediaFallback.reason,
-        });
-        if (this.deps.config.rpa.sendHandoffMessage && mediaFallback.replyText) {
-          await this.sendHandoffNotice(frame,inputLocator,sessionId,mediaFallback.replyText,fingerprint);
-        }
-        await this.tryAutoTransfer(page,frame,sessionId,sessionTitle);
-        return true;
-      }
-
-      this.deps.runtime.recordDecision('clarify', 0);
-      const sentMediaReply = await this.fillAndOptionallySend(
-        frame,
-        inputLocator,
-        sessionId,
-        mediaFallback.replyText,
-        false,
-        false,
-        fingerprint,
-      );
-      if (sentMediaReply) {
-        this.recordAutoReplyTimestamp(sessionId);
-        this.deps.orchestrator.recordExchange(sessionId, effectiveCleanText, mediaFallback.replyText, undefined, false, undefined, {
-          clarification: true,
-          speaker: latestSpeaker,
-        });
-        this.deps.runtime.recordReply(
-          sessionId,
-          sessionTitle,
-          displayVisitorText,
-          mediaFallback.replyText,
-          'clarify',
-        );
-      } else if (this.deps.runtime.getMode() === 'dry_run') {
-        this.deps.runtime.recordPendingDraft(sessionId, sessionTitle, {
-          text: mediaFallback.replyText,
-          source: 'clarify',
-          visitorText: displayVisitorText,
-          rawVisitorText: effectiveCleanText,
-          createdAt: Date.now(),
-        });
-        this.pendingDraftMeta.set(sessionId, {
-          fingerprint,
-          carry: false,
-          rawImageUrls: [],
-          speaker: latestSpeaker,
-        });
-      }
-      return true;
-    }
-
-    // 客户连发超过 2 张图时取最新 2 张参与看图分析，不丢弃后续附带的文字问题
-    const visionImageUrls = rawImageUrls.length > 2 ? rawImageUrls.slice(-2) : rawImageUrls;
-    const needsVision = visionImageUrls.length > 0 && this.deps.config.vision.enabled;
+    const audioUrls = this.deps.config.asr?.enabled
+      ? [...new Set(turnBubbles.flatMap(b=>b.audioUrls ?? []))].slice(-2) : [];
+    const videoUrl = turnBubbles.flatMap(b=>b.videoUrls ?? []).at(-1);
+    const useVideo = !!videoUrl && (this.deps.config.vision.enabled || this.deps.config.asr?.enabled);
+    const visionImages = rawImageUrls.slice(useVideo ? -1 : -2);
+    const needsVision = this.deps.config.vision.enabled && (visionImages.length>0 || !!videoUrl);
+    const isMedia = needsVision || useVideo || audioUrls.length>0;
+    const collecting = sameSpeaker && !!diagnosis?.collectHandoffId && cleanText.includes(FILE_MEDIA_PLACEHOLDER);
     if (!work || work.state === 'failed') {
-      this.deps.runtime.setSessionAiStage(sessionId, sessionTitle, needsVision ? 'vision' : 'thinking',
-        needsVision
-          ? `正在分析 ${visionImageUrls.length}${rawImageUrls.length > 2 ? `/${rawImageUrls.length}` : ''} 张客户截图`
-          : '正在检索知识库并核验回复');
+      const tasks = [audioUrls.length && '语音转写', useVideo && '提取录屏画面和声音',
+        visionImages.length && needsVision && '截图识别'].filter(Boolean);
+      this.deps.runtime.setSessionAiStage(sessionId,sessionTitle,needsVision?'vision':'thinking',
+        tasks.length ? tasks.join('、') : '正在检索知识库并核验回复');
     }
-    this.pendingJobContext.set(sessionId, {
-      sessionTitle,
-      decisionKey,
-      fingerprint,
-      displayVisitorText,
-      effectiveCleanText,
-      latestSpeaker,
-      reopened: latestMsg.priorSolution?.reopened,
-      rawImageUrls,
-    });
-    const job = await this.decisions.prepare(sessionId, decisionKey, async () => {
-      const targetFrame = typeof frame.isDetached === 'function' && frame.isDetached() ? page.mainFrame() : frame;
-      const imageDataUrls = needsVision ? await this.fetchImagesAsDataUrls(targetFrame, visionImageUrls) : undefined;
-      return this.deps.orchestrator.decide({
-        sessionId,
-        uid: sessionId,
-        userText: effectiveCleanText,
-        speaker: latestSpeaker,
-        priorSolution: !turn.speaker && sameSpeaker ? latestMsg.priorSolution : undefined,
-        images: imageDataUrls,
-        expectedImages: visionImageUrls.length,
-        deferState: true,
+
+    // 抓取、转写、视频解码和推理都随同一个会话任务运行。巡检切回时复用结果。
+    const job = await this.decisions.prepare(sessionId,decisionKey,async()=>{
+      const owner = this.decisions.get(sessionId);
+      const valid = () => !!owner && owner.state==='running' && this.decisions.get(sessionId)===owner
+        && this.canApplyDecision(sessionId,decisionKey,fingerprint);
+      if (!valid()) return {action:'silent',reason:'会话状态已变化'};
+      const target = typeof frame.isDetached==='function' && frame.isDetached() ? page.mainFrame() : frame;
+      const [voice, images, clip] = await Promise.all([
+        audioUrls.length ? this.transcribeTurnVoiceUrls(target,audioUrls,sessionId,turnBubbles,valid) : [],
+        needsVision && visionImages.length ? this.fetchImagesAsDataUrls(target,visionImages) : [],
+        useVideo && videoUrl ? this.analyzeClip(target,videoUrl,needsVision?2-visionImages.length:0,valid) : undefined,
+      ]);
+      if (!valid()) return {action:'silent',reason:'媒体处理期间会话状态发生变化'};
+      let text = cleanText;
+      if (voice.length > 0) {
+        const original = text.replaceAll(VOICE_MEDIA_PLACEHOLDER,'').trim();
+        const partial=voice.length < turnBubbles.filter(b=>b.text.includes(VOICE_MEDIA_PLACEHOLDER)).length;
+        text = [original,'[客户语音转文字]: '+voice.join('；'),partial?'[部分语音未转写]':''].filter(Boolean).join('\n');
+      }
+      const frames = clip?.frames ?? [];
+      if (frames.length || clip?.speech) {
+        text = text.replaceAll(VIDEO_MEDIA_PLACEHOLDER,'').trim();
+        if (clip?.speech) text += (text?'\n':'')+'[录屏语音'+(clip.partial?'前60秒':'')+'转文字]: '+clip.speech;
+        if (frames.length) text += (text?'\n':'')+'[客户录屏抽帧，'+
+          (images.length?'最后一张为录屏画面':'按时间顺序')+'，只依据可见内容判断]';
+      }
+      const fallback = collecting ? null : evaluateNonTextMediaFallback(text,rawImageUrls.length+frames.length,{
+        turnBubbles,
+        recentUserTexts:history.filter(m=>m.role==='user' && m.speaker===latestSpeaker).map(m=>m.content),
       });
-    });
+      if (fallback?.action==='handoff') return {
+        action:'handoff',hits:[],replyText:fallback.replyText,reason:fallback.reason,handoffSummary:fallback.reason,
+        handoffTicket:{category:fallback.category,customerQuery:text,reason:fallback.reason},
+      };
+      if (fallback) return {action:'reply',source:'clarify',replyText:fallback.replyText,hits:[]};
+      const result=await this.deps.orchestrator.decide({
+        sessionId,uid:sessionId,userText:text,speaker:latestSpeaker,
+        priorSolution:!turn.speaker && sameSpeaker ? latestMsg.priorSolution : undefined,
+        images:needsVision ? [...images,...frames] : undefined,
+        expectedImages:visionImages.length+frames.length,
+        deferState:true,
+      });
+      return {...result,mediaText:text};
+    }, isMedia, rows.length>1 ? 22 : 120);
     if (!job?.result) {
       if (job?.state === 'failed') {
         job.failureShown = true;
-        if (!job.retryAt) this.pendingJobContext.delete(sessionId);
         // 重试耗尽后清理过期的旧草稿，避免旧草稿残留且点击发送一直报过期
         const staleMeta = this.pendingDraftMeta.get(sessionId);
         if (!job.retryAt && staleMeta && staleMeta.fingerprint !== fingerprint) {
           this.pendingDraftMeta.delete(sessionId);
           this.deps.runtime.clearPendingDraft(sessionId);
         }
-        this.deps.runtime.setSessionAiStage(sessionId, sessionTitle, 'error',
+        this.deps.runtime.setSessionAiStage(sessionId, sessionTitle, job.retryAt ? 'thinking' : 'error',
           job.retryAt ? '模型请求失败，等待重试' : '模型重试失败，请人工核对消息');
+        if (job.retryAt) this.deps.runtime.responses?.transition(sessionId,'retrying');
       }
       return false;
     }
     const decision = job.result;
+    const effectiveCleanText = decision.mediaText ?? cleanText;
     this.decisions.cancel(sessionId);
-    this.pendingJobContext.delete(sessionId);
 
     const hasUniqueUrlId = /^session-\d+$/.test(sessionId);
     const latestTurnAfterDecide = visitorTurn(await this.readVisitorMessages(frame));
-    const stillCurrent = this.deps.runtime.getMode() !== 'paused'
-      && decisionKey === this.deps.runtime.getMode() + ':' + fingerprint
-      && !this.deps.store.isHumanTakeover(sessionId)
-      && await this.readActiveSessionId(page, frame) === sessionId
+    const stillCurrent = await this.readActiveSessionId(page, frame) === sessionId
       && (hasUniqueUrlId || await this.readActiveSessionTitle(frame, sessionId) === sessionTitle)
       && await this.isLastMessageFromVisitor(frame)
       && latestTurnAfterDecide.fingerprint === fingerprint;
+    // DOM 读取期间可能已被客服归档、接管或暂停。最后一次异步操作后再核对。
+    if (!this.canApplyDecision(sessionId, decisionKey, fingerprint)) {
+      this.deps.runtime.responses?.cancel(sessionId);
+      return false;
+    }
     if (!stillCurrent) {
       this.lastVisitorFingerprint.set(sessionId, lastFp ?? '');
       const hasAppendedMsg = latestTurnAfterDecide.fingerprint !== fingerprint && Boolean(latestTurnAfterDecide.fingerprint);
@@ -2100,6 +2003,10 @@ export class QiyuWorkbenchRpa {
       return true;
     }
 
+    if (effectiveCleanText !== cleanText) {
+      displayVisitorText = effectiveCleanText + (rawImageUrls.length ? ' [+'+rawImageUrls.length+'张截图]' : '');
+      this.deps.runtime.upsertSession(sessionId,{lastVisitorText:displayVisitorText});
+    }
     this.lastVisitorFingerprint.set(sessionId, fingerprint);
     const extDecision = decision as typeof decision & {
       silentHandoff?: boolean;
@@ -2225,6 +2132,7 @@ export class QiyuWorkbenchRpa {
     let sent = false;
     let draftWarning: string | undefined;
     const draftMode = this.deps.runtime.getMode() === 'dry_run';
+    this.deps.runtime.responses?.transition(sessionId,'delivering');
     try {
       sent = await this.fillAndOptionallySend(frame, inputLocator, sessionId, decision.replyText,
         false, false, fingerprint, undefined, () => {submitted = true;});
@@ -2241,6 +2149,14 @@ export class QiyuWorkbenchRpa {
     }
     if(!sent){
       if (!submitted && draftMode && this.deps.runtime.getMode() === 'dry_run') {
+        // 填写输入框也要等待浏览器，期间客户可能追加图片或客服已经接管。
+        if (await this.readActiveSessionId(page, frame) !== sessionId
+          || !await this.isLastMessageFromVisitor(frame)
+          || visitorTurn(await this.readVisitorMessages(frame)).fingerprint !== fingerprint
+          || !this.canApplyDecision(sessionId, decisionKey, fingerprint)) {
+          this.deps.runtime.responses?.cancel(sessionId);
+          return false;
+        }
         this.deps.runtime.recordPendingDraft(sessionId, sessionTitle, {
           text: decision.replyText,
           sendError: draftWarning,
@@ -2266,6 +2182,8 @@ export class QiyuWorkbenchRpa {
         });
       } else if (submitted) {
         this.deps.runtime.setSessionAiStage(sessionId, sessionTitle, 'error', '七鱼未确认发送结果，请人工核对，未自动重发');
+      } else {
+        this.deps.runtime.responses?.cancel(sessionId);
       }
       return true;
     }
@@ -2346,9 +2264,11 @@ export class QiyuWorkbenchRpa {
       throw new Error('客户消息或草稿已变化，已取消旧回复');
     }
     if (
+      (await this.readActiveSessionId(frame.page(), frame)) !== sessionId ||
       (!forceSend && this.deps.runtime.getMode() !== 'auto') ||
       (!handoff && this.deps.store.isHumanTakeover(sessionId)) ||
-      (await this.readActiveSessionId(frame.page(), frame)) !== sessionId
+      (!forceSend && !handoff && (this.deps.store.isSessionMuted?.(sessionId) ||
+        this.deps.runtime.getSessionDetail(sessionId)?.status !== 'ai'))
     ) {
       throw new Error('发送前会话或模式改变，已取消发送');
     }
@@ -2370,7 +2290,7 @@ export class QiyuWorkbenchRpa {
     }
     // 单击发送后检查当前会话的新消息气泡。未确认时不自动重发。
     for(let i=0;i<(forceSend?40:15);i++){
-      await frame.waitForTimeout(150);
+      await frame.waitForTimeout(!forceSend && i===0 ? 35 : 150);
       if(await this.readActiveSessionId(frame.page(),frame)!==sessionId)break;
       const after=await this.readMessageTexts(frame,this.selectors.staffMessages);
       if(!after.length||normalizeForCompare(after.at(-1)!)!==expected)continue;
@@ -3715,17 +3635,27 @@ export class QiyuWorkbenchRpa {
     try {
       const result = await readQiyuSidebar(sidebar, row.key).catch(() => null);
       if (!result?.clicked) return;
-      for (let i = 0; i < 12; i++) {
-        await page.waitForTimeout(160);
+      for (let i = 0; i < 20; i++) {
+        await page.waitForTimeout(i < 4 ? 35 : 120);
         if (isQiyuLoginUrl(page.url())) return;
         const active = await this.readActiveSessionId(page, chat);
         if (active === 'active-session' || (expectedId ? active !== expectedId :
           active === before && !row.isActive && active !== row.title)) continue;
         if (active !== before && await tail.evaluate(old => !!old && old.el.isConnected
           && old.el.getClientRects().length > 0 && old.el.innerHTML === old.html).catch(() => false)) continue;
-        if (active !== before && !chat.isDetached() && i < 10 &&
+        if (active !== before && !chat.isDetached() && i < 18 &&
             !await chat.locator('.msg-left,.msg-right').count()) continue;
-        await page.waitForTimeout(300);
+        // 旧气泡已消失且新消息列表连续两次读数稳定才进入处理，慢页面继续等待。
+        const stable = await chat.evaluate(async () => {
+          const nodes = document.querySelectorAll('.msg-left,.msg-right');
+          const last = nodes[nodes.length-1];
+          if (!last) return false;
+          const text = last.textContent;
+          await new Promise(resolve=>setTimeout(resolve,55));
+          const after = document.querySelectorAll('.msg-left,.msg-right');
+          return after.length===nodes.length && after[after.length-1]===last && last.textContent===text;
+        }).catch(()=>false);
+        if (!stable && i < 18) continue;
         if (await this.readActiveSessionId(page, chat) === active) return active;
       }
     } finally {
@@ -3968,20 +3898,36 @@ export class QiyuWorkbenchRpa {
     const scan = initial ?? await this.scanSidebar(page, frame);
     const {rows, activeHeaderCount} = scan;
     if (!initial) this.deps.runtime.reconcileActiveQiyuSessions(activeHeaderCount, rows.map(row => row.title));
-    if (activeHeaderCount === rows.length) {
+    // 仅在列表读全时按缺席清理。无编号行变更预览时保留同名任务，待打开核对。
+    const complete = activeHeaderCount === rows.length;
+    const liveIds = new Set(rows.map(row => row.sessionId).filter(Boolean));
+    const anonymousTitles = new Set(rows.filter(row => !row.sessionId).map(row => row.title));
+    for (const id of this.decisions.ids()) {
+      const session = this.deps.runtime.getSessionDetail(id);
+      if (session?.status !== 'ai' || this.deps.store.isHumanTakeover(id) || this.deps.store.isSessionMuted?.(id)
+        || (complete && !liveIds.has(id) && !anonymousTitles.has(session.title))) {
+        this.decisions.cancel(id);
+        this.deps.runtime.responses?.cancel(id);
+        this.debounce.clear(id);
+      }
+    }
+    if (complete) {
       const live = new Set(rows.map(row => row.key));
-      for (const [key, previous] of this.sidebarRowSnapshots) {
+      for (const key of this.sidebarRowSnapshots.keys()) {
         if (live.has(key)) continue;
-        if (/^session-\d+$/.test(key)) this.decisions.cancel(previous.sessionId);
         this.sidebarRowSnapshots.delete(key);
       }
       for (const key of this.sidebarAttempts.keys()) if (!live.has(key)) this.sidebarAttempts.delete(key);
     }
-    if (!rows.length) return false;
+    if (!rows.length) {
+      this.deps.runtime.responses?.observeRows(new Map(),[]);
+      return false;
+    }
 
-    const sessions = this.deps.runtime.getSnapshot().sessions;
     const activeId = noActiveChat ? '' : await this.readActiveSessionId(page, frame);
-    const activeTitle = sessions.find(s => s.sessionId === activeId)?.title;
+    const activeTitle = this.deps.runtime.getSessionDetail(activeId)?.title;
+    const titleCounts = new Map<string, number>();
+    for (const row of rows) titleCounts.set(row.title, (titleCounts.get(row.title) ?? 0) + 1);
     const selected = rows.filter(row => row.isActive && !row.sessionId);
     const named = rows.filter(row => !row.sessionId && row.title === activeTitle);
     const current = !activeId ? undefined : rows.find(row => row.sessionId === activeId)
@@ -3989,13 +3935,17 @@ export class QiyuWorkbenchRpa {
       ?? (named.length === 1 ? named[0] : undefined)
       ?? rows.find(row => !row.sessionId && this.sidebarRowSnapshots.get(row.key)?.sessionId === activeId);
     const now = Date.now();
-    const inFlightJobs = this.decisions.activeCount(now);
-    const saturated = inFlightJobs >= 8;
+    const overdue = new Set(this.decisions.readyOverdueIds(8_000, now));
+    const inFlightJobs = this.decisions.activeCount();
+    const saturated = inFlightJobs >= this.decisions.concurrency * 2;
     const pending = [];
+    const unread = new Map<string,number>();
+    const unidentified: number[] = [];
     for (const row of rows) {
       if (row === current) {
         if (inspected) {
           this.sidebarRowSnapshots.set(row.key, {snapshot:row.snapshot, checkedAt:now, sessionId:activeId});
+          this.previewTimes.delete(row.key);
         } else {
           this.sidebarRowSnapshots.delete(row.key);
           this.sidebarAttempts.set(row.key, now);
@@ -4003,19 +3953,18 @@ export class QiyuWorkbenchRpa {
         continue;
       }
       const prev = this.sidebarRowSnapshots.get(row.key);
-      // 仅对活跃 AI 会话做唯一标题回填，绝不把历史/演练态遗留的同名 human 会话 ID 强绑到尚未点击的新进线会话行上
-      const uniqueAiMatches = !row.sessionId && !prev?.sessionId
-        ? sessions.filter((s) => s.title === row.title && s.status === 'ai')
-        : [];
-      const confirmedId = row.sessionId || prev?.sessionId;
-      const id = confirmedId || (uniqueAiMatches.length === 1 ? uniqueAiMatches[0].sessionId : undefined);
-      if (
-        confirmedId &&
-        sessions.some((s) => s.sessionId === confirmedId && s.status === 'human' && !this.transferredSessionIds.has(s.sessionId))
-      ) {
+      // 只使用侧栏编号和实际打开后核对过的编号，避免每次切换生成整份控制台快照。
+      const id = row.sessionId || prev?.sessionId;
+      const session = id ? this.deps.runtime.getSessionDetail(id) : undefined;
+      if (id && session?.status === 'human' && !this.transferredSessionIds.has(id)) {
         continue;
       }
       if (id && this.deps.store.isSessionMuted?.(id)) continue;
+      const preview = this.previewTimes.get(row.key);
+      if (row.hasUnread && preview) {
+        if (id) unread.set(id,preview.since);
+        else unidentified.push(preview.since);
+      }
       const attempt = this.sidebarAttempts.get(row.key) ?? 0;
       if (attempt && now - attempt < 3000) continue;
       const changed = !prev || prev.snapshot !== row.snapshot;
@@ -4023,15 +3972,19 @@ export class QiyuWorkbenchRpa {
       const dueDebounce = Boolean(
         id &&
           !readyDecision &&
-          sessions.some((s) => s.sessionId === id && s.aiStage === 'debouncing') &&
+          session?.aiStage === 'debouncing' &&
           this.debounce.isDue(id, this.deps.config.session.debounceMs, now),
       );
       const due = readyDecision || dueDebounce;
-      // 优先级：已完成推理待落盘/发送(5) > 防抖已到期发起推理(4) > 新进/未读变化会话(3) > 背压下排队(2/1) > 周期巡检(0)
+      if (!changed && !due && id && this.decisions.get(id) && now-prev.checkedAt < 15000) continue;
+      const waitingSince = this.previewTimes.get(row.key)?.since ?? prev?.checkedAt ?? now;
+      const aged = (changed || dueDebounce) && now - waitingSince >= 8000;
+      // 优先级：等待复核超过 8 秒(6) > 已完成推理待落盘/发送(5) > 防抖已到期发起推理(4) > 新进/未读变化会话(3) > 背压下排队(2/1) > 周期巡检(0)
       // 彻底解决演练模式多会话下一直开新会话导致已算完草稿和到期防抖会话被无限饿死的问题
       if (noActiveChat || changed || due || now - prev.checkedAt >= (row.hasUnread ? 8000 : 30000)) {
         const priority = readyDecision
-          ? 5
+          ? (id && overdue.has(id) ? 6 : 5)
+          : aged ? 5
           : dueDebounce && !saturated
             ? 4
             : (!prev || (changed && row.hasUnread)) && !saturated
@@ -4045,20 +3998,28 @@ export class QiyuWorkbenchRpa {
           row,
           attempt,
           priority,
-          checkedAt: prev?.checkedAt ?? 0,
+          checkedAt: waitingSince,
         });
       }
     }
-    pending.sort((a,b) => Number(!!a.attempt) - Number(!!b.attempt)
-      || b.priority - a.priority || a.checkedAt - b.checkedAt
+    this.deps.runtime.responses?.observeRows(unread,unidentified);
+    pending.sort((a,b) => b.priority - a.priority
+      || Number(!!a.attempt) - Number(!!b.attempt) || a.checkedAt - b.checkedAt
       || Number(b.row.hasUnread) - Number(a.row.hasUnread) || a.attempt - b.attempt);
     const target = pending[0]?.row;
-    this.hasBacklog = pending.length > 1;
+    this.hasBacklog = pending.length > 1 || !!target && !!this.decisions.activeCount();
     if (!target || this.waitingForDraft) return false;
     this.sidebarAttempts.set(target.key, now);
     const opened = await this.openSidebarRow(page, scan.frame, frame, target, target.sessionId);
     if (!opened) return false;
+    // 名称重复时，必须等聊天页给出真实编号，不能用昵称共享消息和草稿。
+    if (!target.sessionId && (titleCounts.get(target.title) ?? 0) > 1 && opened === target.title) return false;
     this.sidebarAttempts.delete(target.key);
+    if (!target.sessionId) {
+      const since = this.previewTimes.get(target.key)?.since;
+      const index = since === undefined ? -1 : unidentified.indexOf(since);
+      if (index>=0) unidentified.splice(index,1);
+    }
     this.deps.runtime.addLog('info', '已切换会话核对最新消息', opened);
     return {row:target, opened};
   }
@@ -4142,11 +4103,12 @@ export class QiyuWorkbenchRpa {
             const imgs = Array.from(bubble.querySelectorAll('img'))
               .filter((img) => {
                 // 仅在气泡/消息节点内部向上检查容器类名，避免误命中外层页面布局容器（如 channel/header）
-                const ignoredRe = /(?:avatar|head|portrait|emoji|face|icon|badge|logo|wecom|wxwork|msg-footer|msg-time|msg-name)/i;
+                const ignoredRe = /(?:avatar|head|portrait|emoji|face|icon|badge|logo|wecom|wxwork|msg-footer|msg-time|msg-name|video|screen-record)/i;
                 for (let cur: Element | null = img; cur && cur !== bubble; cur = cur.parentElement) {
                   const c = typeof cur.className === 'string' ? cur.className : '';
                   if (c && ignoredRe.test(c)) return false;
                 }
+                if (img.closest('video,[class*="video" i],[class*="screen-record" i]')) return false;
                 const src = (img.src || img.currentSrc || '').trim();
                 if (!src || /^data:image\/svg|\.(?:svg|ico)(?:$|[?#])|\/(?:emoji|face|icons?|avatar|badge)\//i.test(src)) {
                   return false;
@@ -4160,10 +4122,10 @@ export class QiyuWorkbenchRpa {
               .map((img) => img.src || img.currentSrc)
               .filter(Boolean);
             const mediaTags: string[] = [];
-            if (bubble.querySelector('video, [class*="video" i], [class*="screen-record" i], a[href$=".mp4" i], a[href$=".mov" i], a[href$=".webm" i]')) {
+            if (bubble.querySelector('video, [data-video-url], [data-video-src], [class*="video" i], [class*="screen-record" i], a[href$=".mp4" i], a[href$=".mov" i], a[href$=".webm" i]')) {
               mediaTags.push('[客户发送了视频/录屏]');
             }
-            if (bubble.querySelector('audio, [class*="voice" i], [class*="audio" i]')) {
+            if (bubble.querySelector('audio, [data-audio-url], [data-voice-url], [class*="voice" i], [class*="audio" i]')) {
               mediaTags.push('[客户发送了语音消息]');
             }
             if (bubble.querySelector('[class*="file-msg" i], [class*="msg-file" i], [class*="file-card" i], [class*="file-box" i], [class*="file-item" i], [class*="attachment" i], a[download], a[href$=".pdf" i], a[href$=".doc" i], a[href$=".docx" i], a[href$=".xls" i], a[href$=".xlsx" i], a[href$=".csv" i], a[href$=".zip" i], a[href$=".rar" i], a[href$=".txt" i], a[href$=".ppt" i], a[href$=".pptx" i]')) {
@@ -4361,6 +4323,7 @@ export class QiyuWorkbenchRpa {
             const imgRoot = bubbleEl ?? el;
             const imgs = Array.from(imgRoot.querySelectorAll('img'))
               .filter((img) => {
+                if (img.closest('video,[class*="video" i],[class*="screen-record" i]')) return false;
                 const ignoredRe = /(?:avatar|head|portrait|emoji|face|icon|badge|logo|wecom|wxwork|msg-footer|msg-time|msg-name)/i;
                 for (let cur: Element | null = img; cur && cur !== imgRoot; cur = cur.parentElement) {
                   const c = typeof cur.className === 'string' ? cur.className : '';
@@ -4419,12 +4382,27 @@ export class QiyuWorkbenchRpa {
               break;
             }
             const mediaTags: string[] = [];
-            const hasVideo =
+            const videoUrls = new Set<string>();
+            const candidates = [imgRoot, ...imgRoot.querySelectorAll('video,video source,[data-video-url],[data-video-src],[class*="video" i],[class*="screen-record" i],a[href]')];
+            for (const element of candidates) {
+              const link=element.getAttribute('href');
+              const embedded=element.matches('video,video source,[class*="video" i],[class*="screen-record" i]');
+              const raw=element.getAttribute('data-video-url') || element.getAttribute('data-video-src')
+                || (embedded && (element.getAttribute('data-url') || element.getAttribute('data-src') || element.getAttribute('src')))
+                || (element instanceof HTMLVideoElement && element.currentSrc)
+                || (link && /\.(?:mp4|mov|webm|m4v|avi)(?:$|[?#])/i.test(link) && link);
+              if (!raw) continue;
+              try {
+                const url=new URL(raw,document.baseURI);
+                if (/^(?:https:\/\/|blob:|data:video\/)/i.test(url.href)) videoUrls.add(url.href);
+              } catch { /* 未挂载的媒体流保留占位符 */ }
+            }
+            const hasVideo = videoUrls.size>0 ||
               imgRoot.matches('video, [class*="video" i], [class*="screen-record" i]') ||
               Boolean(
                 imgRoot.querySelector('video, [class*="video" i], [class*="screen-record" i], a[href$=".mp4" i], a[href$=".mov" i], a[href$=".webm" i]'),
               );
-            const hasVoice =
+            const hasVoice = imgRoot.matches('[data-audio-url],[data-voice-url]') || !!imgRoot.querySelector('[data-audio-url],[data-voice-url]') ||
               imgRoot.matches('audio, [class*="voice" i], [class*="audio" i]') ||
               Boolean(
                 imgRoot.querySelector('audio, [class*="voice" i], [class*="audio" i]'),
@@ -4435,19 +4413,19 @@ export class QiyuWorkbenchRpa {
                 imgRoot instanceof HTMLAudioElement ? imgRoot.currentSrc || imgRoot.getAttribute('src') : undefined,
                 imgRoot.getAttribute('data-audio-url'),
                 imgRoot.getAttribute('data-voice-url'),
-                imgRoot.getAttribute('data-url'),
+                imgRoot.matches('[class*="voice" i],[class*="audio" i]') ? imgRoot.getAttribute('data-url') : null,
               ];
               for (const audioEl of Array.from(imgRoot.querySelectorAll('audio'))) {
                 rawAudioUrls.push((audioEl as HTMLAudioElement).currentSrc || audioEl.getAttribute('src'));
               }
-              for (const srcEl of Array.from(imgRoot.querySelectorAll('source[src]'))) {
+              for (const srcEl of Array.from(imgRoot.querySelectorAll('audio source[src]'))) {
                 rawAudioUrls.push(srcEl.getAttribute('src'));
               }
               for (const dataEl of Array.from(imgRoot.querySelectorAll('[data-audio-url], [data-voice-url], [data-url], [data-src]'))) {
                 rawAudioUrls.push(
                   dataEl.getAttribute('data-audio-url'),
                   dataEl.getAttribute('data-voice-url'),
-                  dataEl.getAttribute('data-url'),
+                  dataEl.matches('[class*="audio" i],[class*="voice" i]') ? dataEl.getAttribute('data-url') : null,
                 );
                 const ds = dataEl.getAttribute('data-src');
                 if (ds && /\.(?:mp3|wav|ogg|m4a|amr|webm|aac|silk)(?:$|[?#])|audio|voice/i.test(ds)) {
@@ -4470,7 +4448,11 @@ export class QiyuWorkbenchRpa {
             if (hasVideo) mediaTags.push('[客户发送了视频/录屏]');
             if (hasVoice) mediaTags.push('[客户发送了语音消息]');
             if (hasFile) mediaTags.push('[客户发送了文件]');
-            const text = [rawText, ...mediaTags.filter((tag) => !rawText.includes(tag))].filter(Boolean).join('\n');
+            // 媒体控件显示的时长、播放按钮和附件地址不属于客户输入。
+            const caption = hasVideo || hasVoice
+              ? rawText.split('\n').filter(part=>! /^(?:播放|点击播放|播放语音|\d{1,3}[:：]\d{2}|\d{1,3}\s*(?:秒|s|["″’])|https?:\/\/\S+\.(?:mp4|mov|webm|amr|mp3)(?:[?#]\S*)?)$/i.test(part.trim())).join('\n').trim()
+              : rawText;
+            const text = [caption, ...mediaTags.filter(tag=>!caption.includes(tag))].filter(Boolean).join('\n');
             const afterStaff = !anchor || Boolean(anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
             const item = el.closest<HTMLElement>(selector)?.dataset;
             const messageId = item?.msgId || item?.messageId || item?.msgid;
@@ -4478,6 +4460,7 @@ export class QiyuWorkbenchRpa {
               text,
               imageUrls: imgs,
               ...(audioUrls.length > 0 ? { audioUrls } : {}),
+              ...(videoUrls.size ? {videoUrls:[...videoUrls]} : {}),
               ...(speaker ? { speaker } : {}),
               afterStaff,
               messageId,
@@ -4515,6 +4498,7 @@ export class QiyuWorkbenchRpa {
   ): Promise<{ buffer: Buffer; mimeType?: string } | null> {
     try {
       if (url.startsWith('data:audio/')) {
+        if (url.length>AUDIO_FETCH_MAX_BYTES*4/3+128) return null;
         const match = /^data:(audio\/[a-z0-9.+-]+);base64,(.+)$/i.exec(url);
         if (!match) return null;
         const buf = Buffer.from(match[2], 'base64');
@@ -4560,13 +4544,15 @@ export class QiyuWorkbenchRpa {
         const reqCtx = frame.page?.()?.context?.()?.request;
         if (!reqCtx) return null;
         const resp = await reqCtx.get(url, { timeout: AUDIO_FETCH_TIMEOUT_MS });
-        if (!resp.ok()) return null;
-        const lenHeader = Number(resp.headers()['content-length'] || '0');
-        if (Number.isFinite(lenHeader) && lenHeader > AUDIO_FETCH_MAX_BYTES) return null;
-        const buf = await resp.body();
-        if (buf.byteLength === 0 || buf.byteLength > AUDIO_FETCH_MAX_BYTES) return null;
-        const mimeType = (resp.headers()['content-type'] || '').split(';')[0].trim().toLowerCase() || undefined;
-        return { buffer: buf, mimeType };
+        try {
+          if (!resp.ok()) return null;
+          const lenHeader = Number(resp.headers()['content-length'] || '0');
+          if (Number.isFinite(lenHeader) && lenHeader > AUDIO_FETCH_MAX_BYTES) return null;
+          const buf = await resp.body();
+          if (buf.byteLength === 0 || buf.byteLength > AUDIO_FETCH_MAX_BYTES) return null;
+          const mimeType = (resp.headers()['content-type'] || '').split(';')[0].trim().toLowerCase() || undefined;
+          return { buffer: buf, mimeType };
+        } finally { await resp.dispose?.(); }
       }
       return null;
     } catch {
@@ -4574,35 +4560,47 @@ export class QiyuWorkbenchRpa {
     }
   }
 
-  private async transcribeTurnVoiceUrls(
-    frame: Frame,
-    audioUrls: string[],
-    sessionId: string,
-  ): Promise<string[]> {
-    const asrCfg = this.deps.config.asr;
-    if (!asrCfg?.enabled) return [];
-    const transcripts: string[] = [];
-    for (const audioUrl of audioUrls) {
-      try {
-        const fetched = await this.fetchAudioBuffer(frame, audioUrl);
-        if (!fetched || fetched.buffer.byteLength === 0) continue;
-        const text = await this.transcribeAudio({
-          audioBuffer: fetched.buffer,
-          mimeType: fetched.mimeType,
-          config: asrCfg,
-        });
-        if (text?.trim()) {
-          transcripts.push(text.trim());
-        }
-      } catch (err) {
-        this.deps.runtime?.addLog(
-          'warn',
-          `语音音频抓取或 ASR 转写异常，已自动降级为兜底引导: ${err instanceof Error ? err.message : String(err)}`,
-          sessionId,
-        );
-      }
+  private async analyzeClip(frame:Frame,url:string,count:number,valid:()=>boolean) {
+    try {
+      const bytes=await readVideo(frame,url);
+      if (!bytes || !valid()) return;
+      const clip=await this.video.extract(bytes,count,!!this.deps.config.asr?.enabled,valid);
+      const speech=clip.audio && valid() ? await this.transcribeAudio({
+        audioBuffer:clip.audio,mimeType:'audio/wav',config:this.deps.config.asr,
+      }).catch(()=>null) : null;
+      if (!clip.frames.length && !speech) this.deps.runtime.addLog('warn','录屏未提取到可用画面或声音，将使用其他消息');
+      return {frames:clip.frames,partial:clip.partial,speech};
+    } catch {
+      this.deps.runtime.addLog('warn','录屏读取失败，将使用本轮文字和截图或引导补充');
+      return;
     }
-    return transcripts;
+  }
+
+  private async transcribeTurnVoiceUrls(frame:Frame,audioUrls:string[],sessionId:string,bubbles:VisitorBubble[],valid:()=>boolean) {
+    const results = await Promise.all(audioUrls.map(async audioUrl=>{
+      try {
+        const bubble=bubbles.find(b=>b.audioUrls?.includes(audioUrl));
+        const key=createHash('sha256').update(JSON.stringify([
+          sessionId,bubble?.speaker,bubble?.messageId,imageIdentity(audioUrl),
+        ])).digest('hex');
+        const cached=this.speech.get(key);
+        if (cached) return await cached;
+        const fetched = await this.fetchAudioBuffer(frame,audioUrl);
+        if (!fetched?.buffer.length || !valid()) return;
+        const task=this.transcribeAudio({audioBuffer:fetched.buffer,mimeType:fetched.mimeType,config:this.deps.config.asr})
+          .then(text=>text?.trim() || undefined);
+        if (this.speech.size>=64) this.speech.delete(this.speech.keys().next().value!);
+        this.speech.set(key,task);
+        const expire=()=>{if(this.speech.get(key)===task)this.speech.delete(key);};
+        setTimeout(expire,45000).unref();
+        const result=await task.catch(()=>undefined);
+        if(!result)expire();
+        return result;
+      } catch {
+        this.deps.runtime.addLog('warn','语音读取或转写失败，将使用其他消息',sessionId);
+      }
+    }));
+    return results.filter((s):s is string=>!!s);
   }
 
   /**
@@ -4613,31 +4611,33 @@ export class QiyuWorkbenchRpa {
    *    - 彻底解决 WebP/GIF 企微表情包报 `400 invalid image input`
    */
   private async fetchImagesAsDataUrls(frame: Frame, urls: string[]): Promise<string[]> {
-    const results: string[] = [];
-    const reqCtx = frame.page().context().request;
-
-    for (const url of urls) {
+    const results = await Promise.all(urls.map(async url=>{
       try {
         let rawDataUrl = url;
-        if (!url.startsWith('data:image/')) {
-          const resp = await reqCtx.get(url, { timeout: 15000 });
-          if (!resp.ok()) {
-            throw new Error(`HTTP ${resp.status()}`);
-          }
-          const buf = await resp.body();
-          const contentType = (resp.headers()['content-type'] || 'image/png').split(';')[0].trim().toLowerCase();
-          if (!contentType.startsWith('image/')) {
-            throw new Error(`非图片响应: ${contentType}`);
-          }
-          rawDataUrl = `data:${contentType};base64,${buf.toString('base64')}`;
+        if (url.length>16*1024*1024) throw Error('图片过大');
+        if (!url.startsWith('data:image/') && !url.startsWith('blob:')) {
+          const resp = await frame.page().context().request.get(url, { timeout: 10000 });
+          try {
+            if (!resp.ok()) {
+              throw new Error(`HTTP ${resp.status()}`);
+            }
+            const buf = await resp.body();
+            if(buf.length>12*1024*1024) throw Error('图片过大');
+            const contentType = (resp.headers()['content-type'] || 'image/png').split(';')[0].trim().toLowerCase();
+            if (!contentType.startsWith('image/')) {
+              throw new Error(`非图片响应: ${contentType}`);
+            }
+            rawDataUrl = `data:${contentType};base64,${buf.toString('base64')}`;
+          } finally { await resp.dispose?.(); }
         }
 
         // 在页面 Canvas 中统一转为 <=1600px 的标准 JPEG（兼容 PNG/WebP/GIF，兼顾清晰度与内存控制）
         const normalizedJpeg = await frame.evaluate(async ({ srcUrl, maxSide }: { srcUrl: string; maxSide: number }) => {
           const img = new Image();
           await new Promise<void>((resolve, reject) => {
-            img.onload = () => resolve();
-            img.onerror = () => reject(new Error('图片解码失败'));
+            const timer=setTimeout(()=>reject(Error('解码超时')),5000);
+            img.onload = () => {clearTimeout(timer);resolve();};
+            img.onerror = () => {clearTimeout(timer);reject(new Error('图片解码失败'));};
             img.src = srcUrl;
           });
           const longest = Math.max(img.naturalWidth || 1, img.naturalHeight || 1);
@@ -4657,7 +4657,7 @@ export class QiyuWorkbenchRpa {
         }, { srcUrl: rawDataUrl, maxSide: VISITOR_IMAGE_MAX_SIDE });
 
         if (normalizedJpeg.startsWith('data:image/jpeg;base64,')) {
-          results.push(normalizedJpeg);
+          return normalizedJpeg;
         }
       } catch (err) {
         this.deps.runtime.addLog(
@@ -4665,8 +4665,8 @@ export class QiyuWorkbenchRpa {
           `抓取或转码访客图片失败，无法完整读取本轮截图`,
         );
       }
-    }
-    return results;
+    }));
+    return results.filter((s):s is string=>!!s);
   }
 
   private async readMessageTexts(frame: Frame, selectors: string[]): Promise<string[]> {

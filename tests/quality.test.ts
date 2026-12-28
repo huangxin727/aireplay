@@ -532,8 +532,9 @@ test('采购入库有效期首答逐项附带纠错截图和视频，支持文�
 
 test('网页端只有同会话出现新回复才确认发送，演练、切换和超时不提交',async()=>{
   const {QiyuWorkbenchRpa}=await import('../src/rpa/qiyuWorkbenchRpa.js');
-  for(const mode of ['dry_run','switched','timeout','sent']){
-    const runtime={getMode:()=>mode==='dry_run'?'dry_run':'auto',addLog(){}};
+  for(const mode of ['dry_run','switched','timeout','sent','archived']){
+    const runtime={getMode:()=>mode==='dry_run'?'dry_run':'auto',addLog(){},
+      getSessionDetail:()=>({status:mode==='archived'?'resolved':'ai'})};
     const rpa=new QiyuWorkbenchRpa({runtime,store:new InMemorySessionStore()} as any);
     let attempts=0;
     Object.assign(rpa,{
@@ -543,6 +544,11 @@ test('网页端只有同会话出现新回复才确认发送，演练、切换�
     });
     const frame={page(){},waitForTimeout:async()=>{}};
     const input={click:async()=>{},fill:async()=>{},evaluate:async()=>'textarea'};
+    if(mode==='archived'){
+      await assert.rejects((rpa as any).fillAndOptionallySend(frame,input,'s','新回复'),/已取消发送/);
+      assert.equal(attempts,0);
+      continue;
+    }
     assert.equal(await (rpa as any).fillAndOptionallySend(frame,input,'s','新回复'),mode==='sent');
     assert.equal(attempts,mode==='dry_run'?0:1);
   }

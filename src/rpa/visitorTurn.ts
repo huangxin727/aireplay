@@ -6,6 +6,7 @@ export interface VisitorBubble {
   messageId?: string;
   speaker?: string;
   audioUrls?: string[];
+  videoUrls?: string[];
   staffAnchor?: string;
   priorSolution?: SolutionHint;
   text: string;
@@ -43,7 +44,7 @@ export function visitorTurn(messages: VisitorBubble[]) {
   const imageUrls = recent.flatMap(m => m.imageUrls);
   const fingerprint = createHash('sha256').update(JSON.stringify([
     current.length > 0, latest.staffAnchor,
-    all.map(m => [m.messageId, m.speaker, m.text, m.imageUrls.map(imageIdentity), m.audioUrls?.map(imageIdentity)]),
+    all.map(m => [m.messageId, m.speaker, m.text, m.imageUrls.map(imageIdentity), m.audioUrls?.map(imageIdentity), m.videoUrls?.map(imageIdentity)]),
   ])).digest('hex');
   return { text, imageUrls, fingerprint, speaker, mixedSpeakers };
 }
@@ -59,19 +60,27 @@ export function computeEffectiveDebounceMs(
     return Math.max(baseMs, 6000);
   }
   // 极短开场白（如“老师”“您好”“在吗”“请问”）后面通常会紧跟正文问题，适当延长合并窗口
-  if (trimmed.length <= 6 && !/[？?]/.test(trimmed) && turn.imageUrls.length === 0) {
+  if (!turn.imageUrls.length && /^(老师|您好|你好|在吗|请问|在不在|有空吗|有个问题|我有个问题|我想问个问题|麻烦看下|帮我看下|等一下|稍等|看图|如图|这个|就是这个|还有|那个|我想问一下)[啊呀呢吗嘛好在老师\s，。!！?？]*$/.test(trimmed)) {
     return Math.max(baseMs, 5000);
+  }
+  // 保留显式配置的长合并窗口。常规文字缩短等待，图片和未说完的短句继续合并。
+  if (turn.imageUrls.length || baseMs > 3000) return baseMs;
+  if (/[?？。！!]$|怎么|哪里|如何|为什么|问题|能否|不了|不行|失败|报错|不能|不对/.test(trimmed)) {
+    return Math.min(baseMs, 1200);
   }
   return baseMs;
 }
 
 export class TurnDebounce {
   private readonly pending = new Map<string, { fingerprint: string; since: number; delay: number }>();
-  ready(session: string, fingerprint: string, delay: number, now = Date.now()) {
+  ready(session: string, fingerprint: string, delay: number, now = Date.now(), seenAt = now) {
     if (delay <= 0) return true;
     const prev = this.pending.get(session);
     if (!prev || prev.fingerprint !== fingerprint) {
-      this.pending.set(session, { fingerprint, since: now, delay });
+      // 只给首次打开且预览与完整文字相符的消息折抵等待。真正追加的气泡重新计时。
+      const since = prev ? now : Math.min(now, seenAt);
+      if (now - since >= delay) return true;
+      this.pending.set(session, { fingerprint, since, delay });
       if (this.pending.size > 500) {
         for (const [k, v] of this.pending.entries()) {
           if (now - v.since > 30 * 60_000) this.pending.delete(k);

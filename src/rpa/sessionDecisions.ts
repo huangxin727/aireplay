@@ -1,12 +1,14 @@
 import type { OrchestratorDecision } from '../ai/orchestrator.js';
 
+type PreparedDecision = OrchestratorDecision & { mediaText?: string };
+
 interface PendingDecision {
   turn: string;
-  created: number;
+  vision: boolean;
   readyAt?: number;
   state: 'queued' | 'running' | 'failed' | 'ready';
-  run: () => Promise<OrchestratorDecision>;
-  result?: OrchestratorDecision;
+  run: () => Promise<PreparedDecision>;
+  result?: PreparedDecision;
   elapsed?: number;
   retryAt?: number;
   failureShown?: boolean;
@@ -18,26 +20,44 @@ export class SessionDecisions {
   private readonly items = new Map<string, PendingDecision>();
   private running = 0;
 
-  constructor(private readonly limit = 4, private readonly taskTimeoutMs = 75_000) {}
+  private visionRunning = 0;
+  private capacity: number;
+  private successes = 0;
+  private cooldownUntil = 0;
+
+  constructor(private readonly limit = 4, private readonly taskTimeoutMs = 75_000,
+    private readonly ceiling = limit,
+    private readonly notify?: (id:string, state:PendingDecision['state']) => void) {
+    this.capacity = limit;
+  }
+
+  get concurrency() { return this.capacity; }
+
+  private completed(ok: boolean, elapsed: number) {
+    if (this.ceiling <= this.limit) return;
+    if (!ok || elapsed >= 15_000) {
+      this.capacity = this.limit;
+      this.successes = 0;
+      this.cooldownUntil = Date.now() + 30_000;
+    } else if (Date.now() >= this.cooldownUntil && this.running >= this.capacity && ++this.successes >= 3) {
+      this.capacity = Math.min(this.ceiling, this.capacity + 2);
+      this.successes = 0;
+    }
+  }
 
   clear() { this.items.clear(); }
   cancel(id: string) { this.items.delete(id); }
 
-  get(id: string, now = Date.now()) {
-    const item = this.items.get(id);
-    if (item && item.state !== 'failed' && now - item.created > 600_000) {
-      this.cancel(id);
-      return;
-    }
-    return item;
-  }
+  // 只有真正开始执行才计入模型超时。排队和等待工作台回切期间保留任务，
+  // 由巡检在会话结束、消息更新或结果消费后显式取消。
+  get(id: string) { return this.items.get(id); }
+  ids() { return this.items.keys(); }
 
-  /** 返回所有处于 ready 状态且超过指定等待毫秒数的任务 ID（供演练模式会话过多切不回来时保底落盘草稿） */
+  /** 等待过久的结果优先回到聊天区复核，不能直接用旧快照生成草稿或转人工。 */
   readyOverdueIds(minWaitMs: number, now = Date.now()): string[] {
     const ids: string[] = [];
-    for (const id of [...this.items.keys()]) {
-      const item = this.get(id, now);
-      if (item?.state === 'ready' && item.result && item.readyAt && now - item.readyAt >= minWaitMs) {
+    for (const [id, item] of this.items) {
+      if (item.state === 'ready' && item.result && item.readyAt !== undefined && now - item.readyAt >= minWaitMs) {
         ids.push(id);
       }
     }
@@ -45,11 +65,10 @@ export class SessionDecisions {
   }
 
   /** 当前正在排队或执行中的后台决策任务数，用于多会话背压调度 */
-  activeCount(now = Date.now()): number {
+  activeCount(): number {
     let count = 0;
-    for (const id of [...this.items.keys()]) {
-      const item = this.get(id, now);
-      if (item && (item.state === 'queued' || item.state === 'running')) {
+    for (const item of this.items.values()) {
+      if (item.state === 'queued' || item.state === 'running') {
         count += 1;
       }
     }
@@ -57,43 +76,46 @@ export class SessionDecisions {
   }
 
   needsVisit(id: string, now = Date.now()) {
-    const item = this.get(id, now);
+    const item = this.get(id);
     return item?.state === 'ready' || (item?.state === 'failed'
       && (!item.failureShown || now >= (item.retryAt ?? Infinity)));
   }
 
   hasActive(now = Date.now()) {
-    for (const id of [...this.items.keys()]) {
-      const item = this.get(id, now);
-      if (!item) continue;
+    for (const item of this.items.values()) {
       if (item.state === 'queued' || item.state === 'running' || item.state === 'ready') return true;
       if (item.state === 'failed' && (!item.failureShown || now >= (item.retryAt ?? Infinity))) return true;
     }
     return false;
   }
 
-  async prepare(id: string, turn: string, run: PendingDecision['run']) {
+  async prepare(id: string, turn: string, run: PendingDecision['run'], vision = false, fastWaitMs = 120) {
     const existing = this.get(id);
     if (existing?.turn === turn && !(existing.state === 'failed' && existing.retryAt && Date.now() >= existing.retryAt)) return existing;
     const item: PendingDecision = {
-      turn, run, created: Date.now(), state:'queued',
+      turn, run, vision, state:'queued',
       attempts: existing?.turn === turn ? existing.attempts + 1 : 1,
     };
     this.items.set(id,item);
+    this.notify?.(id,'queued');
     const started = this.startNext();
     // 快速命中本地知识时本轮就能完成，耗时的模型请求不占住工作台。
     if (started && item.state === 'running') {
-      await Promise.race([started, new Promise(resolve => setTimeout(resolve, 120))]);
+      await Promise.race([started, new Promise(resolve => setTimeout(resolve, fastWaitMs))]);
     }
     return this.items.get(id) === item ? item : undefined;
   }
 
   private startNext(): Promise<void> | undefined {
-    if (this.running >= this.limit) return;
+    if (this.running >= this.capacity) return;
     for (const id of this.items.keys()) {
       const item = this.get(id);
       if (item?.state !== 'queued') continue;
+      // 截图独立限流，留出至少一个文字席位。按队列顺序选取可运行任务。
+      if (item.vision && this.visionRunning >= Math.max(1, Math.min(4, this.capacity - 1))) continue;
+      if (item.vision) this.visionRunning++;
       item.state = 'running';
+      this.notify?.(id,'running');
       this.running++;
       const start = Date.now();
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -117,8 +139,13 @@ export class SessionDecisions {
       }).finally(() => {
         if (timer) clearTimeout(timer);
         item.elapsed = Date.now() - start;
+        if (this.items.get(id) === item) {
+          this.completed(item.state === 'ready', item.elapsed);
+          this.notify?.(id,item.state);
+        }
+        if (item.vision) this.visionRunning--;
         this.running = Math.max(0, this.running - 1);
-        while (this.running < this.limit) {
+        while (this.running < this.capacity) {
           if (!this.startNext()) break;
         }
       });

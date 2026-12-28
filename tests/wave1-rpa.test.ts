@@ -356,7 +356,7 @@ test('RPA 高清截图上限为 1600px，非文本语音/视频/文件消息承�
     setSessionTakeover: () => {},
     recordDecision: () => {},
     clearPendingDraft: () => {},
-    getSessionDetail: () => undefined,
+    getSessionDetail: () => ({ status: 'ai' }),
   };
 
   const mockOrchestrator = {
@@ -452,7 +452,7 @@ test('sendHandoffMessage=false 时普通 handoff 静默不发话术，而 sendHa
     setSessionTakeover: () => {},
     recordDecision: () => {},
     clearPendingDraft: () => {},
-    getSessionDetail: () => undefined,
+    getSessionDetail: () => ({ status: 'ai' }),
   };
 
   const mockOrchestrator = {
@@ -693,7 +693,7 @@ test('单会话 60 秒内连续自动回复 3 次后第 4 次触发防刷屏退�
     recordDecision: () => {},
     recordReply: () => {},
     clearPendingDraft: () => {},
-    getSessionDetail: () => undefined,
+    getSessionDetail: () => ({ status: 'ai' }),
   };
 
   const mockOrchestrator = {
@@ -778,7 +778,7 @@ test('语音气泡抓到音频且 ASR 转写成功时拼入 [客户语音转文�
     recordDecision: () => {},
     recordReply: () => {},
     clearPendingDraft: () => {},
-    getSessionDetail: () => undefined,
+    getSessionDetail: () => ({ status: 'ai' }),
   };
 
   const mockOrchestrator = {

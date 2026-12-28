@@ -5,6 +5,7 @@ WORKDIR /app
 # 安装轻量中文字体（避免无头模式与截图中文方块乱码）及按需使用的远程登录工具（默认不启动，0 常驻内存）
 RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-wqy-zenhei \
+    ffmpeg \
     xvfb \
     x11vnc \
     novnc \

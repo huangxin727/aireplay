@@ -64,6 +64,7 @@ jobs:
             docker-compose.yml \
             .env.cloud.example \
             deploy/notify-deployment.mjs \
+            deploy/media-check \
             dist \
             src/rpa/console.html \
             src/rpa/quality.html \
@@ -109,6 +110,7 @@ jobs:
         if: steps.check_secrets.outputs.ready == 'true'
         env:
           TOPIC_B64: ${{ needs.verify.outputs.topic }}
+          DRY_RUN_MEDIA_CHECK: ${{ contains(github.event.head_commit.message, '[dry-run-media-check]') }}
           ECS_HOST: ${{ secrets.ECS_HOST }}
           ECS_USER: ${{ secrets.ECS_USER || 'root' }}
           ECS_PORT: ${{ secrets.ECS_PORT || '22' }}
@@ -161,7 +163,11 @@ jobs:
           tar -xzf app.tar.gz
           rm -f app.tar.gz
 
-          CONSOLE_PORT="${CONSOLE_PORT}" docker compose up -d --build
+          if [ "${DRY_RUN_MEDIA_CHECK}" = "true" ]; then
+            printf 'services:\n  ai-rpa:\n    environment:\n      RPA_DRY_RUN: "true"\n' | CONSOLE_PORT="${CONSOLE_PORT}" docker compose -f docker-compose.yml -f - up -d --build
+          else
+            CONSOLE_PORT="${CONSOLE_PORT}" docker compose up -d --build
+          fi
           docker image prune -f >/dev/null 2>&1 || true
 
           HEALTH_OK=0
@@ -180,4 +186,8 @@ jobs:
           curl -fsS "http://127.0.0.1:${CONSOLE_PORT}/health"
           echo ""
           timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - service "${GITHUB_SHA}" "${TOPIC_B64}" < deploy/notify-deployment.mjs || echo "::warning::客服部署通知未确认"
+          if [ "${DRY_RUN_MEDIA_CHECK}" = "true" ]; then
+            docker cp deploy/media-check guangpu-ai-rpa:/app/
+            timeout 210s docker exec guangpu-ai-rpa node deploy/media-check/check.mjs
+          fi
           EOF

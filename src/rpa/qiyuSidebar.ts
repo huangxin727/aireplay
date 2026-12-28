@@ -20,33 +20,46 @@ async function scanVisible(frame: Frame, clickKey?: string) {
     let seenActiveHeader = false;
     let scrolledIntoNextSection = false;
     let top = 40;
+    let scrollGroup: HTMLElement | undefined;
     const ends: number[] = [];
     for (const el of document.querySelectorAll<HTMLElement>('div,li,span,p,header')) {
       const r = el.getBoundingClientRect();
       if (r.left < w * .025 || r.right > w * .42 || r.height < 14 || r.height > 54 ||
-          r.top >= h || el.closest(exclude)) continue;
+          (r.top >= h && !scrollGroup?.contains(el)) || el.closest(exclude)) continue;
       const label = el.innerText.trim().replace(/\s+/g,' ');
       const match = label.length <= 40 && label.match(section);
       if (!match) continue;
       if (match[1] === '会话中') {
         activeHeaderCount = Number(match[2]);
         seenActiveHeader = true;
-        if (r.bottom > 36) {
+        // 普通长列表的所有行已经在 DOM，直接读同一个滚动区的完整分组。
+        // 复用行的虚拟列表仍在下方按未读全的数量滚动补齐。
+        for (let box = el.parentElement; box; box = box.parentElement) {
+          if (box.clientWidth > w*.42 || box === document.body) break;
+          if (box.scrollHeight > box.clientHeight+2 && /scroll|auto/.test(getComputedStyle(box).overflowY)) {
+            scrollGroup = box;
+            top = r.bottom;
+            break;
+          }
+        }
+        if (!scrollGroup && r.bottom > 36) {
           top = Math.max(top, r.bottom);
         }
       } else if (seenActiveHeader || r.top >= 36) {
-        if (seenActiveHeader && r.top < top - 4) {
+        if (scrollGroup) {
+          if (scrollGroup.contains(el)) ends.push(r.top);
+        } else if (seenActiveHeader && r.top < top - 4) {
           scrolledIntoNextSection = true;
         } else if (r.top >= 36) {
           ends.push(r.top);
         }
       }
     }
-    const bottom = scrolledIntoNextSection ? top - 10 : Math.min(h, ...ends.filter(y => y >= top - 4));
+    const bottom = scrolledIntoNextSection ? top - 10 : Math.min(scrollGroup ? Infinity : h, ...ends.filter(y => y >= top - 4));
     const idSelector = '[data-session-id],[data-sessionid],[data-conversation-id]';
     const candidates = (activeHeaderCount === 0 || bottom < top) ? [] : Array.from(document.querySelectorAll<HTMLElement>('li,div,a')).filter(el => {
       const r = el.getBoundingClientRect();
-      if (r.left < w*.025 || r.right > w*.4 || r.top < top-4 || r.bottom > bottom+4 ||
+      if ((scrollGroup && !scrollGroup.contains(el)) || r.left < w*.025 || r.right > w*.4 || r.top < top-4 || r.bottom > bottom+4 ||
           r.width < 110 || r.width > 360 || r.height < 40 || r.height > 104 || el.closest(exclude)) return false;
       const style = getComputedStyle(el);
       if (style.visibility === 'hidden' || style.opacity === '0') return false;
@@ -94,12 +107,22 @@ async function scanVisible(frame: Frame, clickKey?: string) {
       // Keep absolute HH:mm:ss: two consecutive image previews can both say "[图片]".
       const snapshot = text.replace(/(?<![\d:])\d{1,2}:\d{2}(?![\d:])/g,'')
         .replace(/\d+\s*(?:秒|分钟|小时|min|sec)前?/gi,'').replace(/\s+/g,' ').trim();
-      return {sessionId, title, key:sessionId || 'title:'+title, snapshot: Number(hasUnread)+'|'+snapshot, isActive, hasUnread};
+      // 无编号行必须在每一屏使用相同的识别规则。同名行可能相隔多屏，
+      // 不可只在同屏重名时才带上预览。打开后仍用真实会话编号核对。
+      const preview = Number(hasUnread)+'|'+snapshot;
+      let key = sessionId || 'title:'+title+'\n'+preview;
+      if (!sessionId) {
+        // 两个微信用户可能都显示「[图片]」。只在滚动列表中用行在内容区的
+        // 位置区分重复预览，点击时仍重新查找 DOM，不能把位置当作会话编号。
+        for (let box = el.parentElement; box; box = box.parentElement) {
+          if (box.scrollHeight <= box.clientHeight + 2 || !/auto|scroll/.test(getComputedStyle(box).overflowY)) continue;
+          const offset = el.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
+          key += '\nrow:'+Math.round(offset);
+          break;
+        }
+      }
+      return {sessionId, title, key, snapshot:preview, isActive, hasUnread};
     });
-    for (const row of rows) {
-      if (!row.sessionId && rows.filter(r => !r.sessionId && r.title === row.title).length > 1)
-        row.key += '\n' + row.snapshot;
-    }
     const index = wanted ? rows.findIndex(row => row.key === wanted) : -1;
     const clicked = index >= 0 && rows.filter(row => row.key === wanted).length === 1;
     if (clicked) elements[index].click();

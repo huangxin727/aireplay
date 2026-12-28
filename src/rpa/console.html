@@ -399,6 +399,18 @@
     .ai-stage-tag.done { background: #ECFDF3; color: #027A48; }
     .ai-stage-tag.skip { background: #F8FAFC; color: #64748B; border: 1px solid #E2E8F0; }
     .ai-stage-tag.err { background: #FEF2F2; color: #B91C1C; border: 1px solid #FECACA; }
+    .response-strip {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px;
+      margin: 0 0 12px; padding: 10px 14px; border: 1px solid #dee7f1;
+      border-radius: 9px; background: #f8fafc; font-size: 12px; color: #475569;
+      font-variant-numeric: tabular-nums;
+    }
+    .response-strip[hidden] {display:none}
+    .response-strip b { color: #172b4d; font-size: 15px; margin-left: 4px }
+    .response-strip .late, .wait-clock.late { color:#b42318; background:#fff1ee; font-weight:600; }
+    .response-strip .late { padding:4px 8px; border-radius:5px }
+    .response-strip small { color:#64748b; font-size:11px }
+    .wait-clock { display:block; color:#1855a5; font-size:12px; padding:3px 0; font-variant-numeric:tabular-nums }
     .activity-bar {
       display: flex;
       align-items: center;
@@ -978,7 +990,7 @@
             <div class="kpi-top">
               <span class="kpi-label">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
-                平均响应时长
+                平均决策耗时
               </span>
             </div>
             <div class="kpi-mid"><div class="kpi-val" id="avgLatency">—</div></div>
@@ -1004,12 +1016,13 @@
             </div>
           </div>
 
-          <div id="aiActivityBar" class="activity-bar">
+          <div class="response-strip" aria-label="多会话响应监控" hidden></div>
+          <div class="activity-bar" data-activity>
             <div style="display:flex;align-items:center;gap:8px;min-width:0">
               <span class="activity-dot"></span>
-              <span id="aiActivityText">AI 实时巡检中，等待客户新消息...</span>
+              <span data-activity-text>AI 实时巡检中，等待客户新消息...</span>
             </div>
-            <span id="aiActivityTime" style="font-size:11.5px;color:var(--muted)">—</span>
+            <span data-activity-time style="font-size:11.5px;color:var(--muted)">—</span>
           </div>
 
           <div class="table-wrap">
@@ -1240,12 +1253,13 @@
             </div>
           </div>
 
-          <div id="aiActivityBar" class="activity-bar">
+          <div class="response-strip" aria-label="多会话响应监控" hidden></div>
+          <div class="activity-bar" data-activity>
             <div style="display:flex;align-items:center;gap:8px;min-width:0">
               <span class="activity-dot"></span>
-              <span id="aiActivityText">AI 实时巡检中，等待客户新消息...</span>
+              <span data-activity-text>AI 实时巡检中，等待客户新消息...</span>
             </div>
-            <span id="aiActivityTime" style="font-size:11.5px;color:var(--muted)">—</span>
+            <span data-activity-time style="font-size:11.5px;color:var(--muted)">—</span>
           </div>
 
           <div class="table-wrap">
@@ -1727,6 +1741,44 @@
     let smPage = 1;
     const smSelected = new Set();
 
+    function responseTime(ms) {
+      return ms == null ? '—' : (Number(ms) / 1000).toFixed(1) + ' 秒';
+    }
+
+    function renderResponsePerformance(data) {
+      const p = data.responsePerformance;
+      for (const strip of document.querySelectorAll('.response-strip')) {
+        strip.hidden = !p;
+        if (!p) continue;
+        const metrics = [
+          ['待查看', p.reading], ['合并中', p.merging], ['排队', p.queued],
+          ['生成中', p.running], ['待重试', p.retrying],
+          [data.mode === 'dry_run' ? '待核对草稿' : '待核对发送', p.ready + p.delivering],
+          ['待人工确认', p.confirming], ['当前最长等待', responseTime(p.longestWaitMs)],
+          ['平均响应', responseTime(p.averageMs)], ['最长响应', responseTime(p.maxMs)]
+        ];
+        strip.innerHTML = metrics.map(([label,value]) => '<span>' + label + '<b>' + esc(String(value)) + '</b></span>').join('') +
+          (p.overdue ? '<span class="late">AI 等待 ≥30 秒 · ' + Number(p.overdue) + ' 位</span>' : '') +
+          (p.overdueDrafts ? '<span class="late">人工确认 ≥30 秒 · ' + Number(p.overdueDrafts) + ' 份</span>' : '') +
+          '<small>最近 ' + Number(p.samples) + ' 次完成 · 从发现消息到' +
+          (data.mode === 'dry_run' ? '草稿就绪' : '确认发送') + '，不含人工等待</small>';
+      }
+    }
+
+    function renderWaitClock(s) {
+      const wait = s.responseWait;
+      if (!wait) return '';
+      const labels = {reading:'待查看',merging:'合并中',queued:'排队中',running:'生成中',ready:'待核对',
+        retrying:'等待重试',delivering:'提交中',confirming:'待人工确认'};
+      if (wait.phase === 'running') {
+        if (s.aiStage === 'vision') labels.running = '识图中';
+        if (s.aiStageDetail?.includes('语音转写')) labels.running = '语音处理中';
+        if (s.aiStageDetail?.includes('录屏')) labels.running = '录屏处理中';
+      }
+      return '<span title="' + esc(s.aiStageDetail || '') + '" class="wait-clock' + (wait.waitMs >= 30000 ? ' late' : '') + '">' +
+        (labels[wait.phase] || '等待中') + ' · ' + responseTime(wait.waitMs) + '</span>';
+    }
+
     function renderAiStageBadge(s) {
       if (!s || !s.aiStage || s.aiStage === 'idle') return '';
       const map = {
@@ -1758,7 +1810,7 @@
       } else {
         main = '<span class="status-pill ai"><span class="sdot"></span>AI 接待中</span>';
       }
-      return main + renderAiStageBadge(s);
+      return main + (s.responseWait ? renderWaitClock(s) : renderAiStageBadge(s));
     }
 
     function setOverviewSessionTab(tab) {
@@ -2889,15 +2941,21 @@
       }
 
       const act = data.currentActivity;
-      const actBar = document.getElementById('aiActivityBar');
-      const actText = document.getElementById('aiActivityText');
-      const actTime = document.getElementById('aiActivityTime');
-      if (actBar && actText && actTime) {
-        const isBusy = act && (act.stage === 'debouncing' || act.stage === 'vision' || act.stage === 'thinking');
+      const perf = data.responsePerformance;
+      const working = perf && (perf.reading + perf.merging + perf.queued + perf.running + perf.ready + perf.retrying + perf.delivering);
+      renderResponsePerformance(data);
+      for (const actBar of document.querySelectorAll('[data-activity]')) {
+        const actText = actBar.querySelector('[data-activity-text]');
+        const actTime = actBar.querySelector('[data-activity-time]');
+        const isBusy = working || act && (act.stage === 'debouncing' || act.stage === 'vision' || act.stage === 'thinking');
         actBar.className = 'activity-bar' + (isBusy ? ' busy' : '');
         const pollSec = ((data.pollIntervalMs || 1800) / 1000).toFixed(1);
         if (data.mode === 'paused') {
           actText.textContent = 'AI 当前处于「已暂停监听」状态，不会自动处理新进线客户（可在下方切回演练/全自动）';
+        } else if (working) {
+          actText.textContent = '正在处理 ' + working + ' 个会话' +
+            (perf.overdue ? ' · 请优先查看标红的等待会话' : '') +
+            (perf.confirming ? ' · ' + perf.confirming + ' 份草稿待人工确认' : '');
         } else if (act && act.stage && act.stage !== 'idle') {
           const who = act.sessionTitle ? `[${act.sessionTitle}] ` : '';
           actText.textContent = (isBusy ? 'AI 正在处理：' : '最近 AI 动作：') + who + (act.detail || '');

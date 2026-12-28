@@ -1,3 +1,4 @@
+import { ResponseMonitor } from './responseMonitor.js';
 import {businessNodes, classifyBusiness} from '../domain/business.js';
 import { imageIdentity } from './visitorTurn.js';
 import {detectDomains} from '../ai/multiQuestion.js';
@@ -235,6 +236,7 @@ export interface HealthReport {
  * 支持在线切换运行模式（全自动 / 仅填草稿 / 暂停）、人工接管开关、知识库热重载与实时日志。
  */
 export class RpaRuntimeController {
+  readonly responses = new ResponseMonitor();
   private mode: RpaRunMode;
   private desiredAgentOnline: boolean;
   private agentStatus: AgentOnlineState = 'unknown';
@@ -906,6 +908,7 @@ export class RpaRuntimeController {
   }
 
   setMode(mode: RpaRunMode): void {
+    if (this.mode !== mode) this.responses.clear(true);
     this.mode = mode;
     const labels: Record<RpaRunMode, string> = {
       auto: '全自动发送',
@@ -1142,6 +1145,8 @@ export class RpaRuntimeController {
       adoptedToKb: patch.adoptedToKb ?? existing?.adoptedToKb,
       adoptedAt: patch.adoptedAt ?? existing?.adoptedAt,
     };
+    if (updated.status !== 'ai') this.responses.cancel(sessionId);
+    if (!updated.pendingDraft) this.responses.discardDraft(sessionId);
     this.sessions.set(sessionId, updated);
     this.sessionArchive.saveSession(updated);
     return updated;
@@ -1474,6 +1479,8 @@ export class RpaRuntimeController {
     updateBanner = true,
   ): void {
     const now = Date.now();
+    if (stage === 'debouncing') this.responses.track(sessionId,'merging');
+    if (stage === 'skipped' || stage === 'handoff' || stage === 'idle' || stage === 'error') this.responses.cancel(sessionId);
     this.upsertSession(sessionId, {
       title,
       aiStage: stage,
@@ -1507,6 +1514,8 @@ export class RpaRuntimeController {
 
   recordPendingDraft(sessionId: string, title: string, draft: PendingDraft): void {
     const now = Date.now();
+    if (this.sessions.get(sessionId)?.pendingDraft?.createdAt !== draft.createdAt) this.responses.complete(sessionId,true,now);
+    else this.responses.cancel(sessionId);
     this.upsertSession(sessionId, {
       title,
       status: 'ai',
@@ -1530,6 +1539,7 @@ export class RpaRuntimeController {
   clearPendingDraft(sessionId: string): boolean {
     const existing = this.sessions.get(sessionId);
     if (!existing?.pendingDraft) return false;
+    this.responses.discardDraft(sessionId);
     existing.pendingDraft = undefined;
     existing.updatedAt = Date.now();
     return true;
@@ -1547,6 +1557,7 @@ export class RpaRuntimeController {
     workflows:string[]=[],
     sources:string[]=[],
   ): void {
+    this.responses.complete(sessionId,false);
     this.recordDelivery(sessionId,source,expectedImages,sentImages);
     const diagState = this.store.getDiagnosisState?.(sessionId);
     this.resolutionTracker.recordAiReply(sessionId, {
@@ -1746,7 +1757,7 @@ export class RpaRuntimeController {
 
   sessionView(session:SessionSummary){
     const memory=session.status==='ai'?this.store.getTaskBrief?.(session.sessionId):undefined;
-    return {...session,taskBrief:memory?briefText(memory):undefined};
+    return {...session,responseWait:this.responses.status(session.sessionId),taskBrief:memory?briefText(memory):undefined};
   }
 
   getSessionDetail(sessionId: string): SessionSummary | undefined {
@@ -2170,6 +2181,7 @@ export class RpaRuntimeController {
       transferredCount,
       resolvedCount,
       handoffLearningPendingCount: this.handoffLearningStore.pendingCount(),
+      responsePerformance: this.responses.snapshot(),
       currentActivity: this.currentActivity,
       lastPollAt: this.lastPollAt,
       pollCount: this.pollCount,
