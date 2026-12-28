@@ -2197,9 +2197,7 @@ export class QiyuWorkbenchRpa {
       sessionId,
       sessionTitle,
       displayVisitorText,
-      decision.replyImages?.length
-        ? `${decision.replyText} [截图上传确认 ${imageCount}/${decision.replyImages.length}]`
-        : decision.replyText,
+      decision.replyText,
       decision.source,
       diagnosisText,
       decision.replyImages?.length ?? 0, imageCount,
@@ -3806,9 +3804,7 @@ export class QiyuWorkbenchRpa {
         sessionId,
         session.title,
         draft?.visitorText || session.lastVisitorText || '',
-        draft?.replyImages?.length
-          ? `${finalText} [截图上传确认 ${imageCount}/${draft.replyImages.length}]`
-          : finalText,
+        finalText,
         draft ? `${draft.source} · 人工确认发送` : '控制台手动发送',
         draft?.diagnosis ?? session.diagnosis,
         draft.replyImages?.length ?? 0, imageCount,
@@ -4061,7 +4057,10 @@ export class QiyuWorkbenchRpa {
     if (rawBubbles.length === 0) return;
 
     const sentByAi = this.aiSentTexts.get(sessionId);
-    const mapped = rawBubbles.map((b) => {
+    // 重启后内存发送集合为空。用同一会话已归档的七鱼编号识别原来的 AI 气泡。
+    const history = this.deps.runtime.getSessionDetail(sessionId)?.messages ?? [];
+    const archivedAiIds = new Set(history.filter(m => m.role === 'ai' && m.messageId).map(m => m.messageId));
+    const mapped = rawBubbles.map((b, index) => {
       const images = b.images.length > 0 ? b.images : undefined;
       if (b.isLeft) {
         return {
@@ -4075,7 +4074,18 @@ export class QiyuWorkbenchRpa {
       if (!images && isQiyuSystemNotice(b.text)) {
         return { role: 'system' as const, text: b.text, meta: '七鱼系统提示', messageId:b.messageId };
       }
-      const isAi = Boolean(sentByAi?.has(normalizeForCompare(b.text)));
+      const textKey = normalizeForCompare(b.text);
+      // 消息编号尚未加载时，另核对紧邻的客户气泡，不能跨轮把同文的真人回复标成 AI。
+      const previous = rawBubbles[index - 1];
+      const knownAi = (b.messageId && archivedAiIds.has(b.messageId)) || sentByAi?.has(textKey);
+      const sameTurn = !knownAi && previous?.isLeft && history.some((m, i) => {
+        if (!m.evidence || m.role !== 'ai' || (m.messageId && b.messageId) || normalizeForCompare(m.text) !== textKey) return false;
+        const visitor = history[i - 1];
+        return visitor?.role === 'visitor' && (visitor.messageId && previous.messageId
+          ? visitor.messageId === previous.messageId
+          : normalizeForCompare(visitor.text) === normalizeForCompare(previous.text));
+      });
+      const isAi = knownAi || sameTurn;
       return {
         role: isAi ? ('ai' as const) : ('staff' as const),
         text: b.text,

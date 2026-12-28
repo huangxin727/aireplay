@@ -91,7 +91,27 @@ function parseMessagesJson(raw: unknown): SessionMessageEntry[] {
   if (typeof raw !== 'string' || !raw.trim()) return [];
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as SessionMessageEntry[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    // 兼容旧版把上传回执拼进正文的存档。仅合并有发送凭据、紧邻且内容相同的七鱼回读。
+    const messages: SessionMessageEntry[] = [];
+    for (let i = 0; i < parsed.length; i++) {
+      const m: SessionMessageEntry = parsed[i];
+      messages.push(m);
+      if (m.role !== 'ai' || !m.evidence?.expectedImages) continue;
+      const status = `截图上传确认 ${m.evidence.sentImages}/${m.evidence.expectedImages}`;
+      const suffix = ` [${status}]`;
+      if (!m.text.endsWith(suffix) || m.meta?.includes(status)) continue;
+      m.text = m.text.slice(0, -suffix.length);
+      m.meta = [m.meta, status].filter(Boolean).join(' · ');
+      const echo: SessionMessageEntry | undefined = parsed[i + 1];
+      if (!m.messageId && echo?.role === 'ai' && echo.meta === 'AI 回复' && !echo.evidence &&
+          !echo.images?.length && echo.time >= m.time && echo.time - m.time <= 60_000 &&
+          echo.text.replace(/\s/g, '') === m.text.replace(/\s/g, '')) {
+        m.messageId = echo.messageId;
+        i++;
+      }
+    }
+    return messages;
   } catch {
     return [];
   }

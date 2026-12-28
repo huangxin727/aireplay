@@ -697,7 +697,8 @@ test('在线演练确认时重新获取聊天框，文字只提交一次，图�
     runtime.setMode('dry_run');
     runtime.updateAgentStatus('online','在线');
     const sid='session-22';
-    const draft={text:'操作说明',visitorText:'如何操作',rawVisitorText:'如何操作',source:'clarify',replyImages:['test.png'],createdAt:88};
+    const draft={text:'退费后点【重新收费】。\n回【问诊】改处方。',visitorText:'如何操作',rawVisitorText:'如何操作',
+      source:'kb_rag_llm',replyImages:kind==='sent'?['test.png','next.png']:['test.png'],createdAt:88};
     runtime.recordPendingDraft(sid,'New',draft);
     const turn=[{text:'如何操作',imageUrls:['test.jpg'],afterStaff:true}];
     const rpa=new QiyuWorkbenchRpa({store,config:cfg,runtime,orchestrator:{recordExchange(){}}} as any);
@@ -725,9 +726,31 @@ test('在线演练确认时重新获取聊天框，文字只提交一次，图�
     assert.equal(result.ok,!['unconfirmed','login'].includes(kind),kind);
     if(kind==='login')assert.match(result.error!,/未登录/);
     if(['switched','takeover'].includes(kind))assert.match(result.warning!,/0\/1/);
-    assert.equal(uploads,kind==='sent'?1:0);
+    assert.equal(uploads,kind==='sent'?2:0);
     assert.equal((await rpa.sendPendingDraft(sid,draft.text,draft.createdAt)).ok,false);
     assert.equal(clicks,kind==='login'?0:1);
+    if (result.ok) {
+      // 七鱼可能折叠换行。连续巡检同一条已发送文字，不能多出一条 AI 回复。
+      active=sid;
+      const bubble={messageId:'sent-1',isLeft:false,text:draft.text.replace('\n',' '),images:[]};
+      const dom={...frame,evaluate:async()=>[bubble]};
+      for(let i=0;i<3;i++)await rpa['syncSessionTimelineFromDom'](dom as any,sid,'New');
+      const session=runtime.getSessionDetail(sid)!;
+      assert.equal(session.messages.length,1,'文字只提交一次，回读也只能显示一条');
+      const reply=session.messages[0];
+      assert.equal(reply.messageId,bubble.messageId);
+      assert.equal(reply.text,draft.text);
+      assert.equal(session.lastReplyText,draft.text);
+      assert.equal(session.replyCount,1);
+      assert.equal(reply.evidence?.sentImages,uploads);
+      assert.equal(reply.evidence?.expectedImages,draft.replyImages.length);
+      assert.match(reply.meta!,/人工确认发送/);
+      assert.ok(reply.meta?.includes('截图上传确认 '+uploads+'/'+draft.replyImages.length));
+      // 两个不同消息编号即使同文也要展示，不能隐藏真正的重复发送。
+      await rpa['syncSessionTimelineFromDom']({...dom,evaluate:async()=>[bubble,{...bubble,messageId:'sent-2'}]} as any,sid,'New');
+      assert.deepEqual(runtime.getSessionDetail(sid)!.messages.map(m=>m.messageId),['sent-1','sent-2']);
+      assert.equal(clicks,1);
+    }
   }
 });
 
@@ -1387,6 +1410,54 @@ test('告警推送包含具体影响与处理指引、优雅停机不误报 brow
   runtime.updateBrowserStatus(true, '运行中 (无头)');
   runtime.updateBrowserStatus(false, '浏览器实例已关闭或意外断开');
   assert.equal(emitted, 1);
+});
+
+test('控制台重启后仅合并旧版上传回执与紧邻的七鱼回读，保留真实消息和图片', async t => {
+  const { QiyuWorkbenchRpa } = await import('../src/rpa/qiyuWorkbenchRpa.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qiyu-echo-'));
+  t.after(() => fs.rm(dir,{recursive:true,force:true}));
+  const cfg=loadConfig();
+  Object.assign(cfg.console,{stateFile:'',metricsFile:'',dbFile:path.join(dir,'test.db'),alertWebhookUrl:''});
+  const old=new RpaRuntimeController(cfg,new InMemorySessionStore());
+  const text='退费后点【重新收费】。\n再回【问诊】。';
+  const legacy=text+' [截图上传确认 2/2]';
+  const evidence={source:'kb_rag_llm · 人工确认发送',workflows:[],sources:[],expectedImages:2,sentImages:2,hasVideo:false};
+  const visitor={role:'visitor' as const,text:'退费后怎么修改处方？',time:1,messageId:'q1'};
+  const sent={role:'ai' as const,text:legacy,time:2,evidence,meta:'来源: '+evidence.source};
+  const echo={role:'ai' as const,text:text.replace('\n',' '),time:1002,meta:'AI 回复'};
+  const picture={role:'staff' as const,text:'[发送了 1 张图片]',time:1003,images:['https://example.invalid/1.jpg']};
+  const sessions=['with-id','without-id'];
+  for(const sid of sessions)old.upsertSession(sid,{title:'测试',status:'ai',lastReplyText:legacy,replyCount:1,
+    messages:[visitor,sent,{...echo,messageId:sid==='with-id'?'r1':undefined},picture]});
+  old.upsertSession('two',{title:'测试',status:'ai',messages:[
+    visitor,{...sent,messageId:'a'},{...echo,messageId:'b'}, {...visitor,text:legacy,messageId:'q2'},
+    sent,{...echo,time:90000}, {...echo,role:'staff',meta:'人工客服'},
+  ]});
+  old.closeArchive();
+  const store=new InMemorySessionStore();
+  const runtime=new RpaRuntimeController(cfg,store);
+  t.after(()=>runtime.closeArchive());
+  const rpa=new QiyuWorkbenchRpa({store,config:cfg,runtime} as any);
+  for(const sid of sessions){
+    const session=runtime.getSessionDetail(sid)!;
+    assert.equal(session.lastReplyText,text);
+    assert.deepEqual(session.messages.map(m=>m.role),['visitor','ai','staff']);
+    assert.equal(session.messages[1].text,text);
+    assert.equal(session.messages[1].messageId,sid==='with-id'?'r1':undefined);
+    assert.match(session.messages[1].meta!,/人工确认发送.*截图上传确认 2\/2/);
+    assert.deepEqual(session.messages[2].images,picture.images);
+    Object.assign(rpa,{readActiveSessionId:async()=>sid});
+    const frame={page:()=>({}),evaluate:async()=>[
+      {isLeft:true,text:visitor.text,messageId:'q1',images:[]},
+      {isLeft:false,text:echo.text,messageId:'r1',images:[]},
+    ]};
+    await rpa['syncSessionTimelineFromDom'](frame as any,sid,'测试');
+    assert.deepEqual(runtime.getSessionDetail(sid)!.messages.map(m=>m.role),['visitor','ai','staff']);
+  }
+  const two=runtime.getSessionDetail('two')!.messages;
+  assert.equal(two.length,7);
+  assert.equal(two[3].text,legacy);
+  assert.equal(two.at(-1)?.role,'staff');
 });
 
 test('SQLite 数据库持久化转接记录与会话上下文，服务重启后完整恢复且支持标记已沉淀入库', async (t) => {

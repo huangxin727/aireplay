@@ -525,6 +525,12 @@ export class RpaRuntimeController {
     let transferredRestored = 0;
     let humanRestored = 0;
     for (const s of restored) {
+      // 兼容旧档案的列表摘要，只有与已经核实的原回复完全一致才去掉回执。
+      const last = s.messages.slice().reverse().find(m => m.role === 'ai' && m.evidence);
+      if (last?.evidence?.expectedImages &&
+          s.lastReplyText === `${last.text} [截图上传确认 ${last.evidence.sentImages}/${last.evidence.expectedImages}]`) {
+        s.lastReplyText = last.text;
+      }
       this.sessions.set(s.sessionId, s);
       if (s.status === 'transferred') {
         transferredRestored += 1;
@@ -1575,12 +1581,14 @@ export class RpaRuntimeController {
       detail: `已回复客户（${source}）`,
       updatedAt: now,
     };
+    // 正文与七鱼实际发送内容一致。上传回执只进入元数据，避免下一次巡检将回读当成新回复。
+    const upload = expectedImages ? ` · 截图上传确认 ${sentImages}/${expectedImages}` : '';
     this.appendSessionMessage(sessionId, title, {
       role: 'ai',
       text: replyText,
       evidence:{workflows,sources:sources.slice(0,4),expectedImages,sentImages,source,
         hasVideo:/https:\/\/weixin\.qq\.com\/sph\//.test(replyText)},
-      meta: `来源: ${source}${diagnosis ? ` | ${diagnosis}` : ''}`,
+      meta: `来源: ${source}${upload}${diagnosis ? ` | ${diagnosis}` : ''}`,
     });
   }
 
