@@ -187,7 +187,8 @@ jobs:
           echo ""
           timeout 15s docker exec -i guangpu-ai-rpa node --input-type=module - service "${GITHUB_SHA}" "${TOPIC_B64}" < deploy/notify-deployment.mjs || echo "::warning::客服部署通知未确认"
           if [ "${DRY_RUN_MEDIA_CHECK}" = "true" ]; then
-            docker cp deploy/media-check guangpu-ai-rpa:/app/
+            docker exec guangpu-ai-rpa mkdir -p /app/deploy/media-check
+            docker cp deploy/media-check/. guangpu-ai-rpa:/app/deploy/media-check/
             timeout 210s docker exec guangpu-ai-rpa node deploy/media-check/check.mjs
           fi
           EOF
