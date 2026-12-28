@@ -5,6 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import {createServer} from 'node:http';
 import Fastify from 'fastify';
+import {groupMessage} from '../src/ai/groupMention.js';
+import {registrationReply} from '../src/ai/registrationTicket.js';
 import {rejectsScreenshot} from '../src/ai/conversation.js';
 import {evaluateMessageGuard} from '../src/ai/guard.js';
 import {loadConfig} from '../src/config/env.js';
@@ -1375,4 +1377,87 @@ test('复诊、打印和医保追问按上一次的实际操作继续核对',asy
  await ask('code','医保对码在哪里');
  const warning=await ask('code','提示不合规怎么办');
  assert.deepEqual(warning.workflowIds,['医保对码提醒']);assert.match(warning.replyText,/规格.*厂家/);
+});
+
+const ticketSetup = () => ({...serviceSetup(),store:new InMemorySessionStore(),
+  replyGenerator:{async generateReply(){return '[NEED_HANDOFF]'}}});
+
+const receipt = {module:'未知',page:'未知',summary:'门诊挂号凭证的实物照片，客户咨询如何修改打印版式（从50改为80）',
+  reason:'',errorText:'',issueType:'need_more_info'} as const;
+
+test('R16 挂号凭证实拍图和单独催问，分步补充、无问诊配图、连续催问不重发', async()=>{
+  const deps = ticketSetup();
+  const bot = new ReplyOrchestrator({...deps,visionAnalyzer:{async analyze(){return receipt}}});
+  const input = {sessionId:'reg',uid:'u',speaker:'客户甲',userText:'这个50能改成80吗？'};
+  const d = await bot.decide({...input,images:['fake']});
+  assert.equal(d.action,'reply');
+  assert.match(d.replyText,/只支持 58 mm.*不能改成 80 mm.*【挂号预约】.*患者/);
+  assert.doesNotMatch(d.replyText,/问诊|收费|设置|候诊/);
+  assert.deepEqual(d.workflowIds,['挂号小票']);
+  assert.equal(d.replyImages?.length??0,0);
+  bot.recordExchange('reg',input.userText,d.replyText,undefined,true,d.vision,{speaker:input.speaker,workflowIds:d.workflowIds});
+  const ping = {...input,userText:'@宇宇（无法接入语音）'};
+  const next = await bot.decide(ping);
+  assert.equal(next.action,'reply');
+  assert.match(next.replyText,/指定医生.*候诊.*【打印】.*【保存】左边/);
+  assert.doesNotMatch(next.replyText,/58|80|挂号预约|语音|病历|问诊|收费/);
+  assert.equal(next.replyImages?.length??0,0);
+  bot.recordExchange('reg',ping.userText,next.replyText,undefined,false,undefined,{speaker:input.speaker,workflowIds:next.workflowIds});
+  assert.equal((await bot.decide(ping)).action,'silent');
+  assert.doesNotMatch(JSON.stringify(deps.store.getHistory('reg')),/无法接入语音/);
+  const other = await bot.decide({...ping,speaker:'客户乙'});
+  assert.equal(other.action,'reply');
+  assert.doesNotMatch(other.replyText,/挂号|语音|候诊|打印/);
+});
+
+test('R16 挂号小票只按当前患者信息判断，不拿候诊人数或导航当作证据', async()=>{
+  const page = {...receipt,summary:'挂号预约弹窗',module:'挂号预约',state:'已选医生，患者状态候诊',visibleActions:['打印','保存']};
+  const bot = new ReplyOrchestrator({...ticketSetup(),visionAnalyzer:{async analyze(){return page}}});
+  const d = await bot.decide({sessionId:'print',uid:'u',userText:'怎么打印？',images:['fake']});
+  assert.equal(d.action,'reply');
+  assert.match(d.replyText,/直接点.*【保存】左边的【打印】/);
+  assert.equal(d.replyImages?.length??0,0);
+  for (const state of ['已选医生，状态统计 已诊16 候诊1','已选医生，候诊 1','未选择医生，患者状态候诊','医生已选，患者已诊']){
+    assert.doesNotMatch(registrationReply('怎么打印？',{...page,state})!,/直接点/);
+  }
+  assert.doesNotMatch(registrationReply('怎么打印？',{...page,disabledOrMissingControls:['打印灰色']})!,/直接点/);
+  assert.match(registrationReply('怎么打印？',{...page,state:'未选择医生'})!,/先指定医生/);
+  assert.match(registrationReply('挂号小票怎么打')!,/挂号预约.*患者.*指定医生.*候诊.*打印/);
+  assert.match(registrationReply('在哪儿',undefined,'排队小票怎么打')!,/保存.*左边/);
+  assert.match(registrationReply('挂号凭证能调到80吗')!,/58 mm/);
+  for (const q of ['挂号单怎么修改','怎么开通AI语音病历','收费小票怎么打印','处方打印','怎么改密码','挂号预约如何退号','找不到库存','这个怎么登录']){
+    assert.equal(registrationReply(q,undefined,'挂号小票怎么打'),undefined,q);
+  }
+  assert.equal(registrationReply('怎么挂号',page),undefined);
+  assert.match(registrationReply('挂号后排出来的小票能选80吗')!,/58 mm/);
+  assert.match(registrationReply('挂号小票改到80')!,/58 mm/);
+  assert.match(registrationReply('',{...page,stepTransition:'next_step'},'挂号小票怎么打')!,/直接点/);
+  assert.equal(registrationReply('怎么打印',{...page,conflict:true}),undefined);
+});
+
+test('R17 群昵称的语音状态不作为新问题，保留真正的语音咨询和合并消息',()=>{
+  for (const name of ['@宇宇（无法接入语音）','＠客服 (无法接入语音)？','@客服','@小王 @小林','@客服\n@小王']){
+    assert.equal(groupMessage(name).ping,true,name);
+  }
+  for (const [raw,text] of [
+    ['@客服（无法接入语音）怎么开通AI语音病历','怎么开通AI语音病历'],
+    ['@小王挂号小票怎么打','挂号小票怎么打'],
+    ['@小王 挂号小票怎么打','挂号小票怎么打'],
+    ['能改成80吗\n@客服（无法接入语音）','能改成80吗'],
+    ['@客服（无法接入语音）对接一下服务，老师已开通','对接一下服务，老师已开通'],
+    ['无法接入语音怎么办','无法接入语音怎么办'],
+    ['@客服 转人工','转人工'],['abc@test.cn','abc@test.cn']
+  ]) assert.deepEqual(groupMessage(raw),{text,ping:false});
+});
+
+test('R17 催问可纠正历史错误指引，新提问不延续挂号流程',async()=>{
+  const bot = new ReplyOrchestrator(ticketSetup());
+  bot.recordExchange('old','挂号小票从50改到80','到【问诊】或【收费】改成80',undefined,false,undefined,{speaker:'甲'});
+  const input = {sessionId:'old',uid:'u',speaker:'甲',userText:'@客服（无法接入语音）'};
+  const d = await bot.decide(input);
+  assert.equal(d.action,'reply');
+  assert.match(d.replyText,/更正.*只支持 58.*挂号预约.*候诊/);
+  assert.equal(d.replyImages?.length??0,0);
+  const change = await bot.decide({...input,userText:input.userText+'怎么开通AI语音病历'});
+  if(change.action==='reply') assert.doesNotMatch(change.replyText,/挂号预约|候诊|58 mm/);
 });

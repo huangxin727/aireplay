@@ -1,4 +1,6 @@
 import { billingNavigation } from './billingNavigation.js';
+import { groupMessage, groupReminder } from './groupMention.js';
+import { registrationReply, isRegistrationTicket } from './registrationTicket.js';
 import { uploadCounts } from './screenEvidence.js';
 import { billingEvidence, billingOperation, billingRecovery, billingFlow, billingScreen, billingStep } from './billingSupport.js';
 import { billingFacts } from '../domain/billingProgress.js';
@@ -587,6 +589,9 @@ export class ReplyOrchestrator {
     /** 内部复合问题拆解子调用标记，避免递归拆分 */
     subCall?: boolean;
   }): Promise<OrchestratorDecision> {
+    const mention = groupMessage(input.userText);
+    const reminder = mention.ping && !input.images?.length && !input.expectedImages;
+    input = {...input, userText:reminder ? groupReminder : mention.text};
     const corrected = correctedIntent(input.userText);
     if (corrected && !evaluateMessageGuard(input.userText).shouldHandoff && !detectUserRejectsAi(input.userText)) {
       input = {...input, userText:corrected, priorSolution:{steps:[],reopened:true}};
@@ -615,7 +620,13 @@ export class ReplyOrchestrator {
     const resume=!speakerSwitched && canResume(stored,input.userText,Date.now()) && !input.images?.length && !input.expectedImages;
     const brief=!speakerSwitched && !input.subCall && !input.priorSolution?.reopened && !revision && !saved?.pendingTopics?.length &&
       (resume || (saved && !startsNewTask(messages,input.userText))) ? stored : undefined;
-    let decision = await this.decideInternal(input,brief);
+    let decision = await this.decideInternal(input,brief,reminder);
+    // 纯催问没有提供新的配图依据。挂号凭证绝不搭配通用问诊、收费手册图。
+    if (decision.action==='reply' && decision.replyImages?.length &&
+        (reminder || isRegistrationTicket(input.userText) || isRegistrationTicket(decision.vision?.summary ?? '') ||
+         decision.workflowIds?.includes('挂号小票'))) {
+      decision = {...decision,replyImages:undefined};
+    }
     // 统一检查规则、视觉和模型产生的问句。只读决策前的快照，不能把待发送问题当作已问。
     if(brief && decision.action==='reply' && !decision.collectHandoffId && !decision.pendingTopics?.length &&
       !decision.replyImages?.length && !decision.guideScope && !/https?:\/\//.test(decision.replyText) &&
@@ -676,7 +687,7 @@ export class ReplyOrchestrator {
     deferState?: boolean;
     /** 内部复合问题拆解子调用标记，避免递归拆分 */
     subCall?: boolean;
-  },brief?:TaskBrief): Promise<OrchestratorDecision> {
+  },brief?:TaskBrief,reminder=false): Promise<OrchestratorDecision> {
     const { config, store, replyGenerator, visionAnalyzer } = this.deps;
     const kbRetriever = this.deps.getKbRetriever ? this.deps.getKbRetriever() : this.deps.kbRetriever;
     const { sessionId, uid, images } = input;
@@ -743,7 +754,7 @@ export class ReplyOrchestrator {
     const answerFollowUp = !pendingList.length && !followUp && !images?.length && !input.expectedImages
       && (Boolean(referencedSteps) || !!resumed || (
         ((previous?.role === 'user' && lastStaff?.role === 'assistant') || prevDiagnosis?.fromStaff)
-        && (Object.keys(facts).length>0 || isAnswerContinuation(input.userText, [previous?.content, prevDiagnosis?.goal].join(' ')))
+        && (reminder || Object.keys(facts).length>0 || isAnswerContinuation(input.userText, [previous?.content, prevDiagnosis?.goal].join(' ')))
       ));
     let activeDiagnosis = mergeDiagnosis(prevDiagnosis, {...extractDiagnosisPatch(diagText), ...facts});
     const progressText=()=>briefProgress(observeProgress(brief,activeDiagnosis,diagText,Date.now()));
@@ -1082,6 +1093,30 @@ export class ReplyOrchestrator {
             replyText: '我请同事核对这笔退款进度。请先查看原支付渠道的退款记录，保留原单，不用重复申请。'
           });
         return handoff(guard.reason ?? '命中转人工规则');
+      }
+    }
+
+    const recentTurn = previous?.role==='user' && lastStaff?.role==='assistant' &&
+      Date.now()-lastStaff.timestamp < FOLLOW_UP_WINDOW_MS && !speakerSwitched && !topicReset;
+    const ticketStep = (image?:VisionAnalysis): OrchestratorDecision | undefined => {
+      if (pendingList.length || activeCollectFlow || input.subCall || revision) return;
+      const prior = recentTurn ? [previous.content,prevDiagnosis?.workflowId,lastStaff.content].join(' ') : '';
+      const replyText = registrationReply(input.userText,image,prior,lastStaff?.content,reminder);
+      if (!replyText) return;
+      // R16 业务负责人确认的固定规则。仅关联对应的操作手册章节。
+      const hit = kbRetriever && stockEvidence(kbRetriever,'挂号小票',config.kb.minScore);
+      if (!input.deferState) store.resetClarificationCount?.(sessionId);
+      return {action:'reply',source:'kb_faq_direct',workflowIds:['挂号小票'],hits:hit?[hit]:[],replyText,vision:image};
+    };
+    if (!images?.length && !input.expectedImages) {
+      if (reminder && recentTurn && previous.content===groupReminder)
+        return {action:'silent',reason:'本轮已补充下一步，等待客户反馈'};
+      const ticket = ticketStep();
+      if (ticket) return ticket;
+      if (reminder) {
+        if (!recentTurn) return {action:'reply',source:'greeting',replyText:'在的，请问需要帮您处理什么问题？',hits:[]};
+        if (activeCollectFlow || pendingList.length || followUp)
+          return {action:'silent',reason:'客户催问，保留当前待办和上一次排查进度'};
       }
     }
 
@@ -1791,6 +1826,10 @@ export class ReplyOrchestrator {
       }
 
       if (traceDeletion([vision.page,vision.errorText,vision.summary].join(' '))) return preserveTraceOrder(vision);
+      if (images.length===1 && !checkingEdit) {
+        const ticket = ticketStep(vision);
+        if (ticket) return ticket;
+      }
       visual = interpretScreenshot(userText, vision, images.length);
       if (visual.conflict && visual.question) {
         vision = {...vision,conflict:true};
@@ -2669,6 +2708,7 @@ export class ReplyOrchestrator {
     if ((complex || queries.size) && hits.length) {
       contextParts.push('客户描述可能跨多个模块。请区分已确认的事实和待核实的原因，使用与当前操作和终端一致的资料。若资料只有相似问题，不能支持本次结论，请输出 [NEED_HANDOFF]。');
     }
+    if (reminder) contextParts.push('客户单独@客服催问，沿用刚才的问题，只补充尚未说明的下一步，不重复上一条回答，不另起新话题。');
     if (answerFollowUp || task) {
       contextParts.push('【多轮续问上下文】'+(task ?? '')+'。优先处理客户最新的补充或纠正。客服建议不代表客户已经尝试，勿重复询问已提供的信息或复读旧步骤。仅以正式资料为操作依据。');
     }
@@ -2960,6 +3000,8 @@ export class ReplyOrchestrator {
   ): void {
     const now = Date.now();
     const store=this.deps.store;
+    const mention = groupMessage(userText);
+    userText = mention.ping && !hadImage ? groupReminder : mention.text;
     // 催问回执留在七鱼会话记录里，不占用下一次回答对应的诊断轮次。
     if (meta?.clarification && assistantText === waitingReply && isWaitingPing(userText)) return;
     const messages = store.getHistory(sessionId);

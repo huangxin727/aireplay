@@ -14,6 +14,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium, type BrowserContext, type Frame, type Locator, type Page } from 'playwright';
+import { groupMessage } from '../ai/groupMention.js';
 import type { ReplyOrchestrator } from '../ai/orchestrator.js';
 import { transcribeAudioBuffer, type AsrTranscribeParams } from '../ai/asr.js';
 import type { VisionAnalysis } from '../ai/vision.js';
@@ -144,11 +145,6 @@ export interface WorkbenchRpaDeps {
   selectors?: QiyuWorkbenchSelectors;
   alertNotifier?: AlertNotifier;
   transcribeAudio?: (params: AsrTranscribeParams) => Promise<string | null>;
-}
-
-/** 清理企微群聊中开头的 "@机器人名 " 前缀，便于知识库检索 */
-function stripLeadingMention(text: string): string {
-  return text.replace(/^@[^\s@]+\s+/g, '').trim();
 }
 
 /** 去除空白与换行符用于比对 AI 自身发出的消息（防止七鱼折叠换行导致误判为真人回复） */
@@ -1748,7 +1744,7 @@ export class QiyuWorkbenchRpa {
     if (!work && !this.debounce.ready(sessionId, fingerprint, effectiveDebounceMs)) {
       // 保留已处理的指纹，合并完成前不把新消息记成已回复。
       this.lastVisitorFingerprint.set(sessionId, lastFp ?? '');
-      const mergedPreviewText = stripLeadingMention(turn.text);
+      const mergedPreviewText = groupMessage(turn.text).text || turn.text;
       const mergedDisplay =
         mergedPreviewText && turn.imageUrls.length > 0
           ? `${mergedPreviewText} [+${turn.imageUrls.length}张图片]`
@@ -1780,11 +1776,13 @@ export class QiyuWorkbenchRpa {
       return true;
     }
     const combinedText = turn.text;
-    const cleanText = stripLeadingMention(combinedText);
+    const mention = groupMessage(combinedText);
+    // 单独 @ 是催问。保留原消息以区分空白输入，昵称不参与知识库检索。
+    const cleanText = mention.ping && !turn.imageUrls.length ? combinedText : mention.text;
     const diagnosis = this.deps.store.getDiagnosisState?.(sessionId);
     const evidence = diagnosis?.visualTrail?.at(-1);
     // 已识别页面的旧图不能作为本轮新截图再次判断“连续两次报错”。
-    const pending = sameSpeaker && !latestMsg.priorSolution?.reopened && Boolean(this.deps.store.getClarificationCount?.(sessionId)) &&
+    const pending = !mention.ping && sameSpeaker && !latestMsg.priorSolution?.reopened && Boolean(this.deps.store.getClarificationCount?.(sessionId)) &&
       !startsNewTask(history, cleanText) && !diagnosis?.pendingTopics?.length &&
       !evidence?.page && !evidence?.errorText;
     const rawImageUrls = resolveTurnImages(turn, history.at(-2), pending);
