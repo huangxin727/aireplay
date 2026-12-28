@@ -67,7 +67,7 @@ export function cleanAsrTranscript(raw: string): string | null {
 }
 
 /**
- * 调用阿里云百炼 OpenAI-compatible 音频接口（如 qwen-audio-3.0-asr-flash）转写语音字节流：
+ * 按配置选择百炼 Token Plan 语音接口或 OpenAI 兼容接口：
  * - 未启用、缺 Key、空音频或超大音频安全返回 null；
  * - 任何超时、网络、HTTP 或解析异常均吞掉并记 warn 日志，返回 null，绝不阻塞主流程。
  */
@@ -84,9 +84,36 @@ export async function transcribeAudioBuffer(params: AsrTranscribeParams): Promis
   const timeoutMs = Math.max(1000, Number.isFinite(config.timeoutMs) ? config.timeoutMs : 15000);
   const model = (config.model || 'qwen-audio-3.0-asr-flash').trim();
   const base64 = audioBuffer.toString('base64');
-  const dataUri = `data:audio/${format};base64,${base64}`;
 
   try {
+    const base = new URL(config.baseUrl.trim());
+    // Token Plan 的非实时 ASR 不能用聊天接口。保持现有区域和密钥，不跨服务重试。
+    if (model === 'qwen-audio-3.0-asr-flash' && base.protocol === 'https:' &&
+        /^token-plan\.[a-z0-9-]+\.maas\.aliyuncs\.com$/.test(base.hostname)) {
+      const endpoint = new URL('/api/v1/services/aigc/multimodal-generation/generation', base);
+      const mime = format === 'mp3' ? 'mpeg' : format === 'm4a' ? 'mp4' : format;
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { Authorization: `Bearer ${config.apiKey.trim()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          input: { messages: [{ role: 'user', content: [
+            { type: 'input_audio', input_audio: { data: `data:audio/${mime};base64,${base64}` } },
+          ] }] },
+          parameters: { format },
+        }),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const result = await response.json() as { output?: { text?: string; sentence?: { text?: string } } };
+      const text = result.output?.text || result.output?.sentence?.text;
+      return typeof text === 'string' ? cleanAsrTranscript(text) : null;
+    }
+
     const client = new OpenAI({
       apiKey: config.apiKey.trim(),
       baseURL: config.baseUrl.trim(),
@@ -98,7 +125,7 @@ export async function transcribeAudioBuffer(params: AsrTranscribeParams): Promis
       {
         type: 'input_audio',
         input_audio: {
-          data: dataUri,
+          data: `data:audio/${format};base64,${base64}`,
           format,
         },
       },
@@ -126,7 +153,10 @@ export async function transcribeAudioBuffer(params: AsrTranscribeParams): Promis
     const raw = completion.choices[0]?.message?.content ?? '';
     return cleanAsrTranscript(raw);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    // 避免把上游返回的原始音频、密钥或客户文本写到日志。
+    const msg = err instanceof OpenAI.APIError ? err.status ?? 'APIError'
+      : err instanceof Error && /^HTTP \d{3}$/.test(err.message) ? err.message
+      : err instanceof Error ? err.name : 'unknown';
     console.warn(`[asr] 云端语音转写失败，已安全降级: ${msg}`);
     return null;
   }

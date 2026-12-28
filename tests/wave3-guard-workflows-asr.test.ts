@@ -20,6 +20,35 @@ function createIsolatedConfig() {
   return cfg;
 }
 
+test('Token Plan 语音和视频音轨按原区域走原生 ASR 接口，失败不重试或记录原文', async t => {
+  const config = { enabled: true, baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+    apiKey: 'test-key', model: 'qwen-audio-3.0-asr-flash', timeoutMs: 5000 };
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const warn = t.mock.method(console, 'warn', () => {});
+  t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
+    requests.push({ url: String(url), init });
+    if (requests.length === 1) return Response.json({ output: { text: '挂号小票在哪里打印' } });
+    if (requests.length === 2) return Response.json({ output: { sentence: { text: '采购入库审核失败' } } });
+    return new Response('private-audio-details', { status: 400 });
+  });
+  const voice = { config, audioBuffer: Buffer.from('ID3test'), mimeType: 'audio/mpeg' };
+  assert.equal(await transcribeAudioBuffer(voice), '挂号小票在哪里打印');
+  assert.equal(requests[0].url, 'https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation');
+  assert.equal(requests[0].init?.redirect, 'error');
+  assert.deepEqual(JSON.parse(String(requests[0].init?.body)), {
+    model: config.model, parameters: { format: 'mp3' },
+    input: { messages: [{ role: 'user', content: [{ type: 'input_audio',
+      input_audio: { data: 'data:audio/mpeg;base64,' + voice.audioBuffer.toString('base64') } }] }] },
+  });
+  const clip = { config, audioBuffer: Buffer.from('RIFFtestWAVE'), mimeType: 'audio/wav' };
+  assert.equal(await transcribeAudioBuffer(clip), '采购入库审核失败');
+  assert.equal(JSON.parse(String(requests[1].init?.body)).parameters.format, 'wav');
+  assert.equal(await transcribeAudioBuffer(clip), null);
+  assert.equal(requests.length, 3);
+  assert.match(String(warn.mock.calls[0].arguments), /400/);
+  assert.doesNotMatch(String(warn.mock.calls[0].arguments), /private-audio-details|test-key/);
+});
+
 test('asr.ts：音频格式识别、文本清理、未启用/空数据降级与 OpenAI-compatible 正常/异常调用', async () => {
   // 1. MIME 与魔数识别
   assert.equal(detectAudioFormat('audio/mpeg'), 'mp3');
