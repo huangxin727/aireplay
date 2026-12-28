@@ -4,7 +4,7 @@ type PreparedDecision = OrchestratorDecision & { mediaText?: string };
 
 interface PendingDecision {
   turn: string;
-  vision: boolean;
+  media: boolean | 'voice';
   readyAt?: number;
   state: 'queued' | 'running' | 'failed' | 'ready';
   run: () => Promise<PreparedDecision>;
@@ -21,6 +21,7 @@ export class SessionDecisions {
   private running = 0;
 
   private visionRunning = 0;
+  private voiceRunning = 0;
   private capacity: number;
   private successes = 0;
   private cooldownUntil = 0;
@@ -39,10 +40,17 @@ export class SessionDecisions {
       this.capacity = this.limit;
       this.successes = 0;
       this.cooldownUntil = Date.now() + 30_000;
-    } else if (Date.now() >= this.cooldownUntil && this.running >= this.capacity && ++this.successes >= 3) {
+    } else if (Date.now() >= this.cooldownUntil &&
+      (this.running >= this.capacity || (this.visionRunning >= this.capacity - 1 && this.hasQueuedVision())) &&
+      ++this.successes >= 3) {
       this.capacity = Math.min(this.ceiling, this.capacity + 2);
       this.successes = 0;
     }
+  }
+
+  private hasQueuedVision() {
+    for (const job of this.items.values()) if (job.state === 'queued' && job.media === true) return true;
+    return false;
   }
 
   clear() { this.items.clear(); }
@@ -89,11 +97,11 @@ export class SessionDecisions {
     return false;
   }
 
-  async prepare(id: string, turn: string, run: PendingDecision['run'], vision = false, fastWaitMs = 120) {
+  async prepare(id: string, turn: string, run: PendingDecision['run'], media: boolean | 'voice' = false, fastWaitMs = 120) {
     const existing = this.get(id);
     if (existing?.turn === turn && !(existing.state === 'failed' && existing.retryAt && Date.now() >= existing.retryAt)) return existing;
     const item: PendingDecision = {
-      turn, run, vision, state:'queued',
+      turn, run, media, state:'queued',
       attempts: existing?.turn === turn ? existing.attempts + 1 : 1,
     };
     this.items.set(id,item);
@@ -107,13 +115,20 @@ export class SessionDecisions {
   }
 
   private startNext(): Promise<void> | undefined {
-    if (this.running >= this.capacity) return;
+    if (this.running >= this.ceiling) return;
     for (const id of this.items.keys()) {
       const item = this.get(id);
       if (item?.state !== 'queued') continue;
-      // 截图独立限流，留出至少一个文字席位。按队列顺序选取可运行任务。
-      if (item.vision && this.visionRunning >= Math.max(1, Math.min(4, this.capacity - 1))) continue;
-      if (item.vision) this.visionRunning++;
+      // 纯语音不占看图名额。最多额外两路，慢请求或限流后回到共享上限。
+      const voice = item.media === 'voice';
+      if (voice && this.voiceRunning >= 2) continue;
+      const extra = Date.now() >= this.cooldownUntil ? this.voiceRunning + Number(voice) : 0;
+      const limit = Math.min(this.ceiling, this.capacity + extra);
+      if (this.running >= limit) continue;
+      if (item.media && this.voiceRunning + this.visionRunning >= Math.max(1, limit - 1)) continue;
+      if (item.media === true && this.visionRunning >= Math.max(1, Math.min(4, this.capacity - 1))) continue;
+      if (item.media === true) this.visionRunning++;
+      if (voice) this.voiceRunning++;
       item.state = 'running';
       this.notify?.(id,'running');
       this.running++;
@@ -143,9 +158,10 @@ export class SessionDecisions {
           this.completed(item.state === 'ready', item.elapsed);
           this.notify?.(id,item.state);
         }
-        if (item.vision) this.visionRunning--;
+        if (item.media === true) this.visionRunning--;
+        if (voice) this.voiceRunning--;
         this.running = Math.max(0, this.running - 1);
-        while (this.running < this.capacity) {
+        while (this.running < this.ceiling) {
           if (!this.startNext()) break;
         }
       });

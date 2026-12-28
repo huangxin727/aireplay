@@ -135,6 +135,26 @@ test('填写期间被归档、人工接管或追加消息，旧草稿不写入�
 });
 
 
+test('纯语音不被看图积压阻塞，同时保留文字席位，限流后不再额外扩容',async()=>{
+  const {SessionDecisions}=await import('../src/rpa/sessionDecisions.js');
+  const jobs=new SessionDecisions(4,75000,8);
+  const running=new Map<string,(fail?:boolean)=>void>();
+  const add=(id:string,kind:boolean|'voice')=>jobs.prepare(id,id,()=>new Promise((resolve,reject)=>{
+    running.set(id,fail=>{running.delete(id);if(fail)reject(Error('限流'));else resolve({action:'silent',reason:'测试'});});
+  }),kind,0);
+  await Promise.all(Array.from({length:6},(_,i)=>add('图'+i,true)));
+  await Promise.all(Array.from({length:4},(_,i)=>add('语音'+i,'voice')));
+  await add('文字',false);
+  assert.deepEqual([...running.keys()],['图0','图1','图2','语音0','语音1','文字']);
+  running.get('语音0')!(true);
+  running.get('语音1')!();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(running.size,4);
+  assert.equal(running.has('语音2'),false);
+  jobs.clear();
+  for(const end of running.values())end();
+});
+
 test('截图积压时文字仍能执行，持续成功可升至八路，失败后回落到四路',async()=>{
   const {SessionDecisions}=await import('../src/rpa/sessionDecisions.js');
   const jobs=new SessionDecisions(4,75000,8);
@@ -305,6 +325,23 @@ test('同轮语音和截图并行准备，语音倒序完成也按原始顺序�
   assert.deepEqual(input.images,['image']);
 });
 
+test('R01 连发语音仅在明确处方模板语境下纠正同音词',async()=>{
+  for(const second of ['几种药开成一个处方','设备在哪里打开']) {
+    const {api,session,messages,visit,bubble}=desk();
+    api.deps.config.asr.enabled=true;
+    const id='session-4';
+    session(id);
+    messages.set(id,['MQ==','Mg=='].map((data,i)=>({
+      ...bubble('[客户发送了语音消息]'),messageId:String(i),audioUrls:['data:audio/wav;base64,'+data],
+    })));
+    api.transcribeAudio=async({audioBuffer}:{audioBuffer:Buffer})=>String(audioBuffer)==='1'?'个人模板，厨房这个咋开':second;
+    let input='';
+    api.deps.orchestrator.decide=async(request:{userText:string})=>{input=request.userText;return {action:'silent',reason:'测试'};};
+    await visit(id);
+    assert.ok(input.includes(second.includes('药')?'处方这个咋开':'厨房这个咋开'));
+  }
+});
+
 test('视频链接更新触发新一轮，只有抽到的帧能作为看图依据，无法读取时回到原有引导',async()=>{
   const {api,session,messages,visit,bubble,runtime}=desk();
   api.deps.config.vision.enabled=true;
@@ -321,11 +358,30 @@ test('视频链接更新触发新一轮，只有抽到的帧能作为看图依�
   await visit(id);
   assert.deepEqual(seen[0].images,['first','last']);
   assert.equal(seen[0].expectedImages,2);
+  assert.equal(seen[0].recordingOnly,true);
   assert.match(seen[0].userText,/打印按钮在哪里/);
   msg.videoUrls=['blob:two'];
   await visit(id);
   assert.equal(seen.length,1);
   assert.match(runtime.getSessionDetail(id)!.pendingDraft!.text,/截图|截一张/);
+});
+
+test('同轮截图和录屏不合并为一张图，长段无关背景音不覆盖客户问题',async()=>{
+  const {api,session,messages,visit,bubble}=desk();
+  api.deps.config.vision.enabled=true;
+  const seen:any[]=[];
+  api.fetchImagesAsDataUrls=async()=>['photo'];
+  api.deps.orchestrator.decide=async (request:any)=>{seen.push(request);return {action:'silent',reason:'测试'}};
+  for(const [i,speech] of ['孩子今天体育课安排在下午，家长请早点来接。','家长给孩子挂号后，这个打印按钮点不了。'].entries()){
+    const id='session-'+(i+50);
+    session(id);
+    messages.set(id,[{...bubble('这个怎么处理[客户发送了视频/录屏]'),imageUrls:['photo'],videoUrls:['blob:one']}]);
+    api.analyzeClip=async()=>({frames:['last'],speech});
+    await visit(id);
+    assert.equal(seen[i].recordingOnly,false);
+    assert.deepEqual(seen[i].images,['photo','last']);
+    assert.equal(seen[i].userText.includes(speech),i===1);
+  }
 });
 
 test('媒体任务被接管后不会进入编排器、发送或生成草稿',async()=>{

@@ -257,7 +257,8 @@ export function parseVision(raw: string, count = 1): VisionAnalysis {
     page: matchedPage,
     ...(pageTitle ? { pageTitle } : {}),
     terminal: terminals.find(t=>t===data.terminal) ?? '未知',
-    state: field('state',40), focus: field('focus',40),
+    // 录屏常先描述选中行，再写处方状态，40 字容易把“已退费”或后面的例外截断。
+    state: field('state',100), focus: field('focus',40),
     difference: count > 1 ? field('difference') : '',
     conflict: data.conflict !== undefined && data.conflict !== false,
     ...(visibleActions.length ? { visibleActions } : {}),

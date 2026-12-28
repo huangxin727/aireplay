@@ -1,4 +1,4 @@
-import { labTemplate, labTruncated, packCorrection } from '../domain/confirmedRules.js';
+import { deliveryRules, labTemplate, labTruncated, packCorrection } from '../domain/confirmedRules.js';
 import type { StockChapter } from './stockEvidence.js';
 import type { SessionDiagnosisState, VisualEvidence } from '../store/memoryStore.js';
 import type { SupportStep } from './stockSupport.js';
@@ -92,6 +92,44 @@ type Input = {
 
 const useful = (s?: string) => !!s?.trim() && !/^(未知|无|不清楚|未识别|无法判断)$/.test(s.trim());
 
+// R19/R20 先区分同一批货是否已入库和导入数量差异。列表上的筛选状态不能证明已过账。
+function deliveryFollowUp(t: string, state?: SessionDiagnosisState, v?: VisionAnalysis): FollowUp | undefined {
+  if (v && v.page !== '采购入库' && v.page !== '库存信息' && v.page !== '未知') return;
+  const fields = [v?.pageTitle,v?.state,v?.popupErrorText,v?.errorText,v?.formAnomaly].join(' ');
+  if (/未到货|没到货|货没到|未收到货|没收到货|取消发货|没发货|部分入库|只入了|权限|退货|单位|换算|追溯码|码数|应采|已采|详情为空|入库失败|入库报错|待发药|销售|退药|另一笔|换个问题/.test(t + fields)) return;
+  const follow = state?.askedSlots?.includes('deliveryQuantity') &&
+    state.lastReply?.includes('进货数量') && !v;
+  const detail = t.replace(/^\[客户语音转文字\][:：]/,'');
+  const physical = /实物|实际(?:到货|收到|数量)|清点|实际的|到货数量/.test(detail);
+  const ordered = /进货|采购数量|订单数量/.test(detail);
+  const short = follow && /实物|实际|到货|清点|进货|采购|订单/.test(detail) &&
+    /^(?:是|和|跟|与|对不上|不符|不对|的|实物|实际|收到|到货|清点|进货|采购|订单|数量|[，,。！!？?])+$/.test(detail);
+  const delivery = /发货单|随货同行单/.test(t + fields) ||
+    (v?.page === '采购入库' && /发货单/.test(v.summary));
+  const mismatch = /数量.{0,9}(?:不对|不一[样致]|不符|对不上|有误|错了)|(?:对不上|不符合).{0,6}数量/.test(t);
+  const posted = /已经?(?:手动|全部|完成)?入库|入了库|(?<!待)入库了|入过库|拍单入过|入库完成/.test(t) &&
+    !/未入库|没.{0,4}入库|未提交|没提交|是否|不知道|不确定|是不是|未完成/.test(t);
+  if (!mismatch && !posted && v?.page==='采购入库' && /药师帮/.test(fields+v.summary) &&
+      /待入库/.test(fields) && /(?:直接|可以|能不能).{0,6}点.{0,4}入库|点入库.{0,6}可以/.test(t) &&
+      !v.errorText && !v.popupErrorText && !v.disabledOrMissingControls?.some(s=>s.includes('入库')))
+    return {guide:{id:'订单入库防重',chapters:['订单空表','库存变动'],
+      text:'先看这笔货有没有通过拍单或码上放心入库。已经入过的，只把【待入库】改为【已手动入库】。确认货已收到、还没入库，才点对应订单的【入库】，核对药品和数量。'}};
+  if ((delivery && mismatch) || short) {
+    if (!physical && !ordered && !short && !state?.askedSlots?.includes('deliveryQuantity'))
+      return {slot:'deliveryQuantity',question:'发货单上的数量，是和实际收到的药品数量对不上，还是和进货数量对不上？'};
+    if (!physical && !ordered && !short) return;
+    const resume = !posted && !short && /去录入/.test(fields) && /未提交|未完成录入|暂未提交/.test(fields)
+      && !v?.disabledOrMissingControls?.some(s=>s.includes('去录入'));
+    return {guide:{id:'发货单数量核对',chapters:['数量调整'],
+      text:deliveryRules.quantity+(resume ? deliveryRules.resume : '已经入库的不用重复入库。')+deliveryRules.adjust}};
+  }
+  if (!mismatch && /待入库/.test(t + fields) && !/未提交|草稿|没有入库|尚未入库|还没入库|未完成入库|未入库/.test(t + fields) &&
+      (posted || /库存.{0,12}(?:看到|看得到|有数量|有了)/.test(t))) {
+    const explicit = posted && /拍单|码上放心|手动入库|手工入库|其他方式|其它方式/.test(t) && /药师帮|发货单|订单导入/.test(t+fields);
+    return {guide:{id:'待入库查重',chapters:['库存变动'],text:explicit ? deliveryRules.marked : deliveryRules.check}};
+  }
+}
+
 // 识别到不同的页面、状态、按钮、弹窗或终端才视为新线索。自然语言摘要变化不算进展。
 export function newScreenEvidence(v?: VisionAnalysis, old?: VisualEvidence) {
   if (!v || v.conflict || v.stepTransition === 'unrelated' || v.issueType === 'system_bug') return false;
@@ -167,12 +205,45 @@ export function diagnosticFollowUp({
   )
     return;
   const prev = previous.replace(/\s+/g, '');
+  if (!fallback) {
+    const receipt = deliveryFollowUp(t,state,v);
+    if (receipt) return receipt;
+  }
   const seen = (slot: string) => state?.askedSlots?.includes(slot);
   const ask = (slot: string, question: string): FollowUp | undefined =>
     seen(slot) || state?.lastReply === question ? undefined : { slot, question };
+  // 转写可能把产品名听错，不能仅凭“上传未完成”就带客户去重新上传或改开关。
+  if (!v && !prev && t.startsWith('[客户语音转文字]')) {
+    if (/进仓|退仓/.test(t) && /模板/.test(t) && !/处方|病历|打印|收费/.test(t))
+      return ask('voiceDeviceTemplate','您说的“进仓”是指设备没有自动进样吗？请发一下设备型号或屏幕上的提示。');
+    if (/和以前|跟以前|按照以前/.test(t) && /检测|检验|血细胞/.test(t) && /一样/.test(t))
+      return ask('voiceDeviceTask','您想核对的是设备上的操作，还是在云诊里查看检验结果？');
+  }
+  if (!v && !prev && t.startsWith('[客户语音转文字]') && /上传未完成|未完成上传/.test(t) &&
+      !/追溯|码上放心|进销存|销售|发药|入库|处方|病历|盘存|检验/.test(t))
+    return ask('voiceUploadPage', '先别重复上传。请截一下显示“上传未完成”的位置，带上页面标题就行，患者信息可以遮住。');
+  if (v?.page === '库存信息' && /库存总(?:数|量).*\[录屏语音[^\]]*转文字\].*库存预警/.test(t) &&
+      !/可售|锁定|禁售|退药|退费/.test(t) && !/预警|总量/.test(v.focus ?? ''))
+    return ask('stockCountOrAlert', '您想改的是药品的实际库存数量，还是库存低于多少时提醒您？');
   const stop = (reason: string, notice: string): FollowUp => ({ reason, notice });
   const page = v?.pageTitle || v?.page || '';
   const error = v?.popupErrorText || v?.errorText || '';
+  if (!fallback && v?.page==='库存信息' && /药品(?:档案)?重复|重复建档|(?:商品|药品)已建档/.test(error) &&
+      !/删除|合并|退货|追溯码|重复入库/.test(t+error))
+    return {guide:{id:'重复建档核对',chapters:['重复建档'],
+      text:'图里提示已有档案。先核对通用名、厂家、品牌和包装规格。确实是同一款药就用原档案。若成分含量不同，按药盒标注填写真实含量和单位，不要随意改规格来绕过提示。'}};
+  if (!fallback && v?.page==='采购入库' && /码上放心.{0,6}单据详情为空/.test(error))
+    return {guide:{id:'发货单详情为空',chapters:['发货单筛选'],
+      text:'提示是“单据详情为空”。先别反复导入。在码上放心按供应商和日期查这张发货单，看有没有药品明细。若平台也缺明细，请供应商核对。若平台有明细，保留这条提示交售后核查。'}};
+  if (!fallback && !error && v?.page==='采购入库' && /码上放心/.test(t) &&
+      /暂无数据|明细.{0,6}空/.test(v.state ?? '') && /新增采购入库|新增入库/.test(page + v.summary) &&
+      !/已入库|重复|删除|单位|退货|上传|权限|绑定/.test(t))
+    return {guide:{id:'导入空表核对',chapters:['发货单筛选','库存变动'],
+      text:'画面里新增入库单的明细是空的。先查这批货有没有入库记录，已入库的别再导。没有记录，再打开【发货单导入】，按日期和供应商找这张单。若能找到但没有明细，先核对码上放心里的原单。'}};
+  if (!fallback && v?.page==='药房' && /角标|红色数字/.test([v.focus,v.state,v.summary].join(' ')) &&
+      /标识|角标|数字|红点|提醒/.test(t) && /去掉|消掉|消失|取消|关闭|隐藏/.test(t))
+    return {guide:{id:'药房角标核对',chapters:['库存变动','发药方式'],
+      text:'药房上的红色数字不能说明哪笔药没发。先看【药房】的待发列表，再对照【发药记录】。已经发过的不要再发，也别为了消掉数字去发药。'}};
   const observations = [page, v?.state, error, v?.formAnomaly].filter(Boolean).join(' ');
   const onScreen = !!v && newScreenEvidence(v, state?.visualTrail?.at(-1));
   const delivery = /发货单|码上放心.*(?:导入|导的)/.test(prev) || seen('deliveryRows');

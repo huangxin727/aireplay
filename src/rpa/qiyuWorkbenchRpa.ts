@@ -1899,7 +1899,7 @@ export class QiyuWorkbenchRpa {
     const useVideo = !!videoUrl && (this.deps.config.vision.enabled || this.deps.config.asr?.enabled);
     const visionImages = rawImageUrls.slice(useVideo ? -1 : -2);
     const needsVision = this.deps.config.vision.enabled && (visionImages.length>0 || !!videoUrl);
-    const isMedia = needsVision || useVideo || audioUrls.length>0;
+    const media = needsVision || useVideo ? true : audioUrls.length ? 'voice' : false;
     const collecting = sameSpeaker && !!diagnosis?.collectHandoffId && cleanText.includes(FILE_MEDIA_PLACEHOLDER);
     if (!work || work.state === 'failed') {
       const tasks = [audioUrls.length && '语音转写', useVideo && '提取录屏画面和声音',
@@ -1925,12 +1925,22 @@ export class QiyuWorkbenchRpa {
       if (voice.length > 0) {
         const original = text.replaceAll(VOICE_MEDIA_PLACEHOLDER,'').trim();
         const partial=voice.length < turnBubbles.filter(b=>b.text.includes(VOICE_MEDIA_PLACEHOLDER)).length;
-        text = [original,'[客户语音转文字]: '+voice.join('；'),partial?'[部分语音未转写]':''].filter(Boolean).join('\n');
+        const spoken = voice.join('；');
+        // 仅用同一轮其他语音中明确的处方、药品和模板语境纠正同音词，保留原始转写。
+        const transcript = /处方/.test(spoken) && /药/.test(spoken) && /模板/.test(spoken)
+          ? spoken.replace(/厨房(?=(?:这个|那个)?(?:怎么|咋)开|模板)/g,'处方') : spoken;
+        text = [original,'[客户语音转文字]: '+transcript,partial?'[部分语音未转写]':''].filter(Boolean).join('\n');
       }
       const frames = clip?.frames ?? [];
       if (frames.length || clip?.speech) {
         text = text.replaceAll(VIDEO_MEDIA_PLACEHOLDER,'').trim();
-        if (clip?.speech) text += (text?'\n':'')+'[录屏语音'+(clip.partial?'前60秒':'')+'转文字]: '+clip.speech;
+        // 客户已明确描述问题时，录屏里的长段背景谈话不应盖过正文或进入客户历史。
+        const speech = clip?.speech?.trim();
+        const background = frames.length && text.length >= 4 && speech && speech.length >= 16 &&
+          /作业|上课|体育课|家长|电视|男人|女人|孩子|老婆|老公|点赞|关注主播|直播间/.test(speech) &&
+          !/[?？0-9]|金额|余额|钱|账|费|收款|结算|价格|数量|退货|批号|缺货|盘点|供应商|模板|撤销|作废|不对|问题|如何|不了|权限|密码|售后|投诉|帮忙|能否|别动|不要|别点|暂停/.test(speech) &&
+          !/药|医|收费|退费|付款|支付|库存|[出入]库|采购|订单|单据|挂号|患者|病历|处方|打印|扫码|追溯|码上|发货|检验|化验|报错|系统|页面|提示|按钮|操作|点击|保存|修改|删除|显示|输入|下载|上传|登录|设置|电脑|手机|怎么|失败|人工|客服|远程/.test(speech);
+        if (speech && !background) text += (text?'\n':'')+'[录屏语音'+(clip?.partial?'前60秒':'')+'转文字]: '+speech;
         if (frames.length) text += (text?'\n':'')+'[客户录屏抽帧，'+
           (images.length?'最后一张为录屏画面':'按时间顺序')+'，只依据可见内容判断]';
       }
@@ -1948,10 +1958,11 @@ export class QiyuWorkbenchRpa {
         priorSolution:!turn.speaker && sameSpeaker ? latestMsg.priorSolution : undefined,
         images:needsVision ? [...images,...frames] : undefined,
         expectedImages:visionImages.length+frames.length,
+        recordingOnly:frames.length>0 && !rawImageUrls.length,
         deferState:true,
       });
       return {...result,mediaText:text};
-    }, isMedia, rows.length>1 ? 22 : 120);
+    }, media, rows.length>1 ? 22 : 120);
     if (!job?.result) {
       if (job?.state === 'failed') {
         job.failureShown = true;
@@ -4569,6 +4580,7 @@ export class QiyuWorkbenchRpa {
         audioBuffer:clip.audio,mimeType:'audio/wav',config:this.deps.config.asr,
       }).catch(()=>null) : null;
       if (!clip.frames.length && !speech) this.deps.runtime.addLog('warn','录屏未提取到可用画面或声音，将使用其他消息');
+      else if (clip.audio && !speech && valid()) this.deps.runtime.addLog('warn','录屏音轨未得到有效转写，本次仅依据画面和其他消息判断');
       return {frames:clip.frames,partial:clip.partial,speech};
     } catch {
       this.deps.runtime.addLog('warn','录屏读取失败，将使用本轮文字和截图或引导补充');

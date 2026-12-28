@@ -3,6 +3,7 @@ import { nextPublicStep, publicReminder } from './publicGuidance.js';
 import { receiptCashierReply } from './receiptCashier.js';
 import { groupMessage, groupReminder } from './groupMention.js';
 import { registrationReply, isRegistrationTicket } from './registrationTicket.js';
+import { deliveryRules, registrationTicket } from '../domain/confirmedRules.js';
 import { uploadCounts } from './screenEvidence.js';
 import { billingEvidence, billingOperation, billingRecovery, billingFlow, billingScreen, billingStep } from './billingSupport.js';
 import { billingFacts } from '../domain/billingProgress.js';
@@ -586,6 +587,8 @@ export class ReplyOrchestrator {
     speaker?: string;
     images?: string[];
     expectedImages?: number;
+    /** 本轮视觉输入全部来自同一条录屏，由附件处理代码标注。 */
+    recordingOnly?: boolean;
     /** 网页端在复核会话与消息后才提交接管、追问状态。 */
     deferState?: boolean;
     /** 内部复合问题拆解子调用标记，避免递归拆分 */
@@ -685,6 +688,7 @@ export class ReplyOrchestrator {
     speaker?: string;
     images?: string[];
     expectedImages?: number;
+    recordingOnly?: boolean;
     /** 网页端在复核会话与消息后才提交接管、追问状态。 */
     deferState?: boolean;
     /** 内部复合问题拆解子调用标记，避免递归拆分 */
@@ -1109,6 +1113,19 @@ export class ReplyOrchestrator {
         return {action:'reply',source:'kb_faq_direct',workflowIds:['小票收费员'],hits:[],replyText:cashier,vision:image};
       }
       const prior = recentTurn ? [previous.content,prevDiagnosis?.workflowId,lastStaff.content].join(' ') : '';
+      // 同问两种小票时分别核对资料，挂号的固定纸宽不适用于收费凭证。
+      if (!reminder && isRegistrationTicket(input.userText) && /(?:费用|收费)小票/.test(input.userText) &&
+          /尺寸|纸宽|纸张/.test(input.userText) && kbRetriever && !/退费|发票|打不|报错|故障|收费员/.test(input.userText)) {
+        const registration = registrationReply(input.userText.replace(/(?:费用|收费)小票/g,''), image);
+        const receipt = stockEvidence(kbRetriever,'打印标签',config.kb.minScore);
+        const ticket = stockEvidence(kbRetriever,'挂号小票',config.kb.minScore);
+        if (registration?.startsWith(registrationTicket.size) && receipt && ticket && /收费小票/.test(receipt.item.content)) {
+          const receiptText='收费小票在【收费】选已收患者，点【打印】→【设置】，找到“收费小票”调整纸张尺寸。';
+          if (!checkAnswer(receiptText,[sourceText(receipt)],[],input.userText))
+            return {action:'reply',source:'kb_faq_direct',workflowIds:['挂号小票'],hits:[ticket,receipt],vision:image,
+              replyText:registrationTicket.size+'\n'+receiptText};
+        }
+      }
       const replyText = registrationReply(input.userText,image,prior,lastStaff?.content,reminder);
       if (!replyText) return;
       // R16 业务负责人确认的固定规则。仅关联对应的操作手册章节。
@@ -1374,7 +1391,7 @@ export class ReplyOrchestrator {
     const integrityRisk = stockIntegrityRisk(input.userText,previous?.content);
     if (integrityRisk && !hasImages && !input.expectedImages)
       return handoff(integrityRisk.reason,[],undefined,{replyText:integrityRisk.notice});
-    const diagnosticStep = (image?:VisionAnalysis,fallback=false):OrchestratorDecision|undefined => {
+    const diagnosticStep = (image?:VisionAnalysis,fallback=false,recording=false):OrchestratorDecision|undefined => {
       if (!config.kb.enabled || !kbRetriever?.size || pendingList.length || input.subCall || revision ||
           prevDiagnosis?.collectHandoffId || kbRetriever.correctionFor?.(input.userText) ||
           (previous && lastStaff && kbRetriever.exchangeFor?.(reviewKey(input.userText,{previous:previous.content,prior:lastStaff.content,clarification:followUp})))) return;
@@ -1384,6 +1401,8 @@ export class ReplyOrchestrator {
       const recovery = !confirmedGuide && !fallback && (billingNavigation(input.userText,prevDiagnosis,image,previous?.content || prevDiagnosis?.lastQuestion) ?? billingOperation(input.userText,prevDiagnosis,image) ?? billingRecovery(input.userText,prevDiagnosis,image));
       const bill = recovery || (!confirmedGuide && !fallback && billingStep(input.userText,prevDiagnosis,image));
       if (bill) {
+        // 录屏可能切换单据，不能用两帧拼接出退费、扣款等可执行状态。
+        if (recording && (!('workflow' in bill) || bill.workflow !== '原单退费后修改入口')) return;
         if ('reason' in bill) return handoff(bill.reason,[],image,{replyText:bill.notice});
         const hits:KnowledgeHit[]=[];
         for (const key of bill.sources) {
@@ -1414,13 +1433,17 @@ export class ReplyOrchestrator {
       const direct = confirmedGuide || !fallback && (operationGuidance(input.userText,prevDiagnosis,image) ?? directStockOperation(input.userText,prevDiagnosis,image));
       if (direct) {
         if ('reason' in direct) return handoff(direct.reason,[],image,{replyText:direct.notice});
+        if (recording && !['零售扫码选药','收费打印输液单','待入库查重','药房角标核对','发货单详情为空','导入空表核对','重复建档核对'].includes(direct.id)) return;
         const evidence:KnowledgeHit[]=[];
         for(const chapter of direct.chapters) {
           const hit=stockEvidence(kbRetriever,chapter,config.kb.minScore);
           if (!hit) return handoff('缺少正式操作资料：'+chapter,evidence,image);
           evidence.push(hit);
         }
-        const issue=checkAnswer(direct.text,evidence.map(sourceText),[direct.id],input.userText);
+        const sources=evidence.map(sourceText);
+        if (direct.id==='待入库查重' || direct.id==='订单入库防重') sources.push(deliveryRules.marked);
+        if (direct.id==='发货单数量核对') sources.push(deliveryRules.quantity,deliveryRules.adjust,deliveryRules.resume);
+        const issue=checkAnswer(direct.text,sources,[direct.id],input.userText);
         if (issue) return handoff('操作步骤复核未通过：'+issue,evidence,image);
         if (lastStaff?.content===direct.text) return handoff('同一步骤未解决：'+direct.id,evidence,image,
           {replyText:'这一步已经试过了，请保留原记录，不要重复提交。我请同事接着核实。'});
@@ -1428,6 +1451,7 @@ export class ReplyOrchestrator {
         return {action:'reply',source:'kb_faq_direct',workflowIds:[direct.id],hits:evidence,replyText:direct.text,vision:image};
       }
       if (!result || 'guide' in result) return;
+      if (recording && (!('slot' in result) || result.slot !== 'stockCountOrAlert')) return;
       if ('reason' in result) return handoff(result.reason,[],image,{replyText:result.notice,sendHandoffReply:result.sendHandoffReply});
       if (exhaustedClarifications || result.question===lastStaff?.content) return;
       recordClarifySlot(result.slot);
@@ -1714,7 +1738,9 @@ export class ReplyOrchestrator {
           }
         : undefined;
       try {
-        vision = await visionAnalyzer.analyze({ images, userText: visionText, previousVisual });
+        vision = await visionAnalyzer.analyze({ images, userText: input.recordingOnly && images.length > 1
+          ? '这是同一段录屏的先后画面。只用最后一帧的选中项判断当前状态，不把不同处方或不同帧的状态合并。前后切换单据请在差异中说明。\n'+visionText
+          : visionText, previousVisual });
       } catch (err) {
         // 视觉模型异常时保守转人工，不盲目乱答
         return handoff(`截图视觉分析失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -1868,8 +1894,12 @@ export class ReplyOrchestrator {
             {replyText:'前面的图片已收到，目前还无法确认对应的操作步骤，不用再发相同截图。我请同事接着核对。'});
         return clarifyImage(switchQuestion);
       }
-      if (images.length===1 && !checkingEdit) {
-        const step=diagnosticStep(vision);
+      const recording = input.recordingOnly && images.length===2 && !vision.conflict &&
+        !/切换(?:了)?(?:患者|单据|处方)|不同(?:患者|单据|处方)/.test(vision.difference ?? '');
+      const detailMissing = images.length===2 && !vision.conflict && vision.page==='采购入库' &&
+        /码上放心.{0,6}单据详情为空/.test(vision.popupErrorText || vision.errorText);
+      if ((images.length===1 || recording || detailMissing) && !checkingEdit) {
+        const step=diagnosticStep(vision,false,images.length>1);
         if (step) return step;
       }
       const traceAttachment = !input.userText.trim() && !!traceScreenStep(lastStaff?.content ?? '',vision);

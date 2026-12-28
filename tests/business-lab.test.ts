@@ -553,6 +553,28 @@ function serviceConversation(withRefundRules=false){
  };
 }
 
+test('R20 发货单截图问数量，确认草稿后短语音接续盘点步骤',async()=>{
+ const title='药品库存数量录入错误、账实不符的修改与盘点指引';
+ const kbRetriever=new KnowledgeBaseRetriever([{id:'stock',isFaq:false,question:title,source:'Playbook(库存管理) > '+title,
+   content:title+'\n核对采购入库记录和后续业务，临时盘点按实际数量填写。'}]);
+ const store=new InMemorySessionStore();
+ const bot=new ReplyOrchestrator({...serviceSetup(),kbRetriever,store,
+   replyGenerator:{async generateReply(){return '[NEED_HANDOFF]'}},
+   visionAnalyzer:{async analyze(){return {module:'库存管理',page:'采购入库',pageTitle:'放心发货单',
+     summary:'发货单未完成录入',reason:'',errorText:'',issueType:'user_operation'};}}});
+ for (const userText of ['跟实物对不上','[客户语音转文字]: 进货数量。']) {
+   const ctx={sessionId:userText,uid:'test',deferState:true};
+   const text='这个不能入库，数量不对';
+   const q=await bot.decide({...ctx,userText:text,images:['test']});
+   assert.equal(q.action,'reply');assert.equal(q.askedSlot,'deliveryQuantity');
+   bot.recordExchange(ctx.sessionId,text,q.replyText,undefined,true,q.vision,{clarification:true,askedSlot:q.askedSlot});
+   const d=await bot.decide({...ctx,userText});
+   assert.equal(d.action,'reply');
+   assert.match(d.replyText,/供应商维护.*入库后.*盘点/);
+   assert.doesNotMatch(d.replyText,/？/);
+ }
+});
+
 test('R09 零元项目退完仍在，连续短答核对退费记录',async()=>{
  const ask=serviceConversation(true);
  const first=await ask('zero','已收费的零元项目怎么退费？');

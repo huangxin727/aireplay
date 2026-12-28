@@ -14,7 +14,7 @@ export function isRegistrationTicket(text: string) {
 
 /** 只看当前票种和本轮实际可见的字段。候诊人数、排队号不代表选中患者的状态。 */
 export function registrationReply(text: string, image?: VisionAnalysis, prior = '', lastReply = '', reminder = false) {
-  const t = text.replace(/\s/g, '');
+  const t = text.replace(/\[(?:客户|录屏)语音(?:前60秒)?转文字\][:：]/g,'').replace(/\s/g, '');
   if (image?.conflict || image?.stepTransition === 'unrelated' || image?.issueType === 'system_bug' ||
       image?.terminal === '手机' || /手机端|小程序|平板|(?:不是|不打)挂号/.test(t) || other.test(t)) return;
   if (/打印机.{0,8}(?:驱动|连接|安装|脱机)|卡纸|打印空白|打印不全/.test(t)) return;

@@ -8,7 +8,100 @@ import { billingOperation, billingStep } from '../src/ai/billingSupport.js';
 import { directStockOperation, packExample } from '../src/ai/directStockOperation.js';
 import { hasSpecificOperationalQuestion } from '../src/ai/screenshot.js';
 import { checkAnswer } from '../src/ai/answerCheck.js';
-import type { VisionAnalysis } from '../src/ai/vision.js';
+import { parseVision, type VisionAnalysis } from '../src/ai/vision.js';
+import { diagnosticFollowUp } from '../src/ai/diagnosticFollowUp.js';
+import { registrationReply } from '../src/ai/registrationTicket.js';
+
+test('R01 语音无法定位上传页面时只问一次，库存录屏旁白和文字不一致不直接改库存',()=>{
+  const query={text:'[客户语音转文字]: 都显示上传未完成怎么回事',previous:''};
+  const first=diagnosticFollowUp(query);
+  assert.ok(first && 'slot' in first && first.slot==='voiceUploadPage');
+  assert.equal(diagnosticFollowUp({...query,state:{updatedAt:1,askedSlots:['voiceUploadPage']}}),undefined);
+  const image:VisionAnalysis={module:'库存管理',page:'库存信息',summary:'库存总量',reason:'',issueType:'user_operation',errorText:''};
+  const match=diagnosticFollowUp({previous:'',text:'库存总数量怎么改？\n[录屏语音转文字]: 库存预警咋改呀。',image});
+  assert.ok(match && 'question' in match && match.question.includes('提醒'));
+});
+
+test('R19 跨入口完成入库只改标记，余额和草稿不能证明同一笔已入库',()=>{
+  const ask=(text:string)=>diagnosticFollowUp({text,previous:''});
+  const manual=ask('药师帮订单已经通过拍单入库了，订单导入还是待入库');
+  assert.ok(manual && 'guide' in manual);
+  assert.match(manual.guide.text,/待入库.*已手动入库.*不用再入/);
+  const uncertain=ask('入了库的，库存有数量，还是待入库');
+  assert.ok(uncertain && 'guide' in uncertain);
+  assert.match(uncertain.guide.text,/先别重复入库.*变动记录.*如果.*已手动入库/);
+  for(const t of ['还没入库，库存有数量，药师帮待入库','药师帮待入库只存了草稿','拍单只入了一部分，药师帮还显示待入库','待入库了']) {
+    const result=ask(t);
+    assert.ok(!result || !('guide' in result) || result.guide.id!=='待入库查重');
+  }
+});
+
+test('R20 发货单数量来源不清先问一次，两种差异在入库后盘点，已入库不再提交',()=>{
+  const image:VisionAnalysis={module:'库存管理',page:'采购入库',pageTitle:'放心发货单',summary:'发货单列表',reason:'',issueType:'user_operation',errorText:'已导入未提交，点【去录入】'};
+  const first=diagnosticFollowUp({text:'这个不能入库，数量不对',previous:'',image});
+  assert.ok(first && 'slot' in first && first.slot==='deliveryQuantity');
+  for(const text of ['跟实物不符','进货数量','[客户语音转文字]: 实际的。']) {
+    const next=diagnosticFollowUp({text,previous:'数量不对',state:{updatedAt:1,askedSlots:[first.slot],lastReply:first.question}});
+    assert.ok(next && 'guide' in next);
+    assert.match(next.guide.text,/供应商维护.*入库后.*盘点.*实际数量/);
+    assert.doesNotMatch(next.guide.text,/直接改|？/);
+  }
+  const ready=diagnosticFollowUp({text:'数量和实物不一样',previous:'',image});
+  assert.ok(ready && 'guide' in ready && ready.guide.text.includes('去录入'));
+  const posted=diagnosticFollowUp({text:'发货单已入库，进货数量不对',previous:''});
+  assert.ok(posted && 'guide' in posted && !posted.guide.text.includes('去录入'));
+  for(const text of ['发货单追溯码数量不对','发货单数量不对，货没到','发货单数量不对，单位填错','库存数量不对']) {
+    const other=diagnosticFollowUp({text,previous:''});
+    assert.ok(!other || ('guide' in other ? other.guide.id!=='发货单数量核对' : !('slot' in other) || other.slot!=='deliveryQuantity'));
+  }
+});
+
+test('R01 不能用报损冲销多录的数量',()=>{
+  const q='我把它全部入库了，库存都多了，柜台上没货';
+  assert.match(operationGuidance(q)?.text ?? '',/变动记录.*没有后续业务.*原单/);
+  assert.ok(checkAnswer('在库存报损里把多的数量减掉',['库存报损'],[],q));
+  assert.equal(checkAnswer('先别报损，核对原单。',['原单'],[],q),undefined);
+});
+
+test('R01 录屏角标不证明未发药，商品已建档与重复入库分开处理',()=>{
+  const image:VisionAnalysis={page:'药房',state:'药房红色数字角标',module:'药房',errorText:'',summary:'',issueType:'user_operation',reason:''};
+  const badge=diagnosticFollowUp({image,previous:'',text:'怎么把这个标识去掉'});
+  assert.ok(badge && 'guide' in badge);
+  assert.match(badge.guide.text,/发药记录.*不要再发/);
+  assert.doesNotMatch(badge.guide.text,/完成发药|点击发药|关掉/);
+  const drug={...image,page:'库存信息' as const,state:'药品编辑',errorText:'该商品已建档'};
+  const duplicate=diagnosticFollowUp({image:drug,previous:'',text:'显示药品重复'});
+  assert.ok(duplicate && 'guide' in duplicate && duplicate.guide.id==='重复建档核对');
+  const other=diagnosticFollowUp({image:drug,previous:'',text:'重复入库怎么退货'});
+  assert.ok(!other || !('guide' in other) || other.guide.id!=='重复建档核对');
+});
+
+test('R01 录屏只有当前处方明确标记已退费时才引导核对原单',()=>{
+  const image:VisionAnalysis={page:'问诊',state:'输注处方已退费',module:'问诊',errorText:'',summary:'',issueType:'user_operation',reason:''};
+  const text='修改不了。\n[客户录屏抽帧，按时间顺序，只依据可见内容判断]';
+  const result=billingNavigation(text,undefined,image);
+  assert.ok(result && 'text' in result && /待收.*整单已退费.*药品未发或已退回/.test(result.text));
+  const recorded='当前选中输液处方1中的马来酸氯苯那敏注射液行，该处方及下方输液处方2均显示“已退费”标签';
+  const parsed=parseVision(JSON.stringify({...image,state:recorded}),2);
+  assert.equal(parsed.state,recorded);
+  assert.deepEqual(billingNavigation(text,undefined,parsed),result);
+  for (const state of ['处方未见已退费','处方退费中','处方部分退费','处方','当前处方待收，另一张处方已退费',recorded+'，当前处方待收']) {
+    assert.equal(billingNavigation(text,undefined,{...image,state,summary:'已退费'}),undefined);
+  }
+});
+
+test('R01 收费截图中的打印与选药分开处理，禁用按钮不套用正常步骤',()=>{
+  const image:VisionAnalysis={module:'收费与药房',page:'收费单',summary:'已收',state:'打印菜单',reason:'',issueType:'user_operation',errorText:''};
+  const t='输液注射单怎么打印出来';
+  assert.equal(operationGuidance(t,undefined,image)?.text,'在当前打印菜单里点【输液注射单】。');
+  assert.equal(operationGuidance(t,undefined,{...image,disabledOrMissingControls:['打印']}),undefined);
+  assert.match(operationGuidance('扫码枪扫不起',undefined,{...image,page:'零售收费',state:'药品搜索框'})?.text ?? '',/输入药名.*完整追溯码/);
+});
+
+test('R16 转写标签不影响挂号凭证判断，实际语音病历问题不转挂号',()=>{
+  assert.match(registrationReply('[客户语音转文字]: 挂号小票能改成80吗') ?? '',/58 mm/);
+  assert.equal(registrationReply('[客户语音转文字]: 挂号小票和语音病历有关系吗'),undefined);
+});
 
 test('R01 短指代有具体操作时继续检索，问题中的名称不充当菜单证据',()=>{
   assert.equal(hasSpecificOperationalQuestion('这个退费按钮怎么点不了'),true);
