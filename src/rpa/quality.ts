@@ -12,7 +12,8 @@ import path from 'node:path';
 import {manualRoutes} from '../kb/manualRoutes.js';
 import {listFieldGuides,fieldImage,fieldPreview,reviewFieldGuide} from '../learning/fieldGuides.js';
 import {matchedManual,publicSection,stepIndex} from '../kb/manual.js';
-import type {RpaRuntimeController} from './runtimeState.js';
+import type {RpaRuntimeController, SessionSummary} from './runtimeState.js';
+import {redactSensitiveText} from '../learning/handoffLearner.js';
 import {ReplyOrchestrator} from '../ai/orchestrator.js';
 import {AiReplyGenerator} from '../ai/llm.js';
 import {OpenAiVisionAnalyzer,actionLabels,pages as visionPages,terminals as visionTerminals,type VisionAnalysis} from '../ai/vision.js';
@@ -30,11 +31,161 @@ export function pendingReview<T extends {group:string;question:string;context?:E
   return queue.filter(r=>r.group!=='回放复核'||(r.second&&!r.context)||!enabled.has(reviewKey(r.question,r.context)));
 }
 
+export type HandoffBucket = 'operation_gap' | 'expected_troubleshoot';
+
+const TROUBLESHOOT_HINT_RE =
+  /报错|失败|异常|对不上|不对|无响应|打不开|闪退|卡顿|远程|权限|灰[色置]|数据丢|接口|500|502|404|排查|核实单据|受挫/;
+const OPERATION_HINT_RE =
+  /怎么|如何|在哪|哪里|能不能|可以吗|支持吗|设置|打印|模板|导入|建档|入库|退费|挂单|排班|绑定|修改|小票/;
+
+export function classifyHandoffBucket(question: string, reason: string): HandoffBucket {
+  const combined = `${question || ''} ${reason || ''}`;
+  if (TROUBLESHOOT_HINT_RE.test(combined)) return 'expected_troubleshoot';
+  if (OPERATION_HINT_RE.test(question || '')) return 'operation_gap';
+  return 'expected_troubleshoot';
+}
+
 export interface HandoffCluster {
   category: string;
+  bucket: HandoffBucket;
   count: number;
   ratio: number;
-  samples: Array<{ question: string; reason: string; summary?: string }>;
+  samples: Array<{ question: string; reason: string; summary?: string; bucket?: HandoffBucket }>;
+}
+
+export interface HandoffBucketStats {
+  total: number;
+  operationGapCount: number;
+  expectedTroubleshootCount: number;
+  operationGapRate: number;
+}
+
+export const MISSING_GUIDE_FOLLOWUP_RE =
+  /找不到|在哪[里儿]?|没看到|看不到|哪个按钮|怎么点|点哪里|没找到|看不懂|具体位置/;
+
+export interface GuideGapItem {
+  sessionId: string;
+  question: string;
+  aiReply: string;
+  followUpText: string;
+  module: string;
+  time?: number;
+}
+
+function inferGuideGapModule(
+  question: string,
+  workflowsUsed?: string[],
+  diagnosis?: string,
+): string {
+  if (workflowsUsed?.length) {
+    const node = businessNodes([workflowsUsed[0]])[0];
+    if (node?.domain) return node.domain;
+  }
+  const matched = classifyBusiness(question);
+  if (matched?.domain) return matched.domain;
+  const diag = diagnosis || '';
+  for (const mod of ['收费与药房', '库存管理', '医保与追溯码', '挂号预约', '打印设备', '问诊处方', '系统设置']) {
+    if (diag.includes(mod)) return mod;
+  }
+  if (/退费|退药|收费|挂单|发药|药房|收款/.test(question)) return '收费与药房';
+  if (/入库|库存|盘点|拆零|包装|效期|有效期|药师帮/.test(question)) return '库存管理';
+  if (/医保|追溯码|码上放心|对码/.test(question)) return '医保与追溯码';
+  if (/挂号|排班|候诊|小票/.test(question)) return '挂号预约';
+  if (/打印|纸张|模板/.test(question)) return '打印设备';
+  if (/问诊|病历|处方|接诊/.test(question)) return '问诊处方';
+  return '其他';
+}
+
+function isEffectiveAiReply(msg: SessionSummary['messages'][number]): boolean {
+  if (msg.role !== 'ai') return false;
+  const text = (msg.text || '').trim();
+  if (!text) return false;
+  const src = (msg.evidence?.source ?? '').trim().toLowerCase();
+  if (src) {
+    if (src.startsWith('clarify') || src.startsWith('handoff') || src.startsWith('greeting')) {
+      return false;
+    }
+  }
+  const meta = (msg.meta ?? '').trim();
+  if (/来源\s*[:：]\s*(?:clarify|handoff|greeting)/i.test(meta)) {
+    return false;
+  }
+  return true;
+}
+
+export function extractGuideGapItems(
+  sessions: ReadonlyArray<Pick<SessionSummary, 'sessionId' | 'messages' | 'diagnosis'>>,
+  maxItems = 50,
+): GuideGapItem[] {
+  const seen = new Set<string>();
+  const items: GuideGapItem[] = [];
+
+  for (const session of sessions) {
+    const messages = Array.isArray(session.messages) ? session.messages : [];
+    let lastVisitorText = '';
+
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i];
+      if (!m) continue;
+      if (m.role === 'visitor') {
+        lastVisitorText = (m.text || '').trim();
+        continue;
+      }
+      if (!isEffectiveAiReply(m) || !lastVisitorText) continue;
+
+      for (let j = i + 1; j < messages.length; j += 1) {
+        const next = messages[j];
+        if (!next) continue;
+        if (next.role === 'system') {
+          if (/转人工|转接|人工接管/.test(next.text || '')) break;
+          continue;
+        }
+        if (next.role !== 'visitor') break;
+
+        const followUpRaw = (next.text || '').trim();
+        if (followUpRaw && MISSING_GUIDE_FOLLOWUP_RE.test(followUpRaw)) {
+          const question = redactSensitiveText(lastVisitorText).replace(/\s+/g, ' ').trim().slice(0, 180);
+          const aiReply = redactSensitiveText(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+          const followUpText = redactSensitiveText(followUpRaw).replace(/\s+/g, ' ').trim().slice(0, 180);
+          const dedupKey = `${session.sessionId}::${question}::${followUpText}`;
+          if (question && followUpText && !seen.has(dedupKey)) {
+            seen.add(dedupKey);
+            items.push({
+              sessionId: session.sessionId,
+              question,
+              aiReply,
+              followUpText,
+              module: inferGuideGapModule(lastVisitorText, m.evidence?.workflows, session.diagnosis),
+              time: typeof next.time === 'number' && Number.isFinite(next.time) ? next.time : undefined,
+            });
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  return items
+    .sort((a, b) => (b.time ?? 0) - (a.time ?? 0))
+    .slice(0, Math.max(1, maxItems));
+}
+
+export function summarizeHandoffBuckets(
+  clusters: readonly HandoffCluster[],
+): HandoffBucketStats {
+  let operationGapCount = 0;
+  let expectedTroubleshootCount = 0;
+  for (const c of clusters) {
+    if (c.bucket === 'operation_gap') operationGapCount += c.count;
+    else expectedTroubleshootCount += c.count;
+  }
+  const total = operationGapCount + expectedTroubleshootCount;
+  return {
+    total,
+    operationGapCount,
+    expectedTroubleshootCount,
+    operationGapRate: total > 0 ? Number(((operationGapCount / total) * 100).toFixed(1)) : 0,
+  };
 }
 
 export interface HandoffCoverageInfo {
@@ -98,21 +249,39 @@ export function clusterHandoffs(
 ): HandoffCluster[] {
   const total = items.length;
   if (!total) return [];
-  const groups = new Map<string, Array<{ question: string; reason: string; summary?: string }>>();
+  const groups = new Map<
+    string,
+    {
+      category: string;
+      bucket: HandoffBucket;
+      list: Array<{ question: string; reason: string; summary?: string; bucket: HandoffBucket }>;
+    }
+  >();
   for (const item of items) {
-    const cat = classifyHandoffReason(item.reason);
-    const list = groups.get(cat) ?? [];
-    list.push(item);
-    groups.set(cat, list);
+    const category = classifyHandoffReason(item.reason);
+    const bucket = classifyHandoffBucket(item.question, item.reason);
+    const key = `${bucket}::${category}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { category, bucket, list: [] };
+      groups.set(key, group);
+    }
+    group.list.push({ ...item, bucket });
   }
-  return [...groups.entries()]
-    .map(([category, list]) => ({
+  return [...groups.values()]
+    .map(({ category, bucket, list }) => ({
       category,
+      bucket,
       count: list.length,
       ratio: Number(((list.length / total) * 100).toFixed(1)),
       samples: list.slice(0, 5),
     }))
-    .sort((a, b) => b.count - a.count);
+    .sort((a, b) => {
+      if (a.bucket !== b.bucket) {
+        return a.bucket === 'operation_gap' ? -1 : 1;
+      }
+      return b.count - a.count;
+    });
 }
 
 export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntimeController;localScreens?:boolean;screenReviewDir?:string;startDesk?:boolean}){
@@ -366,6 +535,8 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     const longEval = latest && !latest.offline ? latest : offline ?? latest;
     const offlineEval = longEval && !longEval.offline ? offline : undefined;
     const handoffClusters=clusterHandoffs(handoffItems);
+    const handoffBucketStats=summarizeHandoffBuckets(handoffClusters);
+    const guideGapItems=extractGuideGapItems(sessions);
     const dailyMetrics=runtime.getDailyMetricsSummary(7);
     const examples=index?.listItems().filter(i=>i.type==='reviewed').map(i=>classifyBusiness(i.question)?.id)??[];
     const business=businessCatalog.map(node=>{
@@ -384,7 +555,7 @@ export async function qualityRoutes(app:FastifyInstance, opts:{runtime:RpaRuntim
     });
     const resolutionStats=runtime.getResolutionStats(7);
     const fieldGuides=await listFieldGuides(config.kb.dir);
-    return {correctionVersion:3,business,fieldGuides,evaluation,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,resolutionStats,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,handoffLearnings,rules,playbooks,corrections};
+    return {correctionVersion:3,business,fieldGuides,evaluation,localScreens:!!opts.localScreens,manual:index?.manual.map(publicSection)??[],comparison,quality,dailyMetrics,resolutionStats,replay,longEval,offlineEval,queue:pending,resolvedReplayCount:queue.length-pending.length,handoffClusters,handoffBucketStats,guideGapItems,handoffLearnings,rules,playbooks,corrections};
   });
   type SimulationTurn = {
     question: string;

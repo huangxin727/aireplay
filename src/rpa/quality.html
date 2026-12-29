@@ -163,7 +163,7 @@ article button{padding:4px 10px;font-size:12.5px}
 #guideHead{display:none}
 .reading #guideHead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
 .reading #guideHead h2{font-size:21px;margin:0}
-.reading :is(#metrics,#meta,#trendCard,#tabs,#reviewPanel>h2,#openGuides){display:none}
+.reading :is(#metrics,#meta,#trendCard,#guideGapCard,#tabs,#reviewPanel>h2,#openGuides){display:none}
 .reading .layout{display:flex;flex-direction:column;align-items:stretch}
 .reading #reviewPanel{order:-1;padding:clamp(14px,2vw,30px)}
 .reading #list{overflow:visible;max-height:none;padding:0}
@@ -272,6 +272,7 @@ body:has(#imageViewer[open]),body:has(#manualViewer[open]){overflow:hidden}
   </aside>
   <div class="app-main">
 <main><!--screen-panel--><div class="page-head"><div><h1 class="page-title">质量与学习</h1><p class="page-sub">模拟客服对话验证、标准口径纠正、规则核对、长对话评测与质量趋势</p></div><div class="row" id="qualityActions"><button id="openGuides">实操图解</button><button class="primary" id="refresh">刷新数据</button></div></div><div id="metrics" class="metrics"></div><div class="muted" id="meta">正在读取运行数据…</div><section id="trendCard" style="margin-top:12px"><div class="sec-head"><h2>近 7 天质量趋势</h2><span class="muted" id="trendSummary">加载中…</span></div><div id="trendReasons" class="row" style="margin:6px 0 10px"></div><div id="trendRows" style="display:grid;gap:6px"></div></section>
+<section id="guideGapCard" style="margin-top:12px"><div class="sec-head"><h2>答完仍问在哪点（标红图缺口）</h2><div class="row"><span class="muted" id="guideGapSummary">加载中…</span><button id="openGuideGaps">查看全部缺口</button><button id="openFieldGuidesFromGap" class="primary">前往标红操作图</button></div></div><div id="guideGapPreview" style="display:grid;gap:8px"></div></section>
 <div class="layout"><div class="stack"><section><div class="sec-head"><h2>模拟客服</h2><div class="row"><button id="stock">新到货</button><button id="inventory">库存差异</button><button id="reset">清空本轮</button></div></div>
 <details id="contrasts"><summary>相似问题对照测试</summary>
 <p class="muted">点选场景带入模拟客服，查看不同条件下的处理方式。</p>
@@ -310,7 +311,7 @@ body:has(#imageViewer[open]),body:has(#manualViewer[open]){overflow:hidden}
 <script>
 const $=id=>document.getElementById(id), add=(parent,tag,text,cls='')=>{const e=document.createElement(tag);e.textContent=text;e.className=cls;parent.append(e);return e};
 const ACTION_NAME={answer:'回答',clarify:'追问',handoff:'转人工',silent:'静默'};
-let data,tab='回放复核',last=null,showResolvedReplay=false,showAllHandoffLearnings=false,showCoveredHandoffLearnings=false,confirmedOnly=false,activeHandoffLearningId=null,activeHandoffVersion;
+let data,tab='回放复核',last=null,showResolvedReplay=false,showAllHandoffLearnings=false,showCoveredHandoffLearnings=false,confirmedOnly=false,handoffBucketFilter='all',activeHandoffLearningId=null,activeHandoffVersion;
 async function api(path,body){
  const r=await fetch('/quality/'+path,body?{method:'POST',headers:{'content-type':'application/json','x-quality':'local'},body:JSON.stringify(body)}:{});
  const result=await r.json();if(!r.ok)throw Error(result.error||result.message||'操作失败');return result;
@@ -426,7 +427,14 @@ function rows(t){
  if(t==='实操图解')return data.fieldGuides||[];
  if(t==='业务规则')return data.rules;
  if(t==='已审核')return data.corrections;
- if(t==='转人工聚类')return data.handoffClusters||[];
+ if(t==='转人工聚类'){
+  const all=[...(data.handoffClusters||[])].sort((a,b)=>{
+   if(a.bucket!==b.bucket)return a.bucket==='operation_gap'?-1:1;
+   return (b.count||0)-(a.count||0);
+  });
+  return handoffBucketFilter==='all'?all:all.filter(x=>x.bucket===handoffBucketFilter);
+ }
+ if(t==='标红图缺口')return data.guideGapItems||[];
  if(t==='人工经验待审'){
   const all=data.handoffLearnings||[];
   return all.filter(x=>{
@@ -708,14 +716,29 @@ function openManualModal(chapter,matchedStep){
  manualViewer.showModal();
  requestAnimationFrame(()=>manualBody.querySelector('.active')?.scrollIntoView({block:'center'}));
 }
-function selectGuideMode(open){
+function selectGuideMode(open,prefillFilter){
  tab=open?'实操图解':'回放复核';
- $('filter').value='';
+ $('filter').value=open&&prefillFilter?prefillFilter:'';
  if(data)render();
+ if(open&&prefillFilter){
+  $('msg').textContent='已跳转至实操图解（fieldGuides）并预填筛选「'+prefillFilter+'」，可核对现有标红操作图或按模块补图。';
+ }
  window.scrollTo(0,0);
 }
 $('openGuides').onclick=()=>selectGuideMode(true);
 $('backToReview').onclick=()=>selectGuideMode(false);
+$('openFieldGuidesFromGap').onclick=()=>selectGuideMode(true);
+$('openGuideGaps').onclick=()=>{
+ tab='标红图缺口';
+ $('filter').value='';
+ if(data)render();
+ $('reviewPanel')?.scrollIntoView({behavior:'smooth',block:'start'});
+};
+function jumpToFieldGuideForGap(item){
+ const hint=(item.module&&item.module!=='其他')?item.module:(item.question||'').slice(0,12);
+ selectGuideMode(true,hint);
+ $('reviewPanel')?.scrollIntoView({behavior:'smooth',block:'start'});
+}
 function drawFieldGuide(article,v){
  const card=add(article,'div','');
  const gallery=add(article,'div','','guide-photos');
@@ -764,7 +787,7 @@ function render(){
  if(reading && location.hash!=='#field-guides')window.history.replaceState(null,'','#field-guides');
  if(!reading && location.hash==='#field-guides')window.history.replaceState(null,'',location.pathname+location.search);
  $('tabs').replaceChildren();$('list').replaceChildren();
- for(const t of ['待处理','人工经验待审','转人工聚类','人工回复','AI 回复','回放复核','云端评测','错误分析','口语学习','学习版本','待复测','现场核对','发送异常','长对话评测','学习复测','实操图解','图文手册','业务理解','业务规则','业务剧本','已审核']){
+ for(const t of ['待处理','人工经验待审','转人工聚类','标红图缺口','人工回复','AI 回复','回放复核','云端评测','错误分析','口语学习','学习版本','待复测','现场核对','发送异常','长对话评测','学习复测','实操图解','图文手册','业务理解','业务规则','业务剧本','已审核']){
   if(labTabs.includes(t)&&!data.evaluation)continue;
   if(t==='图文手册'&&!data.manual)continue;
   add($('tabs'),'button',t+' '+rows(t).length,t===tab?'on':'').onclick=()=>{focusStep=null;if(t==='实操图解')return selectGuideMode(true);tab=t;$('filter').value='';render();if(labTabs.includes(t))readLab()}
@@ -798,6 +821,36 @@ function render(){
    const toggle=add(bar,'button',showAllHandoffLearnings?'仅看待审核 ('+activePendingCnt+')':'查看全部状态 ('+all.length+')');
    toggle.onclick=()=>{showAllHandoffLearnings=!showAllHandoffLearnings;render()};
   }
+ }
+ if(tab==='转人工聚类'){
+  const allClusters=data.handoffClusters||[];
+  const stats=data.handoffBucketStats||{
+   total:allClusters.reduce((s,c)=>s+(c.count||0),0),
+   operationGapCount:allClusters.filter(c=>c.bucket==='operation_gap').reduce((s,c)=>s+(c.count||0),0),
+   expectedTroubleshootCount:allClusters.filter(c=>c.bucket!=='operation_gap').reduce((s,c)=>s+(c.count||0),0),
+   operationGapRate:0,
+  };
+  const opClusters=allClusters.filter(c=>c.bucket==='operation_gap').length;
+  const trClusters=allClusters.length-opClusters;
+  const bar=add($('list'),'div','','row');
+  bar.style.marginBottom='10px';
+  add(bar,'span',`默认置顶「操作盲区 · 该补」（${stats.operationGapCount} 次，占 ${stats.operationGapRate||0}%），合理排查转人工 ${stats.expectedTroubleshootCount} 次。`,'muted');
+  const filters=add($('list'),'div','','row');
+  filters.style.marginBottom='10px';
+  for(const [val,label] of [
+   ['all','全部 ('+allClusters.length+')'],
+   ['operation_gap','仅操作盲区 · 该补 ('+opClusters+')'],
+   ['expected_troubleshoot','仅合理排查 · 该转 ('+trClusters+')'],
+  ]){
+   add(filters,'button',label,handoffBucketFilter===val?'on':'').onclick=()=>{handoffBucketFilter=val;render()};
+  }
+ }
+ if(tab==='标红图缺口'){
+  const gaps=data.guideGapItems||[];
+  const bar=add($('list'),'div','','row');
+  bar.style.marginBottom='10px';
+  add(bar,'span','扫描近期 AI 有效回复后，客户仍追问“找不到/在哪点/哪个按钮”的样本（已脱敏，共 '+gaps.length+' 条），可直接前往实操图解补标红引导图。','muted');
+  add(bar,'button','前往实操图解 (fieldGuides)').onclick=()=>selectGuideMode(true);
  }
  if(tab==='现场核对'){
   const count=rows(tab).filter(v=>v.feedback).length;
@@ -1010,7 +1063,10 @@ function render(){
    continue;
   }
   if(tab==='转人工聚类'){
-   add(card,'span',v.count+' 次（'+v.ratio+'%）','chip');
+   const tags=add(card,'div','','row');
+   const isOp=v.bucket==='operation_gap';
+   add(tags,'span',isOp?'操作盲区 · 该补':'合理排查 · 该转',isOp?'chip warn':'chip neutral');
+   add(tags,'span',v.count+' 次（'+v.ratio+'%）','chip');
    add(card,'strong',v.category);
    for(const s of v.samples||[]){
     add(card,'p','• '+s.question+'\n  '+(s.summary||s.reason));
@@ -1018,6 +1074,27 @@ function render(){
     add(actions,'button','带入测试').onclick=()=>question(s.question);
     add(actions,'button','纠正').onclick=()=>edit(s.question,'');
    }
+   continue;
+  }
+  if(tab==='标红图缺口'){
+   const tags=add(card,'div','','row');
+   add(tags,'span',v.module||'其他','chip');
+   add(tags,'span','入口迷路 · 需补标红图','chip warn');
+   if(v.sessionId)add(tags,'span','会话：'+v.sessionId,'chip neutral');
+   if(v.time)add(tags,'span',new Date(v.time).toLocaleString('zh-CN'),'chip neutral');
+   add(card,'strong',v.question);
+   const box=add(card,'div','','replay-box');
+   const addKv=(label,val,cls='')=>{
+    if(!val)return;
+    const row=add(box,'div','','kv'+(cls?' '+cls:''));
+    add(row,'span',label);add(row,'div',val);
+   };
+   addKv('AI 回复摘要',v.aiReply);
+   addKv('找不到入口追问',v.followUpText,'fail');
+   const actions=add(card,'div','','row');
+   add(actions,'button','补标红操作图','primary').onclick=()=>jumpToFieldGuideForGap(v);
+   add(actions,'button','带入模拟测试').onclick=()=>question(v.question);
+   add(actions,'button','纠正话术').onclick=()=>edit(v.question,v.aiReply);
    continue;
   }
   if(tab==='回放复核'&&v.failReason){
@@ -1120,6 +1197,30 @@ async function refresh(){
    add(rowsEl,'p','近 7 天暂无真实线上 AI 决策记录（模拟测试不计入）。坐席上线并处理真实客户咨询或转接后，会自动按自然日持久化统计到云端数据卷，重启容器不丢失。','muted');
   }else{
    $('trendSummary').textContent=`7 日三层解决率：显式确认 ${pct(rs.explicitResolutionRate)} · 静默疑似解决 ${rs.silentResolved} · 未解决/升级 ${rs.unresolved+rs.escalatedAfterReply} · 重开 ${rs.reopened}`;
+  }
+ }
+ const gapBox=$('guideGapPreview'),gapSum=$('guideGapSummary');
+ if(gapBox&&gapSum){
+  const gaps=data.guideGapItems||[];
+  gapBox.replaceChildren();
+  gapSum.textContent=gaps.length
+   ?`近期发现 ${gaps.length} 条“答完仍找不到入口”样本，优先补齐 Top 5 标红引导图`
+   :'近期暂无“答完仍问在哪点”缺口样本';
+  if(!gaps.length){
+   add(gapBox,'p','AI 有效回复后，若客户下一轮追问“找不到/在哪点/哪个按钮/看不到”，会自动脱敏聚合到这里，便于快速补齐标红操作图。','muted');
+  }else{
+   for(const item of gaps.slice(0,5)){
+    const row=add(gapBox,'div','','replay-box');
+    row.style.margin='0';
+    const top=add(row,'div','','row');
+    add(top,'span',item.module||'其他','chip');
+    add(top,'strong',item.question);
+    const btn=add(top,'button','补标红图');
+    btn.style.marginLeft='auto';
+    btn.onclick=()=>jumpToFieldGuideForGap(item);
+    add(row,'small','AI 回复：'+item.aiReply,'muted');
+    add(row,'div','客户追问：'+item.followUpText,'error');
+   }
   }
  }
  if(data.correctionVersion<3)add($('meta'),'p','当前进程仍为旧版，多轮纠正和剧本预览需新版服务。','error');
