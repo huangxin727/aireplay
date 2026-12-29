@@ -736,6 +736,24 @@ export async function startConsoleServer(
       }
       patch.enableVideoSceneExtract = body.enableVideoSceneExtract;
     }
+    if (body.videoSceneScanEnabled !== undefined) {
+      if (typeof body.videoSceneScanEnabled !== 'boolean') {
+        return reply.code(400).send({ ok: false, error: 'videoSceneScanEnabled 必须为布尔值' });
+      }
+      patch.videoSceneScanEnabled = body.videoSceneScanEnabled;
+    }
+    if (body.visionDynamicChecklist !== undefined) {
+      if (typeof body.visionDynamicChecklist !== 'boolean') {
+        return reply.code(400).send({ ok: false, error: 'visionDynamicChecklist 必须为布尔值' });
+      }
+      patch.visionDynamicChecklist = body.visionDynamicChecklist;
+    }
+    if (body.taskProgressLlmFallback !== undefined) {
+      if (typeof body.taskProgressLlmFallback !== 'boolean') {
+        return reply.code(400).send({ ok: false, error: 'taskProgressLlmFallback 必须为布尔值' });
+      }
+      patch.taskProgressLlmFallback = body.taskProgressLlmFallback;
+    }
     const featureFlags = runtime.updateFeatureFlags(patch);
     return { ok: true, featureFlags };
   };

@@ -1,0 +1,108 @@
+import type { BillingProgress } from './billingProgress.js';
+import {
+  canCollectAtPharmacy, heldOrderRules, identifierRule, labTemplate, packCorrection, pendingStock,
+  pharmacyCollection, regulatorSetting, resumeDispensing, saleUpload, stockOnly, uploadSetting, zeroItemRefund,
+} from './confirmedRules.js';
+
+// 数据源只负责读取事实。未识别的条件保留为 unknown，不能用关键词填补单据状态。
+export const mentions = (text: string, terms: readonly string[]) => terms.some(term => text.includes(term));
+
+export type PendingCheck = 'pending' | 'clear' | 'unknown';
+export function availabilityAction(dispense: PendingCheck, charge: PendingCheck) {
+  const decisions = {
+    pending: { pending:'wait', clear:'wait', unknown:'wait' },
+    clear: { pending:'wait', clear:'checkLock', unknown:'checkCharge' },
+    unknown: { pending:'wait', clear:'checkDispense', unknown:'checkBoth' },
+  } as const;
+  return decisions[dispense][charge];
+}
+
+// R04 两种来源加项目的路径一致。仅有局部按钮时保留 unknown。
+const heldActions = {
+  '处方': { drug: heldOrderRules.prescription, project: heldOrderRules.project },
+  '零售': { drug: heldOrderRules.retail, project: heldOrderRules.project },
+  unknown: { drug: heldOrderRules.unknown, project: heldOrderRules.project },
+};
+export function heldAction(source: keyof typeof heldActions, target: 'drug' | 'project') {
+  return heldActions[source][target];
+}
+
+// R05 调用方已排除退款处理中、已退费、已执行、混合项目及状态冲突。
+const refund = '回【收费】选原单，确认该项已收、未退费且没有已执行项目，再点右下角【退费】，只勾选要退的项目，核对金额后再确定。';
+const refundActions: Record<NonNullable<BillingProgress['medicine']>,string> = {
+  returned: '已退药就不用再退。' + refund,
+  pending: '这项不用退药。' + refund,
+  none: '这项不用退药。' + refund,
+  issued: '已发药的项目，先看退费弹窗是否提示同时退药。若为“仅退费”，确认药品实际退回后，到【药房】选已发原单，点【退药】，核对药品和数量后确定，再回【收费】核对可退项目。若已同步退药，请勿重复退。',
+};
+export function refundAction({medicine, simultaneous}: Pick<BillingProgress,'medicine'|'simultaneous'>) {
+  if (!medicine) return;
+  if (medicine !== 'issued' || simultaneous === undefined) return refundActions[medicine];
+  return simultaneous
+    ? '已开启【退费同时退药】时，确认药品实际退回、原单已收且未退、项目未执行，在【收费】点【退费】，核对同步退药提示及项目后再确定，不要再单独退药。'
+    : '确认药品实际退回后，到【药房】选已发原单，点【退药】，核对药品和数量后确定，再回【收费】核对可退项目。';
+}
+
+// R07 文本、上下轮和看图共用待发药判定。只问库存时不展开补采流程。
+export function pendingTraceAction(text: string, facts = text, paidKnown = false) {
+  if (!canCollectAtPharmacy(facts, paidKnown)) return;
+  return stockOnly(text)
+    ? { intent:'stock', text: pendingStock, chapter:'库存变动' } as const
+    : { intent:'collect', text: pharmacyCollection, chapter:'发药方式' } as const;
+}
+
+export const resumeTerms = ['不退了','不想退了','取消退药','撤回退药','撤销退药','重新发药','再发一次药'];
+export const identifierTerms = ['标识码','前七位','前7位'];
+// 仅决定给生成器哪些约束，不据此断言客户做过操作或执行任何动作。
+const guardrails: {id:string; terms:string[]; pattern?:RegExp; instruction:string}[] = [
+  {id:'R04', terms:['挂单'], instruction:heldAction('unknown','drug')},
+  {id:'R09', terms:['零元'], pattern:/(?<![\d.])0(?:\.0+)?元/, instruction:zeroItemRefund + '实收或应退显示零元不能证明项目定价为零或退费成功。'},
+  {id:'R10', terms:resumeTerms, instruction:resumeDispensing + '已退费、已重新发药或状态冲突时不要引导再次发药。'},
+  {id:'R08', terms:['码上放心','自动上传','追溯码','销售发药','自动同步'], instruction:uploadSetting + saleUpload + '只看本笔上传记录判断结果。不能把平台入驻、绑定或验证等同已上传。入驻审核中不要索取证件或账号。'},
+  {id:'R15', terms:['化验单'], instruction:labTemplate + '打印不全要转人工核对，不在聊天里索取远程码。'},
+  {id:'R14', terms:['拆零','包装'], instruction:'不能仅凭禁止符号或库存为零让客户删除档案。拆零记录锁定后的重建由专门流程处理。'},
+  {id:'R13', terms:identifierTerms, instruction:identifierRule},
+  {id:'R12', terms:['药监局'], instruction:regulatorSetting + '开通对接不代表监管方已收到某笔数据。'},
+  {id:'R11', terms:['单位录错','包装单位填错'], pattern:/支.{0,6}成.{0,4}盒/, instruction:'先区分采购入库和销售发药。' + packCorrection.purchase + packCorrection.sale},
+];
+export function ruleInstructions(text:string) {
+  return guardrails.filter(g=>mentions(text,g.terms) || g.pattern?.test(text)).map(g=>g.instruction);
+}
+
+// R06 仅在确认改价意图并排除实收流水异常后调用。
+const finishPrice =
+  '点原单右下角【重新收费】，回到待收后用【整单议价】改到目标金额，再完成收费。别再改实收栏。';
+export const partialSteps =
+  '部分收费后不能直接整单议价。\n① 在【收费】选原单，点【全部收费】，只收剩余待收金额，已收的不要再收。\n② 收齐后办理原单退费退药。已发药且分开退时，先到【药房】退药，再回【收费】退费。未发药或已退药的只退费。\n③ ' +
+  finishPrice;
+
+
+export function repriceAction(
+  {payment,medicine,simultaneous}:Pick<BillingProgress,'payment'|'medicine'|'simultaneous'>,
+  previous:BillingProgress['payment'], disabled:boolean,
+) {
+  switch (payment) {
+    case 'partial': return partialSteps;
+    case 'paid':
+      if (medicine && medicine!=='issued')
+        return '这一步不用再退药。在【收费】选原单，点【退费】完成退费。' + finishPrice;
+      if (simultaneous)
+        return '余款已收齐，不要再收。已开启【退费同时退药】，在【收费】核对实际退回的药品和数量后退费，不用另退药。' + finishPrice;
+      return '余款已收齐，不要再收。已发药且分开退的先在【药房】退药，再回【收费】退费。未发药的只退费。' + finishPrice;
+    case 'refunded':
+      if (medicine!=='issued' && !disabled) return '已经退费的不用再退。药品未发或已退回后，' + finishPrice;
+      return;
+    case 'unpaid':
+      if (previous==='refunded') return '现在已经回到待收，打开【整单议价】填写目标金额，点【确定】，再完成收费。不要改实收栏。';
+  }
+}
+
+// 工具只提供规则适用边界和操作依据，不提供单据状态。需按条件决策的条目不允许直接作为答复。
+export const procedures = {
+  R03: ['待发药品勾选不了或显示禁止符号', '仅适用于待发药品勾选框。库存不足或没有该药时按实际到货补足再回药房原单发药，无需退费。已有货先核对规格、厂家和可售数量，不重复入库。已发药不要再发。'],
+  R05: ['已发药退费按钮不可用，区分单独退药与同步退药', '按钮灰色不能证明已发药。已发药且分开退时先在【药房】按实际退回数量退药，再回【收费】退费。未发药、已退药或已同步的不重复退药。只看见选项名不表示已开启。'],
+  R06: ['优惠误改实收导致部分收费', '仅明确部分收费并希望改价且流水清楚时适用。应收实收差额不能证明仍待收。' + partialSteps],
+  'R07-stage': ['销售漏扫想补采，区分待发和已出库', '只知已收费，先查本单是否发药。' + pharmacyCollection + '已收费且已发药出库才办理原单退费退药，再点【重新收费】，采集原药盒追溯码，完成收费发药出库。不用其他药盒代扫。'],
+  R10: ['药房已退药但未退费，想恢复发药', '仅客户明确改变主意且未退费、未重新发药时适用。已退费、退费中或状态冲突时不要再次发药。' + resumeDispensing],
+  R20: ['供应商发货单导入数量不对', '仅限发货单导入，先区分与实际数量还是进货数量不符。发货单数量由供应商维护，入库后在【库存】→【盘点】按实际数量调整，不重复入库。'],
+} as const;

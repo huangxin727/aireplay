@@ -822,26 +822,31 @@
       color: var(--ink-2);
     }
     .flag-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
       gap: 10px 14px;
-      padding: 10px 12px;
+      padding: 12px 14px;
       margin-bottom: 12px;
       border-radius: 10px;
       background: var(--surface-2);
       border: 1px solid var(--line);
     }
     .flag-item {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #fff;
+      border: 1px solid #EEF2F6;
       font-size: 12.5px;
       font-weight: 600;
       color: var(--ink-2);
       cursor: pointer;
     }
-    .flag-item small { font-weight: 400; color: var(--muted); font-size: 11.5px; }
+    .flag-item input { margin-top: 2px; flex: none; }
+    .flag-item-body { display: grid; gap: 2px; min-width: 0; }
+    .flag-item small { font-weight: 400; color: var(--muted); font-size: 11.5px; line-height: 1.4; }
     .incident-list { display: grid; gap: 10px; }
     .incident-item {
       border: 1px solid var(--line);
@@ -1168,7 +1173,7 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
                 实时故障公告与能力开关
               </h2>
-              <p class="card-desc">线上维护或局部故障期间一键发布对客指引（置顶注入 AI 决策），同时提供三项独立能力秒级开关</p>
+              <p class="card-desc">线上维护或局部故障期间一键发布对客指引（置顶注入 AI 决策），并提供五项独立灰度能力秒级开关</p>
             </div>
             <div class="head-actions">
               <span id="incidentActiveBadge" class="tag gray">生效中 0 条</span>
@@ -1179,18 +1184,38 @@
           <div class="flag-bar" aria-label="能力独立灰度开关">
             <label class="flag-item" title="开启后，未过期故障公告按模块/关键词置顶注入 AI 回复上下文">
               <input type="checkbox" id="flagIncidentNotice" checked onchange="toggleFeatureFlag('enableIncidentNotice', this.checked)" />
-              实时故障公告
-              <small id="flagIncidentNoticeHint">已开启</small>
+              <span class="flag-item-body">
+                <span>实时故障公告</span>
+                <small id="flagIncidentNoticeHint">已开启 · 未过期公告置顶注入</small>
+              </span>
             </label>
             <label class="flag-item" title="关闭时为 Shadow Mode（仅打分记日志和展示，不自动拦截转人工）；观察校准后再开启自动转人工">
               <input type="checkbox" id="flagFrustrationAuto" onchange="toggleFeatureFlag('enableFrustrationAutoHandoff', this.checked)" />
-              受挫自动转人工
-              <small id="flagFrustrationAutoHint">Shadow 观察期</small>
+              <span class="flag-item-body">
+                <span>受挫自动转人工</span>
+                <small id="flagFrustrationAutoHint">Shadow 观察期 · 仅打分不误转</small>
+              </span>
             </label>
-            <label class="flag-item" title="开启后，录屏使用场景变化检测抓瞬态报错帧；关闭时回退固定时间点抽帧">
-              <input type="checkbox" id="flagVideoScene" checked onchange="toggleFeatureFlag('enableVideoSceneExtract', this.checked)" />
-              录屏场景抽帧
-              <small id="flagVideoSceneHint">已开启</small>
+            <label class="flag-item" title="P2-1：开启后按模块前置路由+动态检查清单精读截图，关闭时秒级回退旧版全量视觉提示词">
+              <input type="checkbox" id="flagVisionChecklist" checked onchange="toggleFeatureFlag('visionDynamicChecklist', this.checked)" />
+              <span class="flag-item-body">
+                <span>视觉动态清单（前置路由）</span>
+                <small id="flagVisionChecklistHint">已开启 · 按模块按需加载清单</small>
+              </span>
+            </label>
+            <label class="flag-item" title="P2-2：开启后用 1fps 低清场景扫描抓瞬态报错帧（最多 3 帧）；关闭时回退固定时间点抽帧">
+              <input type="checkbox" id="flagVideoScene" checked onchange="toggleFeatureFlag('videoSceneScanEnabled', this.checked)" />
+              <span class="flag-item-body">
+                <span>录屏场景抽帧（1fps 低清扫描）</span>
+                <small id="flagVideoSceneHint">已开启 · 场景突变抓 3 帧</small>
+              </span>
+            </label>
+            <label class="flag-item" title="P2-3：开启后，正则未命中口语排障动作时按需用轻量模型补抽进度并反哺受挫度与交接单">
+              <input type="checkbox" id="flagTaskProgressLlm" onchange="toggleFeatureFlag('taskProgressLlmFallback', this.checked)" />
+              <span class="flag-item-body">
+                <span>进度轻量模型补抽（双通道）</span>
+                <small id="flagTaskProgressLlmHint">已关闭 · 仅走 0ms 正则快通道</small>
+              </span>
             </label>
           </div>
 
@@ -3948,7 +3973,10 @@
         const labels = {
           enableIncidentNotice: '实时故障公告',
           enableFrustrationAutoHandoff: '受挫自动转人工',
-          enableVideoSceneExtract: '录屏场景抽帧',
+          visionDynamicChecklist: '视觉动态清单（前置路由）',
+          videoSceneScanEnabled: '录屏场景抽帧（1fps 低清扫描）',
+          enableVideoSceneExtract: '录屏场景抽帧（1fps 低清扫描）',
+          taskProgressLlmFallback: '进度轻量模型补抽（双通道）',
         };
         showToast(`${labels[key] || key}已${value ? '开启' : '关闭'}`);
         lastIncidentRenderKey = '';
@@ -3962,24 +3990,39 @@
       const flags = statusData.featureFlags || {
         enableIncidentNotice: true,
         enableFrustrationAutoHandoff: false,
+        visionDynamicChecklist: true,
+        videoSceneScanEnabled: true,
         enableVideoSceneExtract: true,
+        taskProgressLlmFallback: false,
       };
       const incidents = Array.isArray(statusData.activeIncidents) ? statusData.activeIncidents : [];
       latestIncidentsList = incidents;
 
+      const videoScanOn = flags.videoSceneScanEnabled !== undefined
+        ? Boolean(flags.videoSceneScanEnabled)
+        : Boolean(flags.enableVideoSceneExtract !== false);
+
       const fInc = document.getElementById('flagIncidentNotice');
       const fFru = document.getElementById('flagFrustrationAuto');
+      const fVis = document.getElementById('flagVisionChecklist');
       const fVid = document.getElementById('flagVideoScene');
+      const fPrg = document.getElementById('flagTaskProgressLlm');
       if (fInc) fInc.checked = Boolean(flags.enableIncidentNotice);
       if (fFru) fFru.checked = Boolean(flags.enableFrustrationAutoHandoff);
-      if (fVid) fVid.checked = Boolean(flags.enableVideoSceneExtract);
+      if (fVis) fVis.checked = flags.visionDynamicChecklist !== false;
+      if (fVid) fVid.checked = videoScanOn;
+      if (fPrg) fPrg.checked = Boolean(flags.taskProgressLlmFallback);
 
       const hInc = document.getElementById('flagIncidentNoticeHint');
       const hFru = document.getElementById('flagFrustrationAutoHint');
+      const hVis = document.getElementById('flagVisionChecklistHint');
       const hVid = document.getElementById('flagVideoSceneHint');
-      if (hInc) hInc.textContent = flags.enableIncidentNotice ? '已开启' : '已关闭';
-      if (hFru) hFru.textContent = flags.enableFrustrationAutoHandoff ? '自动转人工已开' : 'Shadow 观察期';
-      if (hVid) hVid.textContent = flags.enableVideoSceneExtract ? '场景变化抽帧' : '固定时间点回退';
+      const hPrg = document.getElementById('flagTaskProgressLlmHint');
+      if (hInc) hInc.textContent = flags.enableIncidentNotice ? '已开启 · 未过期公告置顶注入' : '已关闭 · 暂停公告注入';
+      if (hFru) hFru.textContent = flags.enableFrustrationAutoHandoff ? '自动转人工已开' : 'Shadow 观察期 · 仅打分不误转';
+      if (hVis) hVis.textContent = flags.visionDynamicChecklist !== false ? '已开启 · 按模块按需加载清单' : '已关闭 · 回退全量视觉提示词';
+      if (hVid) hVid.textContent = videoScanOn ? '已开启 · 场景突变抓 3 帧' : '已关闭 · 回退固定时间点抽帧';
+      if (hPrg) hPrg.textContent = flags.taskProgressLlmFallback ? '已开启 · 双通道增量补抽' : '已关闭 · 仅走 0ms 正则快通道';
 
       const now = Date.now();
       const activeCount = incidents.filter(i => Number(i.expiresAt) > now).length;

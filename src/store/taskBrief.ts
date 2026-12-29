@@ -18,18 +18,48 @@ export interface TaskBrief {
   facts:Partial<Pick<SessionDiagnosisState,'goal'|'terminal'|'account'|'orderOpened'|'orderStatus'|'editButton'|'preview'|
     'docType'|'actionGoal'|'billStatus'|'connectionType'|'askedSlots'|'workflowId'>>;
   tried:Step[];
+  /** 通道2抽取的脱敏标准化动作短语（<=16字，上限5条） */
+  triedFreeform?:string[];
   suggested:Step[];
   /** 仅上一条回复有唯一建议时，“试了”才能指向该步骤。 */
   directSuggestion?:boolean;
   blocker?:Blocker;
+  /** 通道2抽取的脱敏具体卡点描述（<=30字，展示优先级高于宽泛 blocker） */
+  blockerDetail?:string;
+  /** 通道2抽取的已排除根因列表（<=20字，上限3条） */
+  rejectedCauses?:string[];
   noError?:boolean;
 }
 
+/** 合并固定步骤与口语自由动作短语并保序去重 */
+export function allTriedSteps(b: Pick<TaskBrief, 'tried' | 'triedFreeform'>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const s of b.tried ?? []) {
+    const clean = s.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  for (const s of b.triedFreeform ?? []) {
+    const clean = s.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
 export function briefProgress(b:TaskBrief){
+  const mergedTried = allTriedSteps(b);
+  const activeBlocker = b.blockerDetail?.trim() || b.blocker;
   return [
-    b.tried.length && '客户已尝试：'+b.tried.join('、'),
+    mergedTried.length && '客户已尝试：'+mergedTried.join('、'),
     b.suggested.length && '客服已建议，未确认执行：'+b.suggested.join('、'),
-    b.blocker && '当前卡点：'+b.blocker,
+    activeBlocker && '当前卡点：'+activeBlocker,
+    b.rejectedCauses?.length && '已排除原因：'+b.rejectedCauses.join('、'),
     b.noError && '客户反馈无报错提示',
   ].filter(Boolean).join('，');
 }

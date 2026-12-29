@@ -1,4 +1,5 @@
-import { canCollectAtPharmacy, pharmacyCollection, notIssued, pendingStock, stockOnly, uploadSetting } from '../domain/confirmedRules.js';
+import { pendingTraceAction, mentions } from '../domain/supportPolicy.js';
+import { notIssued, uploadSetting } from '../domain/confirmedRules.js';
 import { traceFacts, traceTaskChanged, type TraceProgress } from '../domain/traceProgress.js';
 import { ambiguousOutboundScan, missedCode as missed, soldMedicine } from '../domain/traceability.js';
 import type { VisionAnalysis } from './vision.js';
@@ -108,6 +109,7 @@ const prompts = {
   captured: '这批药在入库和销售两个环节都采集了追溯码吗？',
 } as const;
 export const scannerConnectionQuestion = prompts.connection;
+export const traceStockAnswer = prompts.traceStock;
 export const locateMovementQuestion = prompts.locateMovement;
 type Step = keyof typeof prompts;
 
@@ -174,6 +176,10 @@ const explain = (id: string, text: string, chapter?: StockChapter): SupportStep 
   question: false,
   chapter,
 });
+function pendingStep(text: string, paidKnown = false) {
+  const action = pendingTraceAction(text, text, paidKnown);
+  if (action) return action.intent === 'stock' ? explain(stock, action.text) : explain('药房发药采码', action.text, action.chapter);
+}
 const transfer = (reason: string): SupportStep => ({ reason });
 export function isStockPrompt(reply?: string) {
   return Boolean(reply && (stockStep(reply) || isScreenGuide(reply)));
@@ -239,8 +245,10 @@ export function traceContinuation(text: string, prior?: TraceProgress): SupportS
       '已采过的同一盒不用再扫。请在【批次信息】核对该批次【追溯码】的记录，只补仍在库且确实缺少的码。',
     );
   if (prior.task !== 'sale') return;
-  if (canCollectAtPharmacy(t) && !prior.refunded && !prior.returned)
-    return stockOnly(t) ? explain(stock, pendingStock) : explain('药房发药采码', pharmacyCollection, '发药方式');
+  if (!prior.refunded && !prior.returned) {
+    const next = pendingStep(t);
+    if (next) return next;
+  }
   if (/未发药|没(?:有)?发药|没(?:有)?出库|未出库/.test(t))
     return {
       reason: '客户更正了原单发药状态，请核实原单',
@@ -354,8 +362,10 @@ function saleTraceStep(t: string, step: Step | undefined, wasSold: boolean): Sup
   if (missingOriginal && /平台|码上放心|马上放新|采集过/.test(t))
     return explain(sync, prompts.tracePlatform, '追溯上传记录');
   if (/码上放心|平台|上传|同步|补传|凭证/.test(t)) return;
-  if (stage && canCollectAtPharmacy(t, step === 'traceDispensed'))
-    return stockOnly(t) ? explain(stock, pendingStock) : explain('药房发药采码', pharmacyCollection, '发药方式');
+  if (stage) {
+    const next = pendingStep(t, step === 'traceDispensed');
+    if (next) return next;
+  }
   // 兼容升级前未保存结构化进度的会话。
   if (afterSale && /^(?:已经|已)退药了?(?:还没退费|然后呢|下一步呢)?$/.test(t))
     return saleGuide('traceRefundNext');
@@ -614,8 +624,10 @@ export function stockSupport(
   if (/^(?:就|只)?(?:录入|扫|采集)(?:一个|一次)(?:就)?(?:可以|行|够)(?:了)?[吧吗]?[?？]?$/.test(t) &&
       /追溯码/.test(previous) && !/拆零|散装|大包装/.test(previous))
     return explain(batch, '要看您录的是档案标识码还是每盒的追溯码。维护标识码只能帮助识别药品。若要采集多盒药的追溯码，每盒都要采集自己的完整码，不能用一个码代表整批。', '档案标识');
-  if (/追溯码/.test(t) && /扫|补采|补录|采集/.test(t) && canCollectAtPharmacy(t))
-    return stockOnly(t) ? explain(stock, pendingStock) : explain('药房发药采码', pharmacyCollection, '发药方式');
+  if (t.includes('追溯码') && mentions(t, ['扫','补采','补录','采集'])) {
+    const next = pendingStep(t);
+    if (next) return next;
+  }
   const sale = saleTraceStep(t, step, wasSold);
   if (sale) return sale;
   if (

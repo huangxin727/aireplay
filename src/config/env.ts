@@ -29,6 +29,8 @@ export interface AppConfig {
     systemPrompt: string;
     /** 是否启用单次结构化生成+引证 */
     inlineVerify?: boolean;
+    /** 是否启用按模块动态视觉检查清单（从 VISION_DYNAMIC_CHECKLIST 读取，默认 true） */
+    visionDynamicChecklist?: boolean;
   };
   vision: {
     enabled: boolean;
@@ -38,6 +40,10 @@ export interface AppConfig {
     /** 可选：独立质检复核与分流改写模型（实现异构双模型交叉质检；留空则复用 model） */
     verifyModel?: string;
     timeoutMs: number;
+    /** 是否启用按模块动态检查清单（前置路由 + 纯图两阶段兜底，默认 true） */
+    dynamicChecklist?: boolean;
+    /** 与 dynamicChecklist 同源的兼容配置名（从 VISION_DYNAMIC_CHECKLIST 读取，默认 true） */
+    visionDynamicChecklist?: boolean;
   };
   asr: {
     enabled: boolean;
@@ -57,6 +63,7 @@ export interface AppConfig {
     vectorEnabled: boolean;
     /** 是否启用云端知识目录直选路由（非向量云端模式默认开启） */
     catalogRoutingEnabled: boolean;
+    evidenceToolsEnabled?: boolean;
     embeddingBaseUrl: string;
     embeddingApiKey: string;
     embeddingModel: string;
@@ -120,6 +127,7 @@ const RUNTIME_CONFIG_KEYS = new Set([
   'LLM_ROUTER_MODEL',
   'LLM_INLINE_VERIFY',
   'VISION_MODEL',
+  'VISION_DYNAMIC_CHECKLIST',
   'ASR_MODEL',
   'LLM_SYSTEM_PROMPT',
   'KB_TOP_K',
@@ -240,6 +248,7 @@ export function loadConfig(): AppConfig {
           ? DEFAULT_SYSTEM_PROMPT
           : env('LLM_SYSTEM_PROMPT')!,
       inlineVerify: parseBool(env('LLM_INLINE_VERIFY'), false),
+      visionDynamicChecklist: parseBool(env('VISION_DYNAMIC_CHECKLIST'), true),
     },
     vision: {
       enabled: parseBool(env('VISION_ENABLED'), true),
@@ -247,6 +256,8 @@ export function loadConfig(): AppConfig {
       apiKey: env('VISION_API_KEY') || env('LLM_API_KEY') || 'ollama',
       model: env('VISION_MODEL') || 'qwen2.5vl:7b',
       timeoutMs: parseIntSafe(env('VISION_TIMEOUT_MS'), 45000),
+      dynamicChecklist: parseBool(env('VISION_DYNAMIC_CHECKLIST'), true),
+      visionDynamicChecklist: parseBool(env('VISION_DYNAMIC_CHECKLIST'), true),
     },
     asr: {
       enabled: parseBool(env('ASR_ENABLED'), Boolean((env('ASR_API_KEY') || env('LLM_API_KEY') || '').trim())),
@@ -267,6 +278,7 @@ export function loadConfig(): AppConfig {
         maxReplyImages: parseIntSafe(env('KB_MAX_REPLY_IMAGES'), 3),
         vectorEnabled,
         catalogRoutingEnabled: parseBool(env('KB_CATALOG_ROUTING_ENABLED'), !vectorEnabled),
+        evidenceToolsEnabled: parseBool(env('KB_EVIDENCE_TOOLS_ENABLED'), true),
         embeddingBaseUrl,
         embeddingApiKey:
           (env('KB_EMBEDDING_API_KEY') ?? '').trim() ||

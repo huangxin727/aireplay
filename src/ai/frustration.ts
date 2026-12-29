@@ -1,5 +1,5 @@
 import type { ChatMessage, SessionDiagnosisState } from '../store/memoryStore.js';
-import type { TaskBrief } from '../store/taskBrief.js';
+import { allTriedSteps, type TaskBrief } from '../store/taskBrief.js';
 import type { VisionAnalysis } from './vision.js';
 import { classifyResolutionFeedback } from './resolutionFeedback.js';
 
@@ -58,7 +58,7 @@ export function assessFrustration(input: FrustrationInput): FrustrationAssessmen
       break;
     }
   }
-  const triedCount = input.brief?.tried.length ?? 0;
+  const triedCount = input.brief ? allTriedSteps(input.brief).length : 0;
   if (consecutiveUnresolved >= 2) {
     score += 30;
     signals.push(`连续${consecutiveUnresolved}轮反馈未解决`);
@@ -72,9 +72,10 @@ export function assessFrustration(input: FrustrationInput): FrustrationAssessmen
     (m) => m.role === 'assistant' && m.clarification,
   ).length;
   const clarifyCount = Math.max(input.clarificationRounds ?? 0, historyClarifyCount);
-  if (clarifyCount >= 2 && triedCount >= 2 && input.brief?.blocker) {
+  const activeBlocker = input.brief?.blockerDetail?.trim() || input.brief?.blocker;
+  if (clarifyCount >= 2 && triedCount >= 2 && activeBlocker) {
     score += 20;
-    signals.push(`已追问${clarifyCount}轮且尝试${triedCount}步仍卡在「${input.brief.blocker}」`);
+    signals.push(`已追问${clarifyCount}轮且尝试${triedCount}步仍卡在「${activeBlocker}」`);
   }
 
   // 5. 视觉原地打转：连续 2 张 same_page (+15)

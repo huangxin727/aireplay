@@ -27,14 +27,15 @@ import { selectTopic, primaryDomainLabel, splitMultiQuestions } from './multiQue
 import { FOLLOW_UP_WINDOW_MS, InMemorySessionStore, mergeDiagnosis, sanitizeSpeaker, type ChatMessage, type PendingTopic, type SessionStore, type SessionDiagnosisState, type VisualEvidence } from '../store/memoryStore.js';
 import { buildContextualScreenshotFallback, hasSpecificOperationalQuestion, interpretScreenshot, screenshotData } from './screenshot.js';
 import { ambiguousOperation, focusedQuestion, hasUnmentionedDomainGuess, isWaitingPing, nextDetailQuestion, printSplitFollowUp, printSplitIntent, waitingReply } from './intentClarification.js';
-import { exactQuestion, rankCandidates } from '../kb/rerank.js';
+import { exactQuestion } from '../kb/rerank.js';
+import { findEvidence, needsEvidenceSearch, rankEvidence, referenceDraft, type EvidenceTrace } from './evidenceAgent.js';
 import {afterTargetedQuestion,linkedPrompts,confirmsOldPrescription,prescriptionSaveQuestion,targetedQuestion} from './targetedQuestions.js';
 import {confirmedVisitRemoval,missingDetail,wasDetailQuestion} from './operationFollowUp.js';
 import { concernQuestion, confirmsStep, impactQuery, isOperationConcern, solutionFollowUp, solutionSteps, type SolutionHint } from './solutionFollowUp.js';
 import {checkOperationContext} from './clinicIntent.js';
 import {reviewKey} from '../kb/corrections.js';
 import {matchedManual,stepIndex} from '../kb/manual.js';
-import { asksToUnmask, checkAnswer, sourceText, requiresIndependentReview } from './answerCheck.js';
+import { asksToUnmask, checkAnswer, paidPriceAdjustment, sourceText, requiresIndependentReview } from './answerCheck.js';
 import { getAllWorkflows, type Workflow, expiryField, printerFault, printerFaultReply, printerHardware, confirmedStockQuestion, freshStock, stockReply, planWorkflow, workflowHit, resolveWorkflowGuideLink, stockEditGuide } from '../domain/workflows.js';
 import {
   findWorkflowSpecs,
@@ -56,8 +57,9 @@ import {
   isGroupNonQuestionChatter,
   isRemoteSchedulingChatter,
 } from './guard.js';
-import {briefProgress,type TaskBrief} from '../store/taskBrief.js';
-import {askedDetails,briefText,canResume,needsDifferentQuestion,nextProgressQuestion,observeProgress,requestedRepeat,stuckFollowUp,suggestedSteps} from './taskProgress.js';
+import {allTriedSteps,briefProgress,type TaskBrief} from '../store/taskBrief.js';
+import { planFeedback, progressSnapshot } from './taskAgent.js';
+import {applyTaskProgressPatch,type TaskProgressPatch,askedDetails,briefText,canResume,createDefaultProgressLlmFn,enrichProgressWithLlm,needsDifferentQuestion,nextProgressQuestion,observeProgress,requestedRepeat,stuckFollowUp,suggestedSteps,type ProgressLlmFn} from './taskProgress.js';
 import { HANDOFF_MARKER, sanitizeReplyForQiyu, type ReplyGenerator } from './llm.js';
 import { assessFrustration, type FrustrationAssessment } from './frustration.js';
 import {
@@ -124,6 +126,10 @@ export interface HandoffTicket {
 export interface OrchestratorFeatureFlags {
   enableIncidentNotice?: boolean;
   enableFrustrationAutoHandoff?: boolean;
+  /** Phase 2.1：按模块动态视觉检查清单开关（默认 true；false 时回退全量 Prompt） */
+  visionDynamicChecklist?: boolean;
+  /** Phase 2.3：任务进度通道 2 轻量 LLM 补抽开关（默认 false） */
+  taskProgressLlmFallback?: boolean;
 }
 
 export interface BuildHandoffSummaryExtras {
@@ -556,6 +562,7 @@ export type OrchestratorDecision =
       guideScope?: string;
       /** 本轮追问命中的诊断槽位（用于防重复追问） */
       askedSlot?: string;
+      progressPatch?: TaskProgressPatch;
       /** 若本轮进入前置收料转人工流程（collect_then_handoff），记录流程 ID 供提交状态 */
       collectHandoffId?: string;
       /** 若本轮换题附带确认上一题已解决（如“好了，另外问…”），通知外层先结算上一题 */
@@ -636,14 +643,17 @@ export interface OrchestratorDeps {
   onPhrase?:()=>void;
   onBusinessRanked?: (id:string)=>void;
   onCaseIncluded?: (id:string)=>void;
+  onEvidenceSearch?: (trace: EvidenceTrace)=>void;
   /** 可选：只读业务查询工具（如查账号有效期、医保支持地区、工单进度等，严格只读） */
   lookupTools?: ReadOnlyLookupTool[];
   /** 可选：自定义前置收料转人工流程列表（未传时自动从 config.kb.dir 加载） */
   collectHandoffFlows?: CollectHandoffFlow[];
   /** 可选：动态获取当前实时故障/维护公告列表 */
   getActiveIncidents?: () => ActiveIncident[];
-  /** 可选：动态获取编排器功能开关（默认 enableIncidentNotice=true, enableFrustrationAutoHandoff=false） */
+  /** 可选：动态获取编排器功能开关（默认 enableIncidentNotice=true, enableFrustrationAutoHandoff=false, visionDynamicChecklist=true, taskProgressLlmFallback=false） */
   getFeatureFlags?: () => OrchestratorFeatureFlags;
+  /** 可选：任务进度通道 2 轻量抽取模型回调（便于无外网单测；未传时在 llm 模式下默认走 routerModelName） */
+  progressLlmFn?: ProgressLlmFn;
 }
 
 const COLLECT_REFUSAL_RE =
@@ -753,8 +763,19 @@ function canBenefitFromScreenshot(text: string): boolean {
 export class ReplyOrchestrator {
   private readonly pendingImages = new WeakMap<VisionAnalysis, string[]>();
   private cachedCollectFlows?: CollectHandoffFlow[];
+  private cachedDefaultProgressLlmFn?: ProgressLlmFn;
+  private defaultProgressLlmResolved = false;
 
   constructor(private readonly deps: OrchestratorDeps) {}
+
+  private resolveProgressLlmFn(): ProgressLlmFn | undefined {
+    if (this.deps.progressLlmFn) return this.deps.progressLlmFn;
+    if (!this.defaultProgressLlmResolved) {
+      this.defaultProgressLlmResolved = true;
+      this.cachedDefaultProgressLlmFn = createDefaultProgressLlmFn(this.deps.config.ai);
+    }
+    return this.cachedDefaultProgressLlmFn;
+  }
 
   private getCollectHandoffFlows(): CollectHandoffFlow[] {
     if (this.deps.collectHandoffFlows !== undefined) {
@@ -820,11 +841,13 @@ export class ReplyOrchestrator {
     const brief=!speakerSwitched && !input.subCall && !input.priorSolution?.reopened && !revision && !saved?.pendingTopics?.length &&
       (resume || (saved && !startsNewTask(messages,input.userText))) ? stored : undefined;
     const telemetry: {
+      progressPatch?: TaskProgressPatch;
       frustration?: FrustrationAssessment;
       matchedIncidents?: ActiveIncident[];
     } = {};
     const attachTelemetry = (d: OrchestratorDecision): OrchestratorDecision => ({
       ...d,
+      ...(d.action==='reply' && telemetry.progressPatch ? {progressPatch:telemetry.progressPatch} : {}),
       ...(telemetry.frustration ? { frustration: telemetry.frustration } : {}),
       ...(telemetry.matchedIncidents?.length ? { matchedIncidents: telemetry.matchedIncidents } : {}),
     });
@@ -842,7 +865,7 @@ export class ReplyOrchestrator {
       decision.vision?.stepTransition!=='unrelated' && !isOperationConcern(input.userText) && !requestedRepeat.test(input.userText)){
       const patch={...extractDiagnosisPatch(input.userText,decision.vision),...orderReplyFacts(input.userText,resume?undefined:messages.at(-1)?.content)};
       const state=mergeDiagnosis(saved??{...brief.facts,updatedAt:brief.at},patch);
-      const progress=observeProgress(brief,state,input.userText,Date.now());
+      const progress=observeProgress(applyTaskProgressPatch(brief,telemetry.progressPatch),state,input.userText,Date.now());
       const normalized=normalizeReplyForRepeatCheck(decision.replyText);
       const repeated=decision.source==='clarify' && !resume && messages.some(m=>m.role==='assistant' && m.clarification &&
         normalizeReplyForRepeatCheck(m.content)===normalized);
@@ -854,6 +877,8 @@ export class ReplyOrchestrator {
         }else{
           const reason='已问过相关信息或客户已尝试该操作，需人工继续核实';
           if(!input.deferState)this.deps.store.setHumanTakeover(input.sessionId,true);
+          const mergedTried = allTriedSteps(progress);
+          const activeBlocker = progress.blockerDetail?.trim() || progress.blocker;
           const ticket: HandoffTicket = {
             category: state.module || primaryDomainLabel(input.userText),
             customerQuery: input.userText.replace(/\s+/g,' ').trim().slice(0,300),
@@ -862,8 +887,8 @@ export class ReplyOrchestrator {
             reason,
             urgency: telemetry.frustration?.level === 'high' ? 'urgent' : telemetry.frustration?.level === 'medium' ? 'high' : 'normal',
             customerGoal: taskSummary({...state, terminal: undefined}) || input.userText.replace(/\s+/g,' ').trim().slice(0,120),
-            ...(progress.tried.length ? { triedSteps: [...progress.tried] } : {}),
-            ...(progress.blocker ? { currentBlocker: progress.blocker } : {}),
+            ...(mergedTried.length ? { triedSteps: mergedTried } : {}),
+            ...(activeBlocker ? { currentBlocker: activeBlocker } : {}),
             ...(telemetry.frustration?.signals.length ? { frustrationSignals: [...telemetry.frustration.signals] } : {}),
           };
           return attachTelemetry({
@@ -907,6 +932,7 @@ export class ReplyOrchestrator {
     activeIncidents?: ActiveIncident[];
     featureFlags?: OrchestratorFeatureFlags;
   },brief?:TaskBrief,reminder=false,telemetry?:{
+    progressPatch?: TaskProgressPatch;
     frustration?: FrustrationAssessment;
     matchedIncidents?: ActiveIncident[];
   }): Promise<OrchestratorDecision> {
@@ -984,10 +1010,18 @@ export class ReplyOrchestrator {
       ...(input.featureFlags ?? {}),
     };
     const incidentNoticeEnabled = featureFlags.enableIncidentNotice !== false;
+    const configVisionDynamic =
+      (config.vision as { dynamicChecklist?: boolean; visionDynamicChecklist?: boolean }).visionDynamicChecklist ??
+      (config.vision as { dynamicChecklist?: boolean }).dynamicChecklist ??
+      (config.ai as { visionDynamicChecklist?: boolean }).visionDynamicChecklist;
+    const visionDynamicChecklist = featureFlags.visionDynamicChecklist ?? configVisionDynamic ?? true;
+    const taskProgressLlmFallback = featureFlags.taskProgressLlmFallback === true;
     const rawIncidents: ActiveIncident[] = incidentNoticeEnabled
       ? (input.activeIncidents ?? this.deps.getActiveIncidents?.() ?? [])
       : [];
-    const currentProgress = () => observeProgress(brief, activeDiagnosis, diagText, Date.now());
+    let enrichedProgress: TaskBrief | undefined;
+    const currentProgress = () =>
+      enrichedProgress ?? observeProgress(brief, activeDiagnosis, diagText, Date.now());
     const progressText=()=>briefProgress(currentProgress());
     const frustrationHistory: ChatMessage[] = clearHistoryForTopicReset
       ? []
@@ -999,7 +1033,12 @@ export class ReplyOrchestrator {
       const diagForScore = v
         ? mergeDiagnosis(activeDiagnosis, extractDiagnosisPatch(diagText, v))
         : activeDiagnosis;
-      const progForScore = observeProgress(brief, diagForScore, diagText, Date.now());
+      const progForScore = observeProgress(
+        enrichedProgress ?? brief,
+        diagForScore,
+        diagText,
+        Date.now(),
+      );
       return assessFrustration({
         userText: input.userText,
         history: frustrationHistory,
@@ -1159,11 +1198,13 @@ export class ReplyOrchestrator {
         activeDiagnosis?.goal ||
         customerQuery.slice(0, 120);
       const currentBlocker =
+        prog.blockerDetail?.trim() ||
         prog.blocker ||
         errText ||
         (disabledCtrls?.length ? disabledCtrls.join('、') : undefined) ||
         formAnomaly ||
         undefined;
+      const mergedTried = allTriedSteps(prog);
       const urgency: HandoffTicket['urgency'] =
         currentFrustration.level === 'high'
           ? 'urgent'
@@ -1184,7 +1225,7 @@ export class ReplyOrchestrator {
         reason,
         urgency,
         customerGoal,
-        ...(prog.tried.length ? { triedSteps: [...prog.tried] } : {}),
+        ...(mergedTried.length ? { triedSteps: mergedTried } : {}),
         ...(currentBlocker ? { currentBlocker } : {}),
         ...(currentFrustration.signals.length ? { frustrationSignals: [...currentFrustration.signals] } : {}),
       };
@@ -1245,12 +1286,14 @@ export class ReplyOrchestrator {
       const diag = v
         ? mergeDiagnosis(activeDiagnosis, extractDiagnosisPatch(diagText, v))
         : activeDiagnosis;
-      const prog = observeProgress(brief, diag, diagText, Date.now());
+      const prog = observeProgress(enrichedProgress ?? brief, diag, diagText, Date.now());
+      const mergedTried = allTriedSteps(prog);
       const mod =
         (v?.module && v.module !== '未知' ? v.module : undefined) ??
         diag?.module ??
         primaryDomainLabel(input.userText || userText);
       const blocker =
+        prog.blockerDetail?.trim() ||
         prog.blocker ||
         v?.popupErrorText ||
         v?.errorText ||
@@ -1258,7 +1301,7 @@ export class ReplyOrchestrator {
         undefined;
       const warmNotice = buildWarmHandoffNotice({
         module: mod,
-        triedSteps: prog.tried,
+        triedSteps: mergedTried,
         currentBlocker: blocker,
         hasImage: Boolean(v || images?.length || diag?.visualTrail?.length),
         urgency: 'urgent',
@@ -1269,7 +1312,7 @@ export class ReplyOrchestrator {
         replyText: warmNotice,
         ticketOverride: {
           urgency: 'urgent',
-          ...(prog.tried.length ? { triedSteps: [...prog.tried] } : {}),
+          ...(mergedTried.length ? { triedSteps: mergedTried } : {}),
           ...(blocker ? { currentBlocker: blocker } : {}),
           frustrationSignals: [...currentFrustration.signals],
         },
@@ -1550,6 +1593,31 @@ export class ReplyOrchestrator {
       };
     }
 
+    // 1.65 Phase 2 (P2-3) 任务进度通道 2 异步按需增量抽取（受 taskProgressLlmFallback 控制，硬超时 2500ms）
+    if (taskProgressLlmFallback && !input.subCall) {
+      const observedBase = observeProgress(brief, activeDiagnosis, diagText, Date.now());
+      const enriched = await enrichProgressWithLlm({
+        prior: brief,
+        observed: observedBase,
+        userText: input.userText,
+        history: frustrationHistory,
+        taskProgressLlmFallback,
+        aiMode: config.ai.mode,
+        aiConfig: config.ai,
+        llm: this.resolveProgressLlmFn(),
+        timeoutMs: 2500,
+        now: Date.now(),
+      });
+      if (enriched !== observedBase) {
+        enrichedProgress = enriched;
+        if (!input.deferState) {
+          store.saveTaskBrief?.(sessionId, enriched);
+        }
+        currentFrustration = computeFrustration();
+        syncTelemetry();
+      }
+    }
+
     // 1.7 高受挫度自动 Warm Handoff（仅当 enableFrustrationAutoHandoff === true 时生效；默认 Shadow Mode 仅打分不拦截）
     const earlyFrustrationHandoff = maybeFrustrationAutoHandoff();
     if (earlyFrustrationHandoff) {
@@ -1647,7 +1715,8 @@ export class ReplyOrchestrator {
 
     if (!input.subCall && pendingList.length) {
       const selection = selectTopic(pendingList,input.userText);
-      if (selection.kind === 'ambiguous') {
+      // 纯补图也要先识别。选项尚未消歧时让独立子会话看当前图，避免借用任一旧单的事实。
+      if (selection.kind === 'ambiguous' && !images?.length && !input.expectedImages) {
         const options = pendingList.map((t,i)=>(i+1)+'、'+primaryDomainLabel(t.query)).join('，');
         return {action:'reply', source:'clarify', hits:[], pendingTopics:pendingList,
           replyText:'老师您好，您想继续看哪一项呢？'+options+'。告诉我序号或具体问题就可以。'};
@@ -1804,7 +1873,7 @@ export class ReplyOrchestrator {
           evidence.push(hit);
         }
         const sources=evidence.map(sourceText);
-        if (direct.id==='待入库查重' || direct.id==='订单入库防重') sources.push(deliveryRules.marked);
+        if (direct.id==='待入库查重' || direct.id==='订单入库防重' || direct.id==='未入库单据核对') sources.push(deliveryRules.marked, deliveryRules.check);
         if (direct.id==='发货单数量核对') sources.push(deliveryRules.quantity,deliveryRules.adjust,deliveryRules.resume);
         const issue=checkAnswer(direct.text,sources,[direct.id],input.userText);
         if (issue) return handoff('操作步骤复核未通过：'+issue,evidence,image);
@@ -1867,7 +1936,20 @@ export class ReplyOrchestrator {
     }
     if(brief && !hasImages && !input.expectedImages && !pendingList.length &&
        !isOperationConcern(input.userText) && (!prevDiagnosis?.module || prevDiagnosis.module===activeDiagnosis.module)){
-      const progress=observeProgress(brief,activeDiagnosis,diagText,Date.now());
+      // 明确的业务分支、风险和主动转人工先处理。仅在同一客户、同一任务内解读失败反馈。
+      const progress=currentProgress();
+      const allowAgent = !topicReset && !resumed && !input.subCall && !reminder && !currentMatchedIncidents.length &&
+        !prevDiagnosis?.collectHandoffId && !prevDiagnosis?.fromStaff && !exhaustedClarifications &&
+        config.ai.mode==='llm' && config.kb.enabled && config.kb.evidenceToolsEnabled;
+      const plan = allowAgent ? await planFeedback(replyGenerator,input.userText,activeDiagnosis,brief,progress,this.deps.onEvidenceSearch) : {};
+      if (plan.patch) {
+        brief=applyTaskProgressPatch(brief,plan.patch);
+        if (telemetry) telemetry.progressPatch=plan.patch;
+      }
+      if (plan.question) {
+        recordClarifySlot(plan.question.slot);
+        return {action:'reply',source:'clarify',askedSlot:plan.question.slot,replyText:plan.question.question,hits:[]};
+      }
       if(stuckFollowUp(input.userText,progress)){
         const next=nextProgressQuestion(activeDiagnosis,progress);
         if(!next)return handoff('已尝试操作后仍未解决，暂无新的排查条件，需人工核实');
@@ -1876,6 +1958,31 @@ export class ReplyOrchestrator {
       }
     }
     let vision: VisionAnalysis | undefined;
+    // 图文共用同一条绑定排障路径。截图场景在系统异常分流前处理。
+    const bindingGuide = (): OrchestratorDecision | undefined => {
+      const mashangText = [input.userText, vision?.errorText, vision?.summary].filter(Boolean).join(' ');
+      if (
+        /(?:码上放心|马上放心)/.test(mashangText) &&
+        /(?:批发企业|不允许调用.{0,6}医疗机构|医疗机构.{0,4}接口|企业类型.{0,4}批发)/.test(mashangText)
+      ) {
+        if (!input.deferState) store.resetClarificationCount?.(sessionId);
+        return {
+          action: 'reply',
+          source: 'kb_faq_direct',
+          hits: [],
+          workflowIds: ['码上放心绑定核对'],
+          vision,
+          replyText:
+            '老师您好，这个报错是因为码上放心那边绑定 API 的配置不对导致的哦~\n\n' +
+            '您可以先按这份码上放心绑定教程核对一下操作步骤：\n' +
+            '1. 先确认诊所已在码上放心完成入驻且审核通过；\n' +
+            '2. 在码上放心后台按教程绑定光谱云诊系统的 API（具体流程请参考：https://gpyzh.yuque.com/org-wiki-gpyzh-kfygh3/cwdo8e/nf31lpssbwgr90ke ）；\n' +
+            '3. 绑定完成后，再回到光谱云诊系统完成绑定，之后就可以在【库存 → 采购入库 → 码上放心入库】正常导入发货单啦。\n\n' +
+            (vision ? '如果按教程操作还有不清楚的地方，随时告诉我，我这边帮您继续跟进核对哦~' :
+              '如果按教程操作还有不清楚的地方，可以把当前步骤截图发我，我这边帮您继续跟进核对哦~'),
+        };
+      }
+    };
     let visual: ReturnType<typeof interpretScreenshot> | undefined;
     const prevVisual = !topicReset ? storedDiagnosis?.visualTrail?.at(-1) : undefined;
     const hasReusableVisual = Boolean(
@@ -2102,9 +2209,15 @@ export class ReplyOrchestrator {
           }
         : undefined;
       try {
-        vision = await visionAnalyzer.analyze({ images, userText: input.recordingOnly && images.length > 1
-          ? '这是同一段录屏的先后画面。只用最后一帧的选中项判断当前状态，不把不同处方或不同帧的状态合并。前后切换单据请在差异中说明。\n'+visionText
-          : visionText, previousVisual });
+        const visionPayload = {
+          images,
+          userText: input.recordingOnly && images.length > 1
+            ? '这是同一段录屏的先后画面。只用最后一帧的选中项判断当前状态，不把不同处方或不同帧的状态合并。前后切换单据请在差异中说明。\n'+visionText
+            : visionText,
+          previousVisual,
+          dynamicChecklist: visionDynamicChecklist,
+        };
+        vision = await visionAnalyzer.analyze(visionPayload);
       } catch (err) {
         // 视觉模型异常时保守转人工，不盲目乱答
         return handoff(`截图视觉分析失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -2157,29 +2270,8 @@ export class ReplyOrchestrator {
         store.setRecentImages?.(sessionId, images);
       }
 
-      // 码上放心 API 绑定报错特判（如“企业类型为批发企业不允许调用[码上放心-医疗机构]”）：
-      // 先发官方语雀绑定教程，避免被误判为系统 Bug 直接冷转接
-      const visionMashangText = [input.userText, vision.errorText, vision.summary].filter(Boolean).join(' ');
-      if (
-        /(?:码上放心|马上放心)/.test(visionMashangText) &&
-        /(?:批发企业|不允许调用.{0,6}医疗机构|医疗机构.{0,4}接口|企业类型.{0,4}批发)/.test(visionMashangText)
-      ) {
-        if (!input.deferState) store.resetClarificationCount?.(sessionId);
-        return {
-          action: 'reply',
-          source: 'kb_faq_direct',
-          hits: [],
-          workflowIds: ['码上放心绑定核对'],
-          vision,
-          replyText:
-            '老师您好，这个报错是因为码上放心那边绑定 API 的配置不对导致的哦~\n\n' +
-            '您可以先按这份码上放心绑定教程核对一下操作步骤：\n' +
-            '1. 先确认诊所已在码上放心完成入驻且审核通过；\n' +
-            '2. 在码上放心后台按教程绑定光谱云诊系统的 API（具体流程请参考：https://gpyzh.yuque.com/org-wiki-gpyzh-kfygh3/cwdo8e/nf31lpssbwgr90ke ）；\n' +
-            '3. 绑定完成后，再回到光谱云诊系统完成绑定，之后就可以在【库存 → 采购入库 → 码上放心入库】正常导入发货单啦。\n\n' +
-            '如果按教程操作还有不清楚的地方，随时告诉我，我这边帮您继续跟进核对哦~',
-        };
-      }
+      const binding = bindingGuide();
+      if (binding) return binding;
 
       if (/标识码已绑定|标识码已经绑定/.test(vision.popupErrorText || vision.errorText) &&
           /追[朔溯索]码|扫码|换绑/.test(input.userText + (previous?.content ?? ''))) {
@@ -2273,6 +2365,13 @@ export class ReplyOrchestrator {
       if ((images.length===1 || recording || detailMissing) && !checkingEdit) {
         const step=diagnosticStep(vision,false,images.length>1);
         if (step) return step;
+      }
+      // 只有寒暄和库存列表，没有报错、选中操作或前文时，不从商品行猜测客户要做的事。
+      if (!previous && vision.page==='库存信息' && !vision.conflict && !vision.errorText &&
+          !vision.popupErrorText && !vision.disabledOrMissingControls?.length && !exhaustedClarifications &&
+          input.userText.trim() && input.userText.trim().split(/\s+/).every(
+            part=>isGreetingQuery(part) || isBriefAckOrThanks(part) || part.endsWith('添麻烦') && part.length<=5)) {
+        return clarifyImage('看到您发的【库存信息】页面了。您想查这款药的库存，还是修改入库信息？');
       }
       const traceAttachment = !input.userText.trim() && !!traceScreenStep(lastStaff?.content ?? '',vision);
       if ((images.length===1 || traceAttachment) && !checkingEdit && !vision.conflict) {
@@ -2430,27 +2529,9 @@ export class ReplyOrchestrator {
     activeDiagnosis = mergeDiagnosis(prevDiagnosis, diagPatch);
     if (!input.deferState && Object.keys(diagPatch).length) store.mergeDiagnosisState?.(sessionId, diagPatch);
 
-    // 码上放心绑定 API 报错（纯文字提问）及后续“不会操作 → 引导远程码 → 收到远程码转接同事”多轮闭环
-    const mashangText = [input.userText, vision?.errorText, vision?.summary].filter(Boolean).join(' ');
-    if (
-      /(?:码上放心|马上放心)/.test(mashangText) &&
-      /(?:批发企业|不允许调用.{0,6}医疗机构|医疗机构.{0,4}接口|企业类型.{0,4}批发)/.test(mashangText)
-    ) {
-      if (!input.deferState) store.resetClarificationCount?.(sessionId);
-      return {
-        action: 'reply',
-        source: 'kb_faq_direct',
-        hits: [],
-        workflowIds: ['码上放心绑定核对'],
-        vision,
-        replyText:
-          '老师您好，这个报错是因为码上放心那边绑定 API 的配置不对导致的哦~\n\n' +
-          '您可以先按这份码上放心绑定教程核对一下操作步骤：\n' +
-          '1. 先确认诊所已在码上放心完成入驻且审核通过；\n' +
-          '2. 在码上放心后台按教程绑定光谱云诊系统的 API（具体流程请参考：https://gpyzh.yuque.com/org-wiki-gpyzh-kfygh3/cwdo8e/nf31lpssbwgr90ke ）；\n' +
-          '3. 绑定完成后，再回到光谱云诊系统完成绑定，之后就可以在【库存 → 采购入库 → 码上放心入库】正常导入发货单啦。\n\n' +
-          '如果按教程操作还有不清楚的地方，可以把当前步骤截图发我，我这边帮您继续跟进核对哦~',
-      };
+    if (!vision) {
+      const binding = bindingGuide();
+      if (binding) return binding;
     }
 
     const recentStaffReply = !topicReset && lastStaff?.role === 'assistant' ? lastStaff.content : '';
@@ -2772,9 +2853,9 @@ export class ReplyOrchestrator {
       history.length > 0
         ? activeDiagnosis?.terminal
         : undefined;
-    const priorTask = (answerFollowUp || followUp || (hasImages && !input.userText.trim())) && prevDiagnosis
+    const priorTask = (telemetry?.progressPatch || answerFollowUp || followUp || (hasImages && !input.userText.trim())) && prevDiagnosis
       ? [taskSummary(activeDiagnosis),progressText()].filter(Boolean).join('，') : undefined;
-    const task = referencedSteps
+    const task = referencedSteps && !telemetry?.progressPatch
       ? [priorTask, '前面客服已建议' + referencedSteps + '，仅用于识别续问，不代表客户已执行。请回应本轮疑问，不要重复询问操作目标。'].filter(Boolean).join('。')
       : priorTask;
     const previousQuery = diagPatch.terminal && prevDiagnosis?.terminal !== diagPatch.terminal
@@ -2843,6 +2924,26 @@ export class ReplyOrchestrator {
 
     const [lookupHits, initialHits] = await Promise.all([lookupPromise, primarySearchPromise]);
     let hits = initialHits;
+    const effectiveVisionSummary = vision
+      ? formatImageSummary(vision) || vision.summary
+      : visualFollowUpQuery && prevVisual
+        ? formatVisualEvidenceSummary(prevVisual) || undefined
+        : undefined;
+    // 弱召回才使用工具查证。成功时替代目录路由和检索改写，不额外叠加两条模型链路。
+    const selectedEvidence = !guided && !localCoverage && !lookupHits.length && !currentMatchedIncidents.length &&
+      !input.subCall && !vision?.conflict && config.ai.mode==='llm' && config.kb.enabled &&
+      config.kb.evidenceToolsEnabled && kbRetriever?.size && searchQuery &&
+      needsEvidenceSearch(initialHits,userText,config.kb.directFaqThreshold,!!effectiveVisionSummary || !!(brief && (followUp || answerFollowUp) && !topicReset))
+      ? await findEvidence({generator:replyGenerator, kb:kbRetriever, tables:this.deps.lookupTools,
+          minScore:config.kb.minScore, history:topicReset ? [] : history, question:userText,
+          progress:brief && !topicReset && !resumed && !pendingList.length && vision?.stepTransition!=='unrelated'
+            ? progressSnapshot(activeDiagnosis,currentProgress()) : undefined,
+          task, screenshot:effectiveVisionSummary, initial:initialHits}, this.deps.onEvidenceSearch)
+      : [];
+    if (selectedEvidence.length) {
+      const selectedIds = new Set(selectedEvidence.map(h=>h.item.id));
+      hits = [...selectedEvidence,...initialHits.filter(h=>!selectedIds.has(h.item.id))];
+    }
 
     // 云端知识目录直选路由（全云端非向量模式下，用轻量路由模型直选目录 ID 并与 BM25 融合召回）
     let catalogRouted = false;
@@ -2850,7 +2951,7 @@ export class ReplyOrchestrator {
     if (
       !guided &&
       config.kb.enabled &&
-      config.kb.catalogRoutingEnabled &&
+      !selectedEvidence.length && config.kb.catalogRoutingEnabled &&
       catalogKb &&
       catalogKb.size > 0 &&
       typeof catalogKb.buildCatalogSummary === 'function' &&
@@ -2952,6 +3053,7 @@ export class ReplyOrchestrator {
     const topHitScore = hits[0]?.score ?? 0;
     const hasExplicitVisionError = Boolean(vision?.popupErrorText || vision?.errorText);
     const skipRedundantPlanner =
+      selectedEvidence.length > 0 ||
       guided ||
       workflow.rules.length > 0 ||
       (hasExplicitVisionError && topHitScore >= config.kb.minScore) ||
@@ -2963,11 +3065,6 @@ export class ReplyOrchestrator {
       replyGenerator.planSearch &&
       (complex || shouldRewrite) &&
       !intent.queries.length;
-    const effectiveVisionSummary = vision
-      ? formatImageSummary(vision) || vision.summary
-      : visualFollowUpQuery && prevVisual
-        ? formatVisualEvidenceSummary(prevVisual) || undefined
-        : undefined;
     if (usePlanner && replyGenerator.planSearch) {
       const plan = await replyGenerator.planSearch({
         userText, history, currentSpeaker, task, visionSummary: effectiveVisionSummary,
@@ -3017,7 +3114,7 @@ export class ReplyOrchestrator {
     const exactAnswers = new Set(hits.filter(h=>h.item.isFaq && exactQuestion(userText,h)).map(sourceText));
     if (exactAnswers.size>1) return handoff('同一问题存在多条不同的标准答案，需人工核对');
     if (!guided) {
-      hits = rankCandidates(routingText || searchQuery,hits,config.kb.topK);
+      hits = rankEvidence(routingText || searchQuery,hits,selectedEvidence,config.kb.topK);
       if(rankedBusiness && !exactAnswers.size && config.kb.topK>0){
         const {hit,rule}=rankedBusiness;
         hits=[hit,...hits.filter(h=>h.item.id!==hit.item.id)].slice(0,config.kb.topK);
@@ -3171,14 +3268,14 @@ export class ReplyOrchestrator {
         `【上一轮截图受控记录】${prevSummary || `页面:${prevVisual.page ?? '未知'} | 模块:${prevVisual.module ?? '未知'}`}。客户正在就上一轮截图继续追问，请结合正式资料给出具体操作指引，不要重复询问客户在哪个页面。`,
       );
     }
-    const paidPriceModifyIntent =
-      /(?:已经|已)(?:经)?(?:收完费|收费|结账|结算)|收完费了/.test(userText) &&
-      /改|修改|调价|改价|议价|金额|少收|多收/.test(userText) &&
-      !/未发药|没发药|没出库|未出库|追溯码|退钱|会不会真的退|退款到哪/.test(userText);
+    const paidPriceModifyIntent = paidPriceAdjustment(userText) && !/追溯码|退钱|会不会真的退|退款到哪/.test(userText);
     if (paidPriceModifyIntent) {
       contextParts.push(
         '【已收费改金额/议价操作边界】客户单据已收完费，不能直接点原单【收费】按钮做【整单议价】。请先核实原单收费、发药和项目执行状态。已发药需确认同步或分步退药，已执行项目保留执行记录交授权人员核对，禁止直接指挥撤销执行。只有确认原单已退费且药品未发或已退回后才可重新收费回到待收状态。',
       );
+    }
+    if (selectedEvidence.length && selectedEvidence.includes(topHit)) {
+      contextParts.push('本轮工具只查阅了产品资料，没有访问诊所后台。先核对首条资料是否直接回答本轮目标，不能把相近业务的前提套到本单。只回答客户问的部分，保留适用条件，不主动补充其他操作、权限、后果或设备。产品规则能用一句回答时只答一句。');
     }
     if (hits.length > 0) {
       contextParts.push(
@@ -3203,7 +3300,9 @@ export class ReplyOrchestrator {
       ruleIds.length===1 && ruleIds[0]==='零售扫码' && sources.some(s=>/零售收费.*扫.*追溯码/.test(s))
         ? '老师您好，上一张截图里【零售收费】页面有“扫码”入口，请在这里扫描这盒药的追溯码。如果已经扫过仍有提示，麻烦告诉我扫码后显示的内容。'
         : undefined;
-    const rawDraft = continuation?.draft ?? scoped?.answer ?? approvedDraft ?? fieldGuide?.draft ?? scanFollowUp ?? (!vision && workflow.rules.length===1 && (confirmedScene||userText.length<=70) && !/另外|还有一个|顺便/.test(userText)
+    const evidenceDraft = replyGenerator.verifyReply && !exactAnswers.size && !hits.some(h=>h.item.correction)
+      ? referenceDraft(selectedEvidence,topHit,Boolean(vision || hasImages || effectiveVisionSummary)) : undefined;
+    const rawDraft = continuation?.draft ?? scoped?.answer ?? approvedDraft ?? fieldGuide?.draft ?? scanFollowUp ?? evidenceDraft ?? (!vision && workflow.rules.length===1 && (confirmedScene||userText.length<=70) && !/另外|还有一个|顺便/.test(userText)
       ? workflow.rules[0].draft?.(draftInput) : undefined);
     // 防机械复读：若草稿与上一轮客服回复归一化后完全一致，在 LLM 模式下交由模型针对客户新疑虑差异化作答
     const wouldRepeatDraft = Boolean(
@@ -3393,7 +3492,8 @@ export class ReplyOrchestrator {
       ? (editGuide.images.length?editGuide.images:undefined)
       : allowImages ? supportingImages.slice(0, maxImgs) : undefined);
 
-    const companion = isBriefAckOrThanks(input.userText)
+    // 规则条目没有配图。相邻手册在同一次检索中出现不能证明其图片适用于该规则。
+    const companion = isBriefAckOrThanks(input.userText) || hits[supportingIndex]?.item.id.startsWith('rule:')
       ? {}
       : pickCompanionMedia({
           userText: routingText || userText,
@@ -3421,7 +3521,7 @@ export class ReplyOrchestrator {
       action: 'reply',
       replyText: finalReplyText,
       guideScope:attachField?fieldGuide.scope:approved?.rule.scope,
-      workflowIds:ruleIds,
+      workflowIds: draft===evidenceDraft && draft && topHit?.item.id==='rule:R02' ? ['可售库存占用'] : ruleIds,
       replyImages,
       source: vision ? 'vision_rag_llm' : knowledgeContext ? 'kb_rag_llm' : 'llm_general',
       hits,
@@ -3441,6 +3541,7 @@ export class ReplyOrchestrator {
       clarification?: boolean;
       pendingTopics?: PendingTopic[];
       askedSlot?: string;
+      progressPatch?: TaskProgressPatch;
       collectHandoffId?: string;
       /** 可选：微信专属服务群等多人对话中的当前发言人昵称 */
       speaker?: string;
@@ -3580,7 +3681,9 @@ export class ReplyOrchestrator {
     },now);
     if(committed && !nextPending){
       const previous=base && (resume||!before?.pendingTopics?.length)?brief:undefined;
-      const memory=observeProgress(previous,committed,current,now);
+      const updated=previous && !speakerSwitched && !shouldResetTask && !resume && !hadImage
+        ? applyTaskProgressPatch(previous,meta?.progressPatch) : previous;
+      const memory=observeProgress(updated,committed,current,now);
       const suggestions=suggestedSteps(assistantText);
       memory.directSuggestion=suggestions.length===1;
       if(suggestions.length)memory.suggested=suggestions.filter(step=>!memory.tried.includes(step));

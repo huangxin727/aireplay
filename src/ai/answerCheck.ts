@@ -57,6 +57,12 @@ export function requiresIndependentReview(text:string) {
   return destructiveOrWriteActions.some(action => plain.includes(action));
 }
 
+export function paidPriceAdjustment(question: string) {
+  return /(?:已经|已)(?:经)?(?:收完费|收费|结账|结算)|收完费了/.test(question) &&
+    /改|修改|调价|改价|议价|金额|少收|多收/.test(question) &&
+    !/未发药|没发药|没出库|未出库/.test(question);
+}
+
 export function checkAnswer(answer:string,sources:string[],rules:string[],question=''): string | undefined {
   const plain=answer.normalize('NFKC').replace(/\s/g,'');
   if (receiptCashierReply(question) &&
@@ -86,8 +92,9 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
   if (/未验证|部分验证/.test(question+plain) &&
       /(?:说明|表示|代表|就是|证明).{0,24}(?:同步过去|已同步|未出库|没出库|已出库|未上传|已上传)/.test(claims))
     return '验证状态不足以证明上传或出库结果';
+  const affirmative = plain.replace(/(?:不要|先别|请勿|无需|不能|不可|禁止|避免|不用)[^，,。！？]{0,30}/g,'');
   if (/药品|库存|处方/.test(question+plain) && /找不到|搜不到|查不到|选不到|不显示|类型/.test(question) &&
-      /删(?:除|掉).{0,10}(?:药品|档案)|(?:药品|档案).{0,5}删(?:除|掉)/.test(plain.replace(/(?:不要|先别|请勿|无需|不能|不可|禁止|避免|不用)[^，,。！？]{0,30}/g,'')))
+      /删(?:除|掉).{0,10}(?:药品|档案)|(?:药品|档案).{0,5}删(?:除|掉)/.test(affirmative))
     return '检索不到药品不能据此删除药品档案，应先核对处方类型、档案与权限';
   if (/入库/.test(question) && /库存.{0,6}多了|多入库|入库.{0,6}录多|入多了|多录了/.test(question) &&
       !/破损|损坏|过期|丢失|被盗/.test(question) && /报损/.test(claims))
@@ -95,13 +102,13 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
   if (/导入|发货单|码上放心/.test(question) && /(?:说明|肯定是|一定是|就是|证明).{0,12}(?:供应商|上游).{0,50}(?:没有|没传|未上传|只把|只上传)/.test(plain))
     return '仅凭缺少导入行不能断定供应商漏传，先核对导入前后明细和未匹配状态';
   if (/重复流向|码上放心|追[溯朔索]码/.test(question + plain) &&
-      /删除|删掉|删单|清空记录/.test(plain.replace(/(?:不要|先别|请勿|无需|不能|不可|禁止|避免|不用)[^，,。！？]{0,30}/g,'')) &&
+      /删除|删掉|删单|清空记录/.test(affirmative) &&
       /流向|报错|失败|重复上传|重建|重新导入|重新建单/.test(question+plain))
     return '追溯异常不能据此删除原单或重新导入';
   // 只有 R14 的完整固定指引能引用负责人确认的重建步骤。自由生成的建议仍走清零和删除校验。
   const confirmedRebuild = rules.includes('拆零字段锁定') && answer === rebuildPack;
-  if (!confirmedRebuild && /拆零|最小包装/.test(question + plain) &&
-      /删除(?:旧|原|药品)*档案|删掉(?:旧|原|药品)*档案/.test(claims))
+  if (!confirmedRebuild && /拆零|包装|规格|药品|库存|入库/.test(question + plain) &&
+      /删(?:除|掉)?[^，,。！？]{0,12}档案|档案[^，,。！？]{0,8}删(?:除|掉)/.test(affirmative))
     return '拆零档案重建需先核对锁定原因与修改意图';
   if (!confirmedRebuild && /盘点|库存/.test(plain) && /(?:库存|数量|实盘数).{0,8}(?:调|改|填|置|设|清)(?:整|写|为|成|到|至){0,3}(?:0(?![.\d])|零)/.test(plain.replace(/(?:不要|先别|不能|请勿|避免)[^，,。！？]{0,30}/g,'')) &&
       !/清零|清空|(?:库存|实际|实物|数量|剩余)[^\d，。]{0,6}(?:0(?![.\d])|零)|一盒都没有/.test(question))
@@ -222,12 +229,8 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       !/未欠费|没有欠费|没欠费|已还款/.test(question) &&
       /(?:先|直接|点击|办理).{0,10}(?:还款|退费|退药|重收|重新收费)/.test(instructions))
     return '欠费单补采不能直接执行还款或退费重收';
-  const paidPriceAdjustQuery =
-    /(?:已经|已)(?:经)?(?:收完费|收费|结账|结算)|收完费了/.test(question) &&
-    /改|修改|调价|改价|议价|金额|少收|多收/.test(question) &&
-    !/未发药|没发药|没出库|未出库/.test(question);
   if (
-    paidPriceAdjustQuery &&
+    paidPriceAdjustment(question) &&
     /(?:整单议价|点击.{0,6}收费.{0,10}议价|点.{0,6}收费.{0,10}修改)/.test(plain) &&
     !/(?:先.{0,12}退费|退费.{0,20}重新收费|先退费|退费后)/.test(plain)
   ) {

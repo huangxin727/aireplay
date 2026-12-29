@@ -59,12 +59,18 @@ export interface RuntimeFeatureFlags {
   enableIncidentNotice: boolean;
   enableFrustrationAutoHandoff: boolean;
   enableVideoSceneExtract: boolean;
+  visionDynamicChecklist: boolean;
+  videoSceneScanEnabled: boolean;
+  taskProgressLlmFallback: boolean;
 }
 
 export const DEFAULT_RUNTIME_FEATURE_FLAGS: RuntimeFeatureFlags = {
   enableIncidentNotice: true,
   enableFrustrationAutoHandoff: false,
   enableVideoSceneExtract: true,
+  visionDynamicChecklist: true,
+  videoSceneScanEnabled: true,
+  taskProgressLlmFallback: false,
 };
 
 export interface IncidentUpsertInput {
@@ -349,6 +355,16 @@ export class RpaRuntimeController {
       if (!fsSync.existsSync(resolved)) return;
       const parsed = JSON.parse(fsSync.readFileSync(resolved, 'utf8')) as Record<string, unknown>;
       if (!parsed || typeof parsed !== 'object') return;
+      const videoSceneScan =
+        parsed.videoSceneScanEnabled !== undefined
+          ? this.parseBooleanFlag(
+              parsed.videoSceneScanEnabled,
+              DEFAULT_RUNTIME_FEATURE_FLAGS.videoSceneScanEnabled,
+            )
+          : this.parseBooleanFlag(
+              parsed.enableVideoSceneExtract,
+              DEFAULT_RUNTIME_FEATURE_FLAGS.enableVideoSceneExtract,
+            );
       this.featureFlags = {
         enableIncidentNotice: this.parseBooleanFlag(
           parsed.enableIncidentNotice,
@@ -358,9 +374,15 @@ export class RpaRuntimeController {
           parsed.enableFrustrationAutoHandoff,
           DEFAULT_RUNTIME_FEATURE_FLAGS.enableFrustrationAutoHandoff,
         ),
-        enableVideoSceneExtract: this.parseBooleanFlag(
-          parsed.enableVideoSceneExtract,
-          DEFAULT_RUNTIME_FEATURE_FLAGS.enableVideoSceneExtract,
+        enableVideoSceneExtract: videoSceneScan,
+        visionDynamicChecklist: this.parseBooleanFlag(
+          parsed.visionDynamicChecklist,
+          DEFAULT_RUNTIME_FEATURE_FLAGS.visionDynamicChecklist,
+        ),
+        videoSceneScanEnabled: videoSceneScan,
+        taskProgressLlmFallback: this.parseBooleanFlag(
+          parsed.taskProgressLlmFallback,
+          DEFAULT_RUNTIME_FEATURE_FLAGS.taskProgressLlmFallback,
         ),
       };
       if (Array.isArray(parsed.activeIncidents)) {
@@ -401,6 +423,9 @@ export class RpaRuntimeController {
         enableIncidentNotice: this.featureFlags.enableIncidentNotice,
         enableFrustrationAutoHandoff: this.featureFlags.enableFrustrationAutoHandoff,
         enableVideoSceneExtract: this.featureFlags.enableVideoSceneExtract,
+        visionDynamicChecklist: this.featureFlags.visionDynamicChecklist,
+        videoSceneScanEnabled: this.featureFlags.videoSceneScanEnabled,
+        taskProgressLlmFallback: this.featureFlags.taskProgressLlmFallback,
       };
       fsSync.mkdirSync(path.dirname(resolved), { recursive: true });
       const content = JSON.stringify(merged, null, 2);
@@ -436,10 +461,31 @@ export class RpaRuntimeController {
       }
       next.enableFrustrationAutoHandoff = val;
     }
-    if (patch.enableVideoSceneExtract !== undefined) {
-      const val = Boolean(patch.enableVideoSceneExtract);
-      if (val !== next.enableVideoSceneExtract) changed.push(`录屏场景抽帧=${val ? '开' : '关'}`);
+    if (patch.videoSceneScanEnabled !== undefined || patch.enableVideoSceneExtract !== undefined) {
+      const val = Boolean(
+        patch.videoSceneScanEnabled !== undefined
+          ? patch.videoSceneScanEnabled
+          : patch.enableVideoSceneExtract,
+      );
+      if (val !== next.videoSceneScanEnabled || val !== next.enableVideoSceneExtract) {
+        changed.push(`录屏场景抽帧=${val ? '开' : '关'}`);
+      }
+      next.videoSceneScanEnabled = val;
       next.enableVideoSceneExtract = val;
+    }
+    if (patch.visionDynamicChecklist !== undefined) {
+      const val = Boolean(patch.visionDynamicChecklist);
+      if (val !== next.visionDynamicChecklist) {
+        changed.push(`视觉动态清单=${val ? '开' : '关'}`);
+      }
+      next.visionDynamicChecklist = val;
+    }
+    if (patch.taskProgressLlmFallback !== undefined) {
+      const val = Boolean(patch.taskProgressLlmFallback);
+      if (val !== next.taskProgressLlmFallback) {
+        changed.push(`进度轻量模型补抽=${val ? '开' : '关'}`);
+      }
+      next.taskProgressLlmFallback = val;
     }
     this.featureFlags = next;
     const persisted = this.persistRuntimeFeatureConfigSync();
@@ -2460,6 +2506,9 @@ export class RpaRuntimeController {
           enableIncidentNotice: this.featureFlags.enableIncidentNotice,
           enableFrustrationAutoHandoff: this.featureFlags.enableFrustrationAutoHandoff,
           enableVideoSceneExtract: this.featureFlags.enableVideoSceneExtract,
+          visionDynamicChecklist: this.featureFlags.visionDynamicChecklist,
+          videoSceneScanEnabled: this.featureFlags.videoSceneScanEnabled,
+          taskProgressLlmFallback: this.featureFlags.taskProgressLlmFallback,
         };
         await fs.mkdir(path.dirname(cfgPath), { recursive: true });
         await fs.writeFile(cfgPath, JSON.stringify(merged, null, 2), 'utf8');

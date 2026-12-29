@@ -1,6 +1,7 @@
-import { identifierRule, rebuildPack } from '../domain/confirmedRules.js';
+import { identifierTerms, mentions, pendingTraceAction } from '../domain/supportPolicy.js';
+import { deliveryRules, identifierRule, rebuildPack } from '../domain/confirmedRules.js';
 import { identifierField, uploadCounts } from './screenEvidence.js';
-import { canCollectAtPharmacy, notIssued, pendingStock, pharmacyCollection, saleUpload, stockOnly, uploadSetting } from '../domain/confirmedRules.js';
+import { notIssued, pharmacyCollection, saleUpload, stockOnly, uploadSetting } from '../domain/confirmedRules.js';
 import type { SessionDiagnosisState } from '../store/memoryStore.js';
 import type { StockChapter } from './stockEvidence.js';
 import type { VisionAnalysis } from './vision.js';
@@ -222,7 +223,7 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
   const syncing = last?.startsWith('平台上传');
   // 在档案里识别药品和销售时逐盒采集是两个任务，不能从档案记录推断本单已采。
   if (!mobile && !err && !/入库失败|漏扫|补采|未发药|退药|退费|拆零|已售|已发药|上传|代扫|未收费/.test(q)) {
-    if ((image ? identifierField(image) : /标识码|前[七7]位/.test(t) || last === '档案标识解释') &&
+    if ((image ? identifierField(image) : mentions(t, identifierTerms) || last === '档案标识解释') &&
         /每一?个|每一?盒|逐盒|都要扫|挨个|新增|几个|每次/.test(t) && /扫|采集|录|添加|维护|填/.test(t))
       return step('档案标识说明',
         (image ? '图里是药品档案，不用逐盒录。' : '档案里不用逐盒录。') + identifierRule, '档案标识', '收费前采集');
@@ -246,10 +247,9 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
     return step('药房已采核对', '在【药房】打开这张待发单，核对这款药的已采数量。实际要发的药盒都已采齐，就不用重复扫。', '发药方式');
   if (!err && !state?.trace?.refunded && !state?.trace?.returned &&
       (collecting || paidFollow || (/已采[:：]?0|未采集/.test(screen) && /药房|收费单/.test(screen))) &&
-      !/上传|绑定|怎么退费/.test(q) &&
-      canCollectAtPharmacy(facts, paidFollow)) {
-    if (stockOnly(t)) return step('待发药库存扣减', pendingStock, '库存变动');
-    return step('药房发药采码', pharmacyCollection, '发药方式');
+      !mentions(q, ['上传','绑定','怎么退费'])) {
+    const action = pendingTraceAction(t, facts, paidFollow);
+    if (action) return step(action.intent === 'stock' ? '待发药库存扣减' : '药房发药采码', action.text, action.chapter);
   }
   if (last === '药房发药采码' && !err && !image && /^(?:那|还)?(?:在哪(?:里)?扫|哪里扫|怎么扫|怎么采集|下一步|需要退费吗|要退费吗)[?？。]*$/.test(t))
     return step('药房发药采码位置', (/退费/.test(t) ? '不用退费。' : '') +
@@ -272,6 +272,16 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
       !/未采集|没采集|未绑定|已采集[:：]?0|未发药|已核对|已开启|已绑定|失败|报错/.test(q) &&
       /没(?:有)?上传|未上传|没同步|查不到/.test(t))
     return traceStep('平台上传明细', '到【管理】→【诊所设置】→【码上放心设置】看“销售发药”是否勾选。绑定后默认开启，关闭后不会自动上传。已开启就到【码上放心】按收费日期查看上传记录，不要重复发药。');
+  // R08 仅提供核对入口。已销售、出库率及默认开关都不能证明某笔数据已上传。
+  if (!err && !image && salesSetting && !mentions(t,['失败','报错','漏扫','补采','退药','退费','未绑定','拆零'])) {
+    if (last==='平台上传销售核对' && mentions(t,['明天','今天','之前','历史','补传']) && mentions(t,['传','同步']))
+      return traceStep('平台上传旧单','不能保证之前的单据会一起上传。请在【码上放心】按原收费日期查看上传记录，已上传的不用重复提交。');
+    if (t.includes('出库率') && t.includes('码上放心'))
+      return traceStep('平台上传销售核对', saleUpload + '先在【码上放心】按收费日期查上传记录，销售出库看“商品销售”。');
+    if (mentions(t,['已销售','以销售']) && t.includes('追溯码') && mentions(t,['提示','显示','怎么会','怎么回事','为什么']) &&
+        !mentions(t,['进货','在库','合计','数量','批次','修改','改码','删','重复','重新','漏采','补扫','录错']))
+      return traceStep('平台上传销售核对','先别重复出库。“已销售”不能单独证明上传成功。在【码上放心】按原收费日期查上传记录，核对“商品销售”对应的这笔记录。');
+  }
   if (trace && /供应商/.test(q) && /名称|名字/.test(q) && /错误|不一致|不符|不匹配/.test(q))
     return step(
       '平台上传供应商',
@@ -293,6 +303,14 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
       '平台历史入库',
       '旧单先在云诊查同一张采购单，已有入库记录别再录一遍。确实漏录时按实际入库日期处理，保留对应的随货单。',
     );
+  // R19：查询没有入库/未入库的单据时，先核对【库存信息】→【变动记录】避免重复入库，已全部入库再改【已手动入库】。
+  if (!mobile && !err &&
+      mentions(t,['哪里','在哪','哪儿','查找','怎么看','如何查']) &&
+      mentions(t,['未入库','没有入库','没入库','待入库','还没入库']) &&
+      mentions(t,['单据','发货单']) &&
+      !mentions(t,['已入库','已经入库','已手动入库','药师帮','查不到','找不到','草稿','未提交','未到货','一部分','部分入库'])) {
+    return step('未入库单据核对', deliveryRules.check, '库存变动');
+  }
   if (last === '平台发货单导入' && /拍单|只能|还能.*导入/.test(t))
     return step(
       '平台发货单选项',

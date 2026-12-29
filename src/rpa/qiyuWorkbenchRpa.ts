@@ -354,6 +354,7 @@ export class QiyuWorkbenchRpa {
       sources?: string[];
       pendingTopics?: PendingTopic[];
       askedSlot?: string;
+      progressPatch?: import('../ai/taskProgress.js').TaskProgressPatch;
       collectHandoffId?: string;
       speaker?: string;
     }
@@ -1997,7 +1998,7 @@ export class QiyuWorkbenchRpa {
       const [voice, images, clip] = await Promise.all([
         audioUrls.length ? this.transcribeTurnVoiceUrls(target,audioUrls,sessionId,turnBubbles,valid) : [],
         needsVision && visionImages.length ? this.fetchImagesAsDataUrls(target,visionImages) : [],
-        useVideo && videoUrl ? this.analyzeClip(target,videoUrl,needsVision?2-visionImages.length:0,valid) : undefined,
+        useVideo && videoUrl ? this.analyzeClip(target,videoUrl,needsVision?Math.max(0,3-visionImages.length):0,valid) : undefined,
       ]);
       if (!valid()) return {action:'silent',reason:'媒体处理期间会话状态发生变化'};
       let text = cleanText;
@@ -2038,6 +2039,8 @@ export class QiyuWorkbenchRpa {
         ? {
             enableIncidentNotice: runtimeFlags.enableIncidentNotice,
             enableFrustrationAutoHandoff: runtimeFlags.enableFrustrationAutoHandoff,
+            visionDynamicChecklist: runtimeFlags.visionDynamicChecklist,
+            taskProgressLlmFallback: runtimeFlags.taskProgressLlmFallback,
           }
         : undefined;
       const result=await this.deps.orchestrator.decide({
@@ -2315,6 +2318,7 @@ export class QiyuWorkbenchRpa {
           workflowIds: decision.workflowIds,
           sources:decision.hits.map(h=>h.item.source),
           askedSlot: decision.askedSlot,
+          progressPatch: decision.progressPatch,
           pendingTopics: decision.pendingTopics,
           collectHandoffId: decision.collectHandoffId,
           speaker: latestSpeaker,
@@ -2340,6 +2344,7 @@ export class QiyuWorkbenchRpa {
         workflowIds: decision.workflowIds,
         clarification: decision.source === 'clarify',
         askedSlot: decision.askedSlot,
+        progressPatch: decision.progressPatch,
         pendingTopics: decision.pendingTopics,
         collectHandoffId: decision.collectHandoffId,
         speaker: latestSpeaker,
@@ -4033,6 +4038,7 @@ export class QiyuWorkbenchRpa {
           workflowIds: draft.text===finalText ? meta.workflowIds : undefined,
           clarification: draft.source === 'clarify',
           askedSlot: draft.text===finalText ? meta.askedSlot : undefined,
+          progressPatch: draft.text===finalText ? meta.progressPatch : undefined,
           pendingTopics: meta.pendingTopics,
           collectHandoffId: meta.collectHandoffId,
           speaker: meta.speaker,
@@ -4777,8 +4783,12 @@ export class QiyuWorkbenchRpa {
     try {
       const bytes=await readVideo(frame,url);
       if (!bytes || !valid()) return;
-      const enableSceneExtract = this.deps.runtime.getFeatureFlags?.().enableVideoSceneExtract ?? true;
-      const clip=await this.video.extract(bytes,count,!!this.deps.config.asr?.enabled,valid,{ enableSceneExtract });
+      const flags = this.deps.runtime.getFeatureFlags?.();
+      const videoSceneScanEnabled = flags?.videoSceneScanEnabled ?? flags?.enableVideoSceneExtract ?? true;
+      const clip=await this.video.extract(bytes,count,!!this.deps.config.asr?.enabled,valid,{
+        videoSceneScanEnabled,
+        enableSceneExtract: videoSceneScanEnabled,
+      });
       const speech=clip.audio && valid() ? await this.transcribeAudio({
         audioBuffer:clip.audio,mimeType:'audio/wav',config:this.deps.config.asr,
       }).catch(()=>null) : null;

@@ -1,20 +1,23 @@
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {mkdtemp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
 export const VIDEO_MAX_BYTES = 24 * 1024 * 1024;
 export const DEFAULT_SCENE_THRESHOLD = 0.18;
+export const DEFAULT_SCENE_SCAN_THRESHOLD = 0.15;
 export const MAX_KEYFRAMES = 3;
 export const DEFAULT_DEDUP_SIZE_DIFF_RATIO = 0.03;
 
 export type VideoEvidence = {frames: string[]; audio?: Buffer; partial?: boolean};
 
 export interface VideoExtractOptions {
-  /** 是否启用基于 ffmpeg 场景变化滤镜的智能关键帧提取，默认 true */
+  /** 是否启用 1fps 低清场景变化扫描抽帧（2C2G 安全预算），默认 true */
+  videoSceneScanEnabled?: boolean;
+  /** 兼容别名（与 videoSceneScanEnabled 等价，两者均未传时默认 true） */
   enableSceneExtract?: boolean;
-  /** 场景变化阈值，范围 [0.05, 0.9]，默认 0.18 */
+  /** Pass 1 场景变化阈值，范围 [0.05, 0.9]，默认 0.15 */
   sceneThreshold?: number;
 }
 
@@ -53,7 +56,6 @@ export function computeFrameSignature(frame: Buffer | string): FrameSignature {
   const sampleCount = Math.min(64, buf.length);
   const samples = new Uint8Array(sampleCount);
   if (sampleCount > 0) {
-    // 跳过极短头部元数据差异时优先覆盖全帧主体区域
     const start = buf.length > 128 ? Math.floor(buf.length * 0.08) : 0;
     const end = buf.length > 128 ? Math.floor(buf.length * 0.96) : buf.length;
     const span = Math.max(1, end - start);
@@ -100,9 +102,8 @@ export function areFramesSimilar(
 }
 
 /**
- * 相邻重复帧去重纯函数：
- * 保留首帧，过滤与前一保留帧内容哈希一致或（尺寸差异极小且采样高度相似）的冗余帧，
- * 避免录屏静止画面重复消耗视觉 Token。
+ * 相邻重复帧去重纯函数（向后兼容导出）：
+ * 保留首帧，过滤与前一保留帧内容哈希一致或（尺寸差异极小且采样高度相似）的冗余帧。
  */
 export function deduplicateAdjacentFrames<T extends Buffer | string>(
   frames: readonly T[],
@@ -125,7 +126,27 @@ export function deduplicateAdjacentFrames<T extends Buffer | string>(
   return kept;
 }
 
-/** 构造 ffmpeg 场景变化抽帧滤镜字符串（含缩放上限，限制分辨率与内存占用）。 */
+/**
+ * 近似静态帧去重（P2-2 专精实现）：
+ * JPEG 大小差 < 2% 且中段 64 字节采样一致则视为重复静止画面，避免浪费视觉模型 Token。
+ */
+export function isNearDuplicateJpeg(existing: readonly Buffer[], candidate: Buffer): boolean {
+  for (const prev of existing) {
+    if (prev.length === 0 && candidate.length === 0) return true;
+    const ratio = Math.abs(prev.length - candidate.length) / Math.max(prev.length, candidate.length, 1);
+    if (ratio < 0.02) {
+      const sampleLen = Math.min(64, prev.length, candidate.length);
+      const offA = Math.min(Math.max(0, prev.length - sampleLen), Math.floor(prev.length * 0.45));
+      const offB = Math.min(Math.max(0, candidate.length - sampleLen), Math.floor(candidate.length * 0.45));
+      const midA = prev.subarray(offA, offA + sampleLen);
+      const midB = candidate.subarray(offB, offB + sampleLen);
+      if (midA.equals(midB)) return true;
+    }
+  }
+  return false;
+}
+
+/** 构造 ffmpeg 场景变化抽帧滤镜字符串（向后兼容导出，默认阈值 0.18，含安全钳位）。 */
 export function buildSceneExtractFilter(threshold = DEFAULT_SCENE_THRESHOLD): string {
   const safeThreshold = Number.isFinite(threshold)
     ? Math.max(0.05, Math.min(0.9, threshold))
@@ -133,43 +154,97 @@ export function buildSceneExtractFilter(threshold = DEFAULT_SCENE_THRESHOLD): st
   return `select='gt(scene,${safeThreshold})',scale='min(1440,iw)':'min(1440,ih)':force_original_aspect_ratio=decrease`;
 }
 
-function selectRepresentativeKeyFrames(
-  firstFrame: Buffer | undefined,
-  sceneFrames: readonly Buffer[],
-  tailFrame: Buffer | undefined,
-  maxFrames: number,
-): Buffer[] {
-  const target = Math.min(MAX_KEYFRAMES, Math.max(0, maxFrames));
-  if (target === 0) return [];
+/** 构造 Pass 1 低清 1fps 场景变化扫描滤镜（严守 2C2G 单核内存与耗时预算）。 */
+export function buildSceneScanFilter(threshold = DEFAULT_SCENE_SCAN_THRESHOLD): string {
+  const safeThreshold = Number.isFinite(threshold)
+    ? Math.max(0.05, Math.min(0.9, threshold))
+    : DEFAULT_SCENE_SCAN_THRESHOLD;
+  return `fps=1,scale=320:-2,select='gt(scene,${safeThreshold})',showinfo`;
+}
 
-  // 过滤与首帧/尾帧高度重复的场景帧，优先保留信息量（压缩后字节数）最高的瞬态变化帧
-  const uniqueSceneFrames = deduplicateAdjacentFrames(sceneFrames).filter((buf) => {
-    if (firstFrame && areFramesSimilar(firstFrame, buf)) return false;
-    if (tailFrame && areFramesSimilar(buf, tailFrame)) return false;
-    return true;
-  });
-
-  const bestSceneFrame =
-    uniqueSceneFrames.length > 0
-      ? uniqueSceneFrames.reduce((best, cur) => (cur.length > best.length ? cur : best))
-      : undefined;
-
-  const ordered: Buffer[] = [];
-  if (firstFrame) ordered.push(firstFrame);
-  if (bestSceneFrame) ordered.push(bestSceneFrame);
-  if (tailFrame) ordered.push(tailFrame);
-
-  // 如果首/尾缺失但有多个场景帧，按时间顺序补充
-  if (ordered.length < target && uniqueSceneFrames.length > 1) {
-    for (const candidate of uniqueSceneFrames) {
-      if (ordered.length >= target) break;
-      if (!ordered.some((existing) => areFramesSimilar(existing, candidate))) {
-        ordered.push(candidate);
+/** 从 ffmpeg showinfo stderr 日志解析有效场景突变时间戳（>= 0.3s、<= seconds - 0.3s、相邻间隔 >= 1.2s）。 */
+export function parseSceneTimestampsFromLog(log: string, seconds: number): number[] {
+  const times: number[] = [];
+  const upperBound = Math.max(0.5, seconds - 0.3);
+  const re = /pts_time:([\d.]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(log)) !== null) {
+    const t = Number(match[1]);
+    if (Number.isFinite(t) && t >= 0.3 && t <= upperBound) {
+      if (!times.length || t - times[times.length - 1] >= 1.2) {
+        times.push(t);
       }
     }
   }
+  return times;
+}
 
-  return deduplicateAdjacentFrames(ordered, {maxFrames: target});
+/** Pass 1：1fps + 320px 低清极速扫描场景变化点（2C2G 安全预算 <= 2.5s）。 */
+async function detectSceneTimestamps(
+  run: (seek: number, args: string[], probe?: boolean, timeoutMs?: number) => Promise<Buffer>,
+  seconds: number,
+  threshold = DEFAULT_SCENE_SCAN_THRESHOLD,
+): Promise<number[]> {
+  if (seconds <= 2) return [];
+  const scanSeconds = Math.min(seconds, 60);
+  // showinfo 输出在 stderr，probe=true 复用 stderr 捕获
+  const logBuf = await run(
+    0,
+    [
+      '-an', '-sn', '-dn',
+      '-t', String(scanSeconds),
+      '-vf', buildSceneScanFilter(threshold),
+      '-f', 'null', '-',
+    ],
+    true,
+    2500,
+  );
+  return parseSceneTimestampsFromLog(logBuf.toString('utf8'), seconds);
+}
+
+/**
+ * Pass 2：组合最多 3 个战略时间点（起始定位 + 场景突变峰值抓弹窗 + 结束状态）：
+ * - 无突变时回退为均匀 3 帧 [0.22, 0.62, 0.92] 或 2 帧 [0.3, 0.9]；
+ * - 有突变时优先取中后段突变峰值，并与首/尾时间点按相邻 < 0.8s 合并去重。
+ */
+export function selectKeyframeTimestamps(
+  seconds: number,
+  maxFrames: number,
+  sceneTimes: readonly number[],
+): number[] {
+  const cap = Math.max(1, Math.min(MAX_KEYFRAMES, Math.floor(maxFrames)));
+  if (seconds <= 1 || cap === 1) {
+    return [Math.max(0, Math.min(seconds * 0.85, Math.max(0, seconds - 0.2)))];
+  }
+
+  const endTime = Math.max(0, seconds - 0.35);
+  const startTime = Math.min(seconds * 0.15, Math.max(0, endTime - 1));
+
+  const mergeClose = (raw: number[]): number[] => {
+    const sorted = [...raw].sort((a, b) => a - b);
+    const deduped: number[] = [];
+    for (const t of sorted) {
+      if (!deduped.length || t - deduped[deduped.length - 1] >= 0.8) {
+        deduped.push(t);
+      }
+    }
+    return deduped.slice(-cap);
+  };
+
+  if (!sceneTimes.length) {
+    const fractions = cap >= 3 ? [0.22, 0.62, 0.92] : [0.3, 0.9];
+    const uniform = fractions.map((f) => Math.min(f * seconds, Math.max(0, seconds - 0.2)));
+    return mergeClose(uniform);
+  }
+
+  // 有突变时：优先取靠近中后段的突变帧（通常为点击后的报错弹窗/新页面）
+  const middleCandidates = sceneTimes.filter((t) => t > startTime + 0.8 && t < endTime - 0.6);
+  const peak = middleCandidates.length
+    ? middleCandidates[Math.floor(middleCandidates.length / 2)]
+    : sceneTimes[sceneTimes.length - 1];
+
+  const picked = cap >= 3 ? [startTime, peak, endTime] : [peak, endTime];
+  return mergeClose(picked);
 }
 
 function toDataUri(jpeg: Buffer): string {
@@ -188,12 +263,14 @@ export class VideoExtractor {
     options?: VideoExtractOptions | boolean,
   ): Promise<VideoEvidence> {
     if (!bytes.length || bytes.length > VIDEO_MAX_BYTES || (!sound && !frames)) return {frames:[]};
-    const enableSceneExtract =
-      typeof options === 'boolean' ? options : (options?.enableSceneExtract ?? true);
+    const sceneScanEnabled =
+      typeof options === 'boolean'
+        ? options
+        : (options?.videoSceneScanEnabled ?? options?.enableSceneExtract ?? true);
     const sceneThreshold =
       typeof options === 'object' && options?.sceneThreshold !== undefined
         ? options.sceneThreshold
-        : DEFAULT_SCENE_THRESHOLD;
+        : DEFAULT_SCENE_SCAN_THRESHOLD;
 
     const task = this.tail.then(async () => {
       if (!valid()) return {frames:[]};
@@ -205,11 +282,11 @@ export class VideoExtractor {
         const run = (seek: number, args: string[], probe = false, maxStepMs = 4000) => new Promise<Buffer>((resolve)=>{
           const remaining = deadline - Date.now();
           if (remaining <= 0 || !valid()) return resolve(Buffer.alloc(0));
-          const options = ['-nostdin','-hide_banner','-loglevel',probe?'info':'error',
+          const ffmpegArgs = ['-nostdin','-hide_banner','-loglevel',probe?'info':'error',
             '-threads','1','-filter_threads','1','-max_alloc','67108864',
             '-protocol_whitelist','file,pipe','-format_whitelist','mov,matroska,webm,avi,flv,asf',
             ...(seek > 0 ? ['-ss',String(seek)] : []),'-i',file,...args];
-          execFile(process.env.FFMPEG_PATH || 'ffmpeg',options,{
+          execFile(process.env.FFMPEG_PATH || 'ffmpeg',ffmpegArgs,{
             encoding:'buffer',windowsHide:true,timeout:Math.min(maxStepMs,remaining),
             killSignal:'SIGKILL',maxBuffer:3*1024*1024,
           },(err,out,log)=>resolve(probe ? log : err ? Buffer.alloc(0) : out));
@@ -221,7 +298,7 @@ export class VideoExtractor {
           return isValidJpeg(jpeg) ? jpeg : undefined;
         };
 
-        // 只探测一次。
+        // 只探测一次基础元信息。
         const metadata = (await run(0,[],true)).toString('utf8');
         const match = metadata.match(/Duration: (\d+):(\d+):([\d.]+)/);
         const seconds = match ? +match[1]*3600 + +match[2]*60 + +match[3] : 0;
@@ -229,62 +306,39 @@ export class VideoExtractor {
         if (!/Video:/.test(metadata)) return result;
 
         const maxFrames = Math.min(MAX_KEYFRAMES, Math.max(0, Math.floor(frames)));
-        let extractedBuffers: Buffer[] = [];
+        const keptBuffers: Buffer[] = [];
 
-        if (enableSceneExtract && maxFrames >= 2 && seconds > 1) {
-          // 1. 首帧定位初始页面
-          const firstSeek = Math.min(0.2, seconds * 0.05);
-          const firstFrame = await grabFrameAt(firstSeek);
-
-          // 2. 场景变化滤镜抓瞬态弹窗/状态切换（最多输出 6 张候选帧，严控内存与耗时）
-          const scenePattern = join(dir, 'scene-%02d.jpg');
-          await run(0, [
-            '-an','-sn','-dn','-t','60',
-            '-vf',buildSceneExtractFilter(sceneThreshold),
-            '-vsync','vfr','-frames:v','6',
-            '-threads','1','-q:v','3','-c:v','mjpeg',
-            scenePattern,
-          ], false, 4500);
-
-          const sceneFiles = (await readdir(dir))
-            .filter((name) => /^scene-\d+\.jpg$/i.test(name))
-            .sort();
-          const sceneBuffers: Buffer[] = [];
-          for (const name of sceneFiles) {
-            try {
-              const buf = await readFile(join(dir, name));
-              if (isValidJpeg(buf)) sceneBuffers.push(buf);
-            } catch {
-              // 忽略单张坏帧，继续处理其余候选帧
+        if (maxFrames > 0) {
+          if (sceneScanEnabled) {
+            // Pass 1：1fps + 320px 低清极速扫描场景突变点（<= 2.5s）
+            const sceneTimes =
+              maxFrames >= 2 && seconds > 2
+                ? await detectSceneTimestamps(run, seconds, sceneThreshold)
+                : [];
+            // Pass 2：按最多 3 个战略时间点精准 -ss 抓帧并做近似静止帧去重
+            const timestamps = selectKeyframeTimestamps(seconds, maxFrames, sceneTimes);
+            for (const ts of timestamps) {
+              const jpeg = await grabFrameAt(ts);
+              if (jpeg && !isNearDuplicateJpeg(keptBuffers, jpeg)) {
+                keptBuffers.push(jpeg);
+              }
             }
           }
 
-          // 3. 尾帧看最终结果状态
-          const tailSeek = Math.min(seconds * 0.95, Math.max(0, seconds - 0.2));
-          const tailFrame = await grabFrameAt(tailSeek);
-
-          // 4. 若场景变化滤镜未产出候选帧且需要 3 帧，则补抽时间均匀中点帧作为兜底
-          if (!sceneBuffers.length && maxFrames >= 3 && deadline - Date.now() > 800) {
-            const midFrame = await grabFrameAt(seconds * 0.5);
-            if (midFrame) sceneBuffers.push(midFrame);
+          // 关闭场景抽帧开关、或两阶段抽帧无有效结果时，立即安全退回原固定 [0.3, 0.9] 抽帧逻辑
+          if (!keptBuffers.length) {
+            const offsets = seconds <= 1 ? [0] : frames >= 2 ? [0.3, 0.9] : [0.85];
+            for (const fraction of offsets.slice(-Math.min(2, frames))) {
+              if (!frames) break;
+              const jpeg = await grabFrameAt(Math.min(fraction * seconds, Math.max(0, seconds - 0.2)));
+              if (jpeg && !isNearDuplicateJpeg(keptBuffers, jpeg)) {
+                keptBuffers.push(jpeg);
+              }
+            }
           }
-
-          extractedBuffers = selectRepresentativeKeyFrames(firstFrame, sceneBuffers, tailFrame, maxFrames);
         }
 
-        // 关闭场景抽帧、短视频/单帧请求、或场景抽帧无结果时，安全降级回原固定时间点抽帧逻辑
-        if (!extractedBuffers.length && maxFrames > 0) {
-          const offsets = seconds <= 1 ? [0] : frames >= 2 ? [0.3, 0.9] : [0.85];
-          const fallbackBuffers: Buffer[] = [];
-          for (const fraction of offsets.slice(-Math.min(2, frames))) {
-            if (!frames) break;
-            const jpeg = await grabFrameAt(Math.min(fraction * seconds, Math.max(0, seconds - 0.2)));
-            if (jpeg) fallbackBuffers.push(jpeg);
-          }
-          extractedBuffers = deduplicateAdjacentFrames(fallbackBuffers, {maxFrames});
-        }
-
-        for (const buf of extractedBuffers) {
+        for (const buf of keptBuffers) {
           const frame = toDataUri(buf);
           if (!result.frames.includes(frame)) result.frames.push(frame);
         }

@@ -1,3 +1,4 @@
+import { mentions } from '../domain/supportPolicy.js';
 import { deliveryRules, labTemplate, labTruncated, packCorrection } from '../domain/confirmedRules.js';
 import type { StockChapter } from './stockEvidence.js';
 import type { SessionDiagnosisState, VisualEvidence } from '../store/memoryStore.js';
@@ -212,6 +213,10 @@ export function diagnosticFollowUp({
   const seen = (slot: string) => state?.askedSlots?.includes(slot);
   const ask = (slot: string, question: string): FollowUp | undefined =>
     seen(slot) || state?.lastReply === question ? undefined : { slot, question };
+  // R01 列表页不代表正在修改采购单。未说明是哪项填错时，只定位字段，不猜入库方式。
+  if (!v && state?.visualTrail?.at(-1)?.page==='库存信息' && t.includes('入库信息') &&
+      mentions(t,['错','修改','不对']) && !mentions(t,['价格','进价','单价','批号','批次','数量','单位','规格','效期','日期','供应商','追溯码','药名','厂家','金额','审核','报错']))
+    return ask('receiptField','入库时填错的是哪一项？比如数量、单位、进价或有效期。');
   // 转写可能把产品名听错，不能仅凭“上传未完成”就带客户去重新上传或改开关。
   if (!v && !prev && t.startsWith('[客户语音转文字]')) {
     if (/进仓|退仓/.test(t) && /模板/.test(t) && !/处方|病历|打印|收费/.test(t))
@@ -280,6 +285,13 @@ export function diagnosticFollowUp({
   if (seen('inventoryRange') && v && !t && !error && /表格|工作表|excel|包装数量/i.test(observations+' '+v.summary))
     return ask('inventorySheet',
       '收到表格了。先看报错行对应的药品，不用再发整张表。实际数量填对了也可能不在选定范围内，这个药所属的分类在盘点范围内吗？');
+  // R11/R14 只拍到库存列表中的规格，不能证明旧档有拆零记录、需要重建。
+  if (!fallback && seen('receiptField') && !t && !error && v?.page==='库存信息' &&
+      mentions([v.focus,v.summary,v.formAnomaly].join(' '),['包装','规格','单位']) &&
+      !mentions(observations,['退货','已审核','已出库','已销售','拆零记录'])) {
+    return {guide:{id:'采购单位纠正',chapters:['拆零入库'],
+      text:'图里是【库存信息】。如果是这笔采购的入库单位填错了，到【库存】→【采购入库】打开原单，点【修改】改入库单位。先别删药品档案。'}};
+  }
   // R11 单位录错不是漏扫。只用当前单据标题和客户说明区分业务，不能从“已下单”猜销售。
   const unitsChanged = t.match(/([支片粒袋瓶盒箱包]).{0,7}?(?:下成|开成|选成|按成|录成|错成|填成|写成).{0,5}?([支片粒袋瓶盒箱包])/);
   const mismatch = unitsChanged && unitsChanged[1] !== unitsChanged[2] &&

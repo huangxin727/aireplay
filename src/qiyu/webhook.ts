@@ -200,6 +200,7 @@ export function registerQiyuWebhook(app: FastifyInstance, deps: WebhookDeps): Se
         speaker,
         workflowIds: decision.workflowIds,
         askedSlot: decision.askedSlot,
+        progressPatch: decision.progressPatch,
         clarification:decision.source==='clarify',
         pendingTopics:decision.pendingTopics,
         collectHandoffId:decision.collectHandoffId,

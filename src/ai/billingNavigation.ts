@@ -1,4 +1,4 @@
-import { heldOrderRules } from '../domain/confirmedRules.js';
+import { heldAction, mentions } from '../domain/supportPolicy.js';
 import { noRefundForStock, type BillingChapter } from './billingSupport.js';
 import type { SessionDiagnosisState } from '../store/memoryStore.js';
 import type { VisionAnalysis } from './vision.js';
@@ -97,47 +97,48 @@ function dispense(t: string, last: string, v: VisionAnalysis | undefined, previo
 }
 
 function held(t: string, last: string, v?: VisionAnalysis) {
-  const follow = /^挂单(?:修改|加药|说明|继续收费|处方|零售|项目)/.test(last);
-  const heldOrder = /挂单/.test(t) || /已挂单|挂单中/.test(v?.state ?? '');
+  const follow = ['修改','加药','说明','继续收费','处方','零售','项目'].some(action => last.startsWith('挂单' + action));
+  const heldOrder = t.includes('挂单') || mentions(v?.state ?? '', ['已挂单','挂单中']);
   if (!follow && !heldOrder) return;
   if (/部分收费|已收费|已经收款|退费|退药|还款失败|欠费改价|已执行|核销|处方作废|收费成功|改价|修改价格|改金额|修改金额|议价|实收/.test(t + (v?.state ?? ''))) return;
   if (!heldOrder && /欠费|还款/.test(t) && !/区别|一样/.test(t)) return;
 
   // 本轮明确说明优先。同一挂单的短答继承来源，裁剪图只有底部按钮时不能认定是零售。
   const retail = /零售|不开处方|没(?:有)?开处方/.test(t) && !/不是零售|非零售/.test(t);
-  const prescription = /处方|问诊|医生开/.test(t);
+  const prescription = mentions(t, ['处方','问诊','医生开']);
   const screen = [v?.pageTitle, v?.state].join(' ');
   const kind = retail ? '零售' : prescription ? '处方' :
-    /处方|问诊收费/.test(screen) ? '处方' :
-    /零售/.test(screen) || (v?.page === '零售收费' && !/局部|底部|截取|未显示完整/.test(v.summary)) ? '零售' :
+    mentions(screen, ['处方','问诊收费']) ? '处方' :
+    screen.includes('零售') || (v?.page === '零售收费' && !/局部|底部|截取|未显示完整/.test(v.summary)) ? '零售' :
     last.startsWith('挂单处方') ? '处方' : last.startsWith('挂单零售') ? '零售' : '';
   const id = '挂单' + kind;
+  const source = kind || 'unknown';
   if (follow && /区别|一样|太麻烦|改进/.test(t))
     return guide(id + '说明',
       '挂单是暂时没收款，欠费单已经记了欠款。' +
-        (kind === '零售' ? '零售挂单直接加药就行。' : kind === '处方' ? '加药只要回【问诊】改原处方，不用重写。' : heldOrderRules.unknown),
+        (kind === '零售' ? '零售挂单直接加药就行。' : kind === '处方' ? '加药只要回【问诊】改原处方，不用重写。' : heldAction('unknown', 'drug')),
       'hold', 'debt', 'prescription');
   const drug = /加(?:个|点|种|一[个种项])?药|添加药|增加药|补药|添药|重(?:新)?写|重开处方/.test(t) ||
     (follow && /^那?药品?呢[?？。]*$/.test(t));
   const project = /(?:加|添|增|补).{0,5}项目|项目.*(?:加|添)|^那?项目呢/.test(t);
-  if (project && !drug) return guide(id + '项目', heldOrderRules.project, 'hold');
+  if (project && !drug) return guide(id + '项目', heldAction(source, 'project'), 'hold');
   if (follow && /改不了|不能改|没有修改|点不了|找不到/.test(t) && kind === '处方')
     return guide('挂单处方编辑受限', '挂单收费单只能加项目。要加药，在【问诊】搜索患者，打开这次接诊记录修改原处方。已执行的项目不能直接改。',
       'visit', 'prescription', 'executed');
-  const edit = /修改|改不|怎么改|能改|可以改|改处方|编辑|追加/.test(t);
+  const edit = mentions(t, ['修改','改不','怎么改','能改','可以改','改处方','编辑','追加']);
   const clarified = follow && /^(?:是|就是|我这边是)?(?:医生开的?|开了?|问诊|零售|处方)(?:的|单|处方|开单|开的单|收费|挂单|处方单)*[。!！]*$/.test(t);
   if (drug || edit || clarified) {
     if (kind === '零售')
       return guide(id + '加药', last === '挂单零售加药'
         ? '点【收费】左侧的【挂单】，打开刚才的零售单，在这张单里添加药品。'
-        : heldOrderRules.retail, 'hold');
+        : heldAction(source, 'drug'), 'hold');
     if (kind === '处方')
       return guide(id + '修改', follow && drug && !project
         ? '不用重写处方。加药请回【问诊】打开这次接诊记录，在原处方里加药并【保存】。'
-        : heldOrderRules.prescription, 'hold', 'prescription', 'visit');
-    return guide('挂单修改', heldOrderRules.unknown, 'hold', 'prescription', 'visit');
+        : heldAction(source, 'drug'), 'hold', 'prescription', 'visit');
+    return guide('挂单修改', heldAction('unknown', 'drug'), 'hold', 'prescription', 'visit');
   }
-  if (heldOrder && /提取|取出|取回|调出|继续收费/.test(t))
+  if (heldOrder && mentions(t, ['提取','取出','取回','调出','继续收费']))
     return guide(id + '继续收费', '在【收费】→【挂单】选原单，点右下角【收费】继续收款，不用找“提取挂单”。', 'hold');
 }
 

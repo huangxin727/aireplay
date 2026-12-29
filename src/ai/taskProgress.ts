@@ -1,7 +1,10 @@
-import {taskTtlMs,type SessionDiagnosisState} from '../store/memoryStore.js';
-import {blockers,briefProgress,steps,type TaskBrief,type Step,type Blocker} from '../store/taskBrief.js';
+import OpenAI from 'openai';
+import type { AppConfig } from '../config/env.js';
+import {taskTtlMs,type ChatMessage,type SessionDiagnosisState} from '../store/memoryStore.js';
+import {allTriedSteps,blockers,briefProgress,steps,type TaskBrief,type Step,type Blocker} from '../store/taskBrief.js';
 import {correctedOrder, rejectsScreenshot, switchesTask, taskSummary} from './conversation.js';
 import {hasAskedSlot,hasSlot,inferSlotsFromQuestion,planNextQuestion,type SlotKey} from './questionPlanner.js';
+import {sanitizeVisionText} from './vision.js';
 
 const patterns: [Step,RegExp][] = [
   ['重启打印机',/重启(?:过|了)?(?:这台)?打印机|打印机.{0,4}重启/],
@@ -81,13 +84,26 @@ export function observeProgress(prior:TaskBrief|undefined,state:SessionDiagnosis
   }
   if(state.orderOpened)tried.add('打开原单');
   let blocker=prior?.blocker;
+  const resolvedNow = /现在可以了|已经解决|好了[，。！!]*$/.test(text);
+  let blockerDetail = resolvedNow ? undefined : prior?.blockerDetail;
   if((state.editButton==='可见'&&(blocker==='未找到修改入口'||blocker==='修改按钮灰色'))||
      (state.preview==='可见'&&blocker==='未显示打印预览')||
-     (noError&&blocker==='有报错提示')||/现在可以了|已经解决|好了[，。！!]*$/.test(text))blocker=undefined;
+     (noError&&blocker==='有报错提示')||resolvedNow){
+    blocker=undefined;
+    if(resolvedNow) blockerDetail=undefined;
+  }
   const next=detectBlocker(text,state);
-  return {at:now,facts:state,tried:[...tried].slice(-8),noError,
+  return {
+    at:now,
+    facts:state,
+    tried:[...tried].slice(-8),
+    ...(prior?.triedFreeform?.length ? { triedFreeform: prior.triedFreeform.slice(-5) } : {}),
+    noError,
     suggested:(prior?.suggested??[]).filter(s=>!tried.has(s)),
-    blocker:next==='未解决'&&blocker?blocker:next??blocker};
+    blocker:next==='未解决'&&blocker?blocker:next??blocker,
+    ...(blockerDetail ? { blockerDetail } : {}),
+    ...(prior?.rejectedCauses?.length ? { rejectedCauses: prior.rejectedCauses.slice(-3) } : {}),
+  };
 }
 
 export function briefText(brief:TaskBrief){
@@ -229,6 +245,13 @@ export function shouldRunLlmProgressPatch(input: ShouldRunLlmProgressPatchInput)
   return true;
 }
 
+// 单一建议才允许用“照办了”等口语指代。否定、假设和追问不记作执行成功。
+export function canInterpretFeedback(userText:string,prior:TaskBrief) {
+  return !!prior.directSuggestion && prior.suggested.length===1 && userText.length<=64 &&
+    !negative.test(userText) && !requestedRepeat.test(userText) && !/[？?]|好了|解决了|成功了|还没|并没|没做/.test(userText) &&
+    shouldRunLlmProgressPatch({userText, prior, isFollowUp:true});
+}
+
 /** 构造供轻量 LLM 使用的极简 JSON 补丁抽取提示词。 */
 export function buildTaskProgressPatchPrompt(
   userText: string,
@@ -354,3 +377,338 @@ export async function extractTaskProgressPatchWithLlm(
     if (timer !== undefined) clearTimeout(timer);
   }
 }
+
+// ================= Phase 2 (P2-3)：任务进度双通道结构化抽取 =================
+
+export interface ProgressLlmEnrichPayload {
+  tried?: string[];
+  blocker?: string;
+  rejected?: string[];
+}
+
+export type ProgressLlmFn = (prompt: {
+  system: string;
+  user: string;
+}) => Promise<string>;
+
+export interface ShouldEnrichProgressInput {
+  taskProgressLlmFallback?: boolean;
+  aiMode?: string;
+  userText: string;
+  history: readonly ChatMessage[];
+  prior?: TaskBrief;
+  observed: TaskBrief;
+}
+
+export interface EnrichProgressWithLlmInput {
+  prior?: TaskBrief;
+  observed: TaskBrief;
+  userText: string;
+  history: readonly ChatMessage[];
+  taskProgressLlmFallback?: boolean;
+  aiMode?: string;
+  aiConfig?: AppConfig['ai'];
+  llm?: ProgressLlmFn;
+  /** 硬超时毫秒数（默认与上限均为 2500ms） */
+  timeoutMs?: number;
+  now?: number;
+}
+
+const MAX_ENRICH_TIMEOUT_MS = 2500;
+const ENRICH_NEGATIVE_CLAUSE_RE =
+  /没(?:有)?(?:试|去试|点|做|操作|改|关|开|重|进|看|查|换)|还没(?:试|点|做|操作|改|关|开|重|进|看|查|换)?|尚未|未曾|不敢(?:点|试|改|操作)?|如果|假如|要是|是否|是不是|能否|能不能|要不要|会不会|准备|打算|问一下|可以吗|吗$|[？?]$|怎么|如何|不想|不要|不用|别再|不建议|禁止/;
+const ENRICH_NON_ACTION_CLAUSE_RE =
+  /^(?:还是|仍然|依然|一直|现在|目前|但是|可是|不过|结果|然后|而且|就是|页面|按钮|提示|报错|弹窗|没反应|无响应|不行|没用|一样)/;
+
+function sanitizeProgressField(raw: string, maxLen: number): string {
+  const preMasked = raw
+    .replace(/((?:患者|病人|就诊人|患者姓名|病人姓名|姓名)\s*[:：=]\s*)[\u4e00-\u9fa5·]{2,6}/g, '$1[已遮盖]')
+    .replace(/((?:患者|病人|就诊人)(?:叫|名字叫|名字是))[\u4e00-\u9fa5·]{2,4}/g, '$1[已遮盖]');
+  const cleaned = sanitizeVisionText(preMasked, maxLen).replace(/^["'“”【\[「]+|["'“”】\]」]+$/g, '').trim();
+  if (cleaned.length < 2 || cleaned === '[已遮盖]') return '';
+  return cleaned;
+}
+
+function hasNegativeTriedConflict(item: string, userText: string): boolean {
+  if (ENRICH_NEGATIVE_CLAUSE_RE.test(item)) return true;
+  const parts = clauses(userText);
+  if (!parts.length) return true;
+  const affirmativeParts = parts.filter(
+    (p) => !ENRICH_NEGATIVE_CLAUSE_RE.test(p) && !ENRICH_NON_ACTION_CLAUSE_RE.test(p),
+  );
+  // 若整句所有子句均属于否定/假设/提问或纯症状陈述，绝不写入 tried
+  if (!affirmativeParts.length) return true;
+
+  // 若该短语的关键词仅出现在否定子句中、未出现在肯定动作子句中，拒绝写入 tried
+  const negParts = parts.filter((p) => ENRICH_NEGATIVE_CLAUSE_RE.test(p));
+  if (negParts.length) {
+    const tokens = item.match(/[\u4e00-\u9fa5]{2}|[a-zA-Z0-9]{2,}/g) ?? [];
+    if (tokens.length) {
+      const inNegative = tokens.some((tok) => negParts.some((p) => p.includes(tok)));
+      const inAffirmative = tokens.some((tok) => affirmativeParts.some((p) => p.includes(tok)));
+      if (inNegative && !inAffirmative) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 通道 2 按需触发门控（严格满足全部 4 项条件才触发）：
+ * 1. taskProgressLlmFallback === true 且 aiMode === 'llm'
+ * 2. 多轮排障续问（history 含 assistant 回复且未 switchesTask）
+ * 3. userText.trim().length >= 5（且非纯致谢/已解决/换单）
+ * 4. 通道 1 未新增 tried 步骤，或未提取出具体 blocker（仅 '未解决' 或 undefined）
+ */
+export function shouldEnrichProgressWithLlm(input: ShouldEnrichProgressInput): boolean {
+  if (input.taskProgressLlmFallback !== true) return false;
+  if (input.aiMode !== 'llm') return false;
+  if (!input.history.some((m) => m.role === 'assistant')) return false;
+  const text = (input.userText ?? '').trim();
+  if (text.length < 5 || text.length > 400) return false;
+  if (PURE_ACK_OR_RESOLVED_RE.test(text)) return false;
+  if (switchesTask(text) || correctedOrder(text) || rejectsScreenshot(text)) return false;
+
+  const priorTriedSet = new Set(input.prior?.tried ?? []);
+  const addedNewTried = input.observed.tried.some((s) => !priorTriedSet.has(s));
+  const hasConcreteBlocker = Boolean(
+    input.observed.blocker && input.observed.blocker !== '未解决',
+  );
+  return !addedNewTried || !hasConcreteBlocker;
+}
+
+/** 构造通道 2 轻量进度抽取 Prompt（复用上一条客服建议<=120字 + 本轮回复<=160字 + 已有 briefProgress）。 */
+export function buildEnrichProgressPrompt(input: {
+  userText: string;
+  history: readonly ChatMessage[];
+  observed: TaskBrief;
+}): { system: string; user: string } {
+  const lastAssistant = [...input.history]
+    .reverse()
+    .find((m) => m.role === 'assistant')?.content
+    ?.replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  const existingProgress = briefProgress(input.observed) || '无';
+  const currentReply = input.userText.replace(/\s+/g, ' ').trim().slice(0, 160);
+
+  const system = [
+    '你是光谱云诊客服排障进度增量抽取器。根据上一条客服建议、客户本轮反馈与已有进度，提炼客户【已经实际执行过的动作】、【具体卡点】和【已排除的原因】。',
+    '严格仅输出一个 JSON 对象，不要输出任何额外解释或 Markdown 之外的文字：',
+    '{"tried":["<=16字动宾短语"],"blocker":"<=30字具体卡点或空","rejected":["<=20字已排除原因"]}',
+    '硬性红线：',
+    '1. 否定保护：客户仅说“没试过/还没试/不敢点/如果…/会不会…”或仅提问假设时，绝不可写入 tried（tried 必须为空数组 []）；',
+    '2. 隐私红线：严禁输出患者姓名、手机号、身份证号、邮箱、病历详情或整段客户原话；',
+    '3. 无新增信息时对应字段留空数组或空字符串。',
+  ].join('\n');
+
+  const user = [
+    lastAssistant ? `上一条客服建议：${lastAssistant}` : '上一条客服建议：无',
+    `已有排查进度：${existingProgress}`,
+    `客户本轮回复：${currentReply}`,
+  ].join('\n');
+
+  return { system, user };
+}
+
+/** 解析、否定校验并脱敏清洗通道 2 模型输出的 JSON 增量。 */
+export function parseEnrichProgressPayload(
+  raw: string,
+  userText: string,
+): ProgressLlmEnrichPayload | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+
+  const tried: string[] = [];
+  if (Array.isArray(obj.tried)) {
+    for (const item of obj.tried) {
+      if (typeof item !== 'string') continue;
+      const clean = sanitizeProgressField(item, 16);
+      if (!clean) continue;
+      if (hasNegativeTriedConflict(clean, userText)) continue;
+      if (!tried.includes(clean)) tried.push(clean);
+      if (tried.length >= 5) break;
+    }
+  }
+
+  const blocker =
+    typeof obj.blocker === 'string' ? sanitizeProgressField(obj.blocker, 30) || undefined : undefined;
+
+  const rejected: string[] = [];
+  if (Array.isArray(obj.rejected)) {
+    for (const item of obj.rejected) {
+      if (typeof item !== 'string') continue;
+      const clean = sanitizeProgressField(item, 20);
+      if (clean && !rejected.includes(clean)) rejected.push(clean);
+      if (rejected.length >= 3) break;
+    }
+  }
+
+  if (!tried.length && !blocker && !rejected.length) return null;
+  return {
+    ...(tried.length ? { tried } : {}),
+    ...(blocker ? { blocker } : {}),
+    ...(rejected.length ? { rejected } : {}),
+  };
+}
+
+/** 将通道 2 增量安全合并进通道 1 TaskBrief（不可变返回，严格保留长度与条数上限）。 */
+export function mergeEnrichedProgress(
+  observed: TaskBrief,
+  payload: ProgressLlmEnrichPayload | null | undefined,
+  now = observed.at,
+): TaskBrief {
+  if (!payload || (!payload.tried?.length && !payload.blocker && !payload.rejected?.length)) {
+    return observed;
+  }
+
+  const triedSet = new Set<Step>(observed.tried);
+  const freeformSet = new Set<string>(observed.triedFreeform ?? []);
+
+  for (const rawStep of payload.tried ?? []) {
+    if (STEP_SET.has(rawStep)) {
+      triedSet.add(rawStep as Step);
+      freeformSet.delete(rawStep);
+    } else if (!triedSet.has(rawStep as Step)) {
+      freeformSet.add(rawStep);
+    }
+  }
+
+  const mergedTried = [...triedSet].slice(-8);
+  const mergedFreeform = [...freeformSet].filter((s) => !triedSet.has(s as Step)).slice(-5);
+  const suggested = observed.suggested.filter((s) => !triedSet.has(s));
+
+  let blocker = observed.blocker;
+  let blockerDetail = observed.blockerDetail;
+  if (payload.blocker) {
+    blockerDetail = payload.blocker;
+    const normalizedBlocker = normalizeBlocker(payload.blocker);
+    if (normalizedBlocker && (!blocker || blocker === '未解决')) {
+      blocker = normalizedBlocker;
+    }
+  }
+
+  const rejectedSet = new Set<string>(observed.rejectedCauses ?? []);
+  for (const r of payload.rejected ?? []) {
+    rejectedSet.add(r);
+  }
+  const rejectedCauses = [...rejectedSet].slice(-3);
+
+  return {
+    ...observed,
+    at: Math.max(observed.at, now),
+    tried: mergedTried,
+    ...(mergedFreeform.length ? { triedFreeform: mergedFreeform } : {}),
+    suggested,
+    blocker,
+    ...(blockerDetail ? { blockerDetail } : {}),
+    ...(rejectedCauses.length ? { rejectedCauses } : {}),
+  };
+}
+
+function resolveProgressRouterModel(aiConfig: AppConfig['ai']): string {
+  const explicitRouter = (aiConfig.routerModel || '').trim();
+  const verify = (aiConfig.verifyModel || '').trim();
+  if (verify && (!explicitRouter || explicitRouter === 'qwen3.8-flash')) {
+    return verify;
+  }
+  return explicitRouter || verify || 'qwen3.8-flash';
+}
+
+function progressExtraBody(baseUrl: string, model: string): Record<string, unknown> {
+  if (!/(?:dashscope|maas)\.aliyuncs\.com/i.test(baseUrl)) return {};
+  if (/^(?:qwen[34]|deepseek-v4)/i.test(model)) return { enable_thinking: false };
+  return {};
+}
+
+/** 创建默认通道 2 轻量 OpenAI 抽取回调（复用 routerModelName / qwen3.8-flash，temperature=0，max_tokens=120）。 */
+export function createDefaultProgressLlmFn(aiConfig: AppConfig['ai']): ProgressLlmFn | undefined {
+  if (aiConfig.mode !== 'llm' || !aiConfig.apiKey) return undefined;
+  const client = new OpenAI({
+    apiKey: aiConfig.apiKey,
+    baseURL: aiConfig.baseUrl,
+    timeout: MAX_ENRICH_TIMEOUT_MS,
+    maxRetries: 0,
+  });
+  const model = resolveProgressRouterModel(aiConfig);
+  return async (prompt) => {
+    const completion = await client.chat.completions.create(
+      {
+        model,
+        temperature: 0,
+        max_tokens: 120,
+        ...progressExtraBody(aiConfig.baseUrl, model),
+        messages: [
+          { role: 'system', content: prompt.system },
+          { role: 'user', content: prompt.user },
+        ],
+      },
+      { timeout: MAX_ENRICH_TIMEOUT_MS, maxRetries: 0 },
+    );
+    return completion.choices[0]?.message?.content?.trim() ?? '';
+  };
+}
+
+/**
+ * 通道 2 异步按需进度增强（硬超时 2500ms，任何失败/超时/非法 JSON 静默返回通道 1 结果）：
+ * 自动联动脱敏清洗、否定保护与 TaskBrief 新字段合并（triedFreeform / blockerDetail / rejectedCauses）。
+ */
+export async function enrichProgressWithLlm(
+  input: EnrichProgressWithLlmInput,
+): Promise<TaskBrief> {
+  if (
+    !shouldEnrichProgressWithLlm({
+      taskProgressLlmFallback: input.taskProgressLlmFallback,
+      aiMode: input.aiMode ?? input.aiConfig?.mode,
+      userText: input.userText,
+      history: input.history,
+      prior: input.prior,
+      observed: input.observed,
+    })
+  ) {
+    return input.observed;
+  }
+
+  const llmFn = input.llm ?? (input.aiConfig ? createDefaultProgressLlmFn(input.aiConfig) : undefined);
+  if (!llmFn) return input.observed;
+
+  const timeoutMs = Math.max(50, Math.min(input.timeoutMs ?? MAX_ENRICH_TIMEOUT_MS, MAX_ENRICH_TIMEOUT_MS));
+  const prompt = buildEnrichProgressPrompt({
+    userText: input.userText,
+    history: input.history,
+    observed: input.observed,
+  });
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const raw = await Promise.race([
+      Promise.resolve().then(() => llmFn(prompt)),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Task progress enrich timeout')), timeoutMs);
+      }),
+    ]);
+    if (typeof raw !== 'string' || !raw.trim()) return input.observed;
+    const payload = parseEnrichProgressPayload(raw, input.userText);
+    if (!payload) return input.observed;
+    return mergeEnrichedProgress(input.observed, payload, input.now ?? input.observed.at);
+  } catch {
+    return input.observed;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export { allTriedSteps };

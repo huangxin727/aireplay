@@ -1,3 +1,4 @@
+import { mentions, partialSteps, repriceAction, refundAction, resumeTerms } from '../domain/supportPolicy.js';
 import { billingFacts, mixedRefund } from '../domain/billingProgress.js';
 import { resumeDispensing, zeroItemRefund } from '../domain/confirmedRules.js';
 import { refundImpact } from '../domain/traceProgress.js';
@@ -68,12 +69,6 @@ const disabledRefund =
   /退费(?:按钮|这里|这|那个|那里|这个|键|是|的|怎么|为|现在|一直|变成|变|了|都|显示|呈|[（(]){0,6}(?:灰|置灰|不可|无法|点不|不能点|按不|禁用|不让点)|(?:点不了|点不动|不能点|无法点击|无法点|禁用|灰色的)退费/;
 const refundSteps =
   '在【药房】选这张已发原单，点右下角【退药】，只勾实际退回的药品和数量，点【确定】。再回【收费】选原单，点【退费】，核对项目和金额后确定。';
-const finishPrice =
-  '点原单右下角【重新收费】，回到待收后用【整单议价】改到目标金额，再完成收费。别再改实收栏。';
-const partialSteps =
-  '部分收费后不能直接整单议价。\n① 在【收费】选原单，点【全部收费】，只收剩余待收金额，已收的不要再收。\n② 收齐后办理原单退费退药。已发药且分开退时，先到【药房】退药，再回【收费】退费。未发药或已退药的只退费。\n③ ' +
-  finishPrice;
-
 // 只使用当前原单的明确状态，灰色控件只决定指导路径，不代表交易已完成。
 export function billingOperation(text: string, session?: SessionDiagnosisState, v?: VisionAnalysis) {
   const t = text.replace(/\s/g, '');
@@ -211,34 +206,11 @@ export function billingOperation(text: string, session?: SessionDiagnosisState, 
     !/收费|收齐|收完|实收|余款|剩下|下一步|怎么|然后|议价|改价|优惠|退药|退费|折扣|打折|已收|哪里/.test(t)
   )
     return;
-  if (payment === 'partial') {
-    if (/退药成功|已退药|退费了|已退费|试过|收不了|点不动|还是不行/.test(info))
-      return stop('部分收费改价受阻，核实原单收退流水');
-    return guide(partialSteps, 'partialPrice', 'refund', 'price');
-  }
-  if (payment === 'paid') {
-    if (medicine === 'returned' || medicine === 'pending' || medicine === 'none')
-      return guide(
-        '这一步不用再退药。在【收费】选原单，点【退费】完成退费。' + finishPrice,
-        'partialPrice',
-        'refund',
-        'price',
-      );
-    return guide(
-      '余款已收齐，不要再收。已发药的先在【药房】退药，再回【收费】退费。未发药的只退费。' + finishPrice,
-      'partialPrice',
-      'refund',
-      'price',
-    );
-  }
-  if (payment === 'refunded' && medicine !== 'issued' && !/灰色|点不|不行|没有按钮/.test(t))
-    return guide('已经退费的不用再退。药品未发或已退回后，' + finishPrice, 'partialPrice', 'refund', 'price');
-  if (payment === 'unpaid' && session?.billing?.payment === 'refunded')
-    return guide(
-      '现在已经回到待收，打开【整单议价】填写目标金额，点【确定】，再完成收费。不要改实收栏。',
-      'price',
-      'issue',
-    );
+  if (payment === 'partial' && mentions(info,['退药成功','已退药','退费了','已退费','试过','收不了','点不动','还是不行']))
+    return stop('部分收费改价受阻，核实原单收退流水');
+  const action = repriceAction({payment,medicine,simultaneous:result?.state.simultaneous},
+    session?.billing?.payment, mentions(t,['灰色','点不','不行','没有按钮']));
+  if (action) return payment === 'unpaid' ? guide(action,'price','issue') : guide(action,'partialPrice','refund','price');
 }
 
 // 有明确上下文时优先做只读核对。不能只凭截图推定资金到账、已退药或已上传。
@@ -375,7 +347,7 @@ export function billingRecovery(text: string, session?: SessionDiagnosisState, v
   const detail = t + ' ' + screen;
   const resume = seen('resumeDispensing') && session?.lastReply === conditionalResume &&
     (/^(?:没有|没|已|未|已经|还没|还没有)退费了?[。！!]*$/.test(t) || (!t && /已退费|未退费/.test(screen)));
-  if (resume || /不(?:想)?退了|取消退药|撤回退药|撤销退药|重新发药|再发一次药/.test(t)) {
+  if (resume || mentions(t, resumeTerms)) {
     const facts = billingFacts(session?.billing ?? { task: 'refund' }, t, screen);
     const returned = facts?.state.medicine === 'returned' ||
       /退了药|药房里?退的.{0,6}药|已(?:经)?退药|退药成功|退过药|药房退药了/.test(detail);
@@ -831,23 +803,8 @@ export function billingStep(text: string, session?: SessionDiagnosisState, v?: V
       '已发药的先到【药房】选原单点【退药】，勾选实际退回的项目。再回【收费】选已收原单点【退费】。未发药或已退药的直接到收费页面，已执行项目不要重复提交。',
       'refund',
     );
-  if (medicine === 'returned' || medicine === 'pending' || medicine === 'none')
-    return guide(
-      (medicine === 'returned' ? '已退药就不用再退。' : '这项不用退药。') +
-        '回【收费】选原单，确认该项已收、未退费且没有已执行项目，再点右下角【退费】，只勾选要退的项目，核对金额后再确定。',
-      'refund',
-    );
-  if (medicine === 'issued') {
-    if (simultaneous)
-      return guide(
-        '已开启【退费同时退药】时，确认药品实际退回、原单已收且未退、项目未执行，在【收费】点【退费】，核对同步退药提示及项目后再确定，不要再单独退药。',
-        'refund',
-      );
-    return guide(
-      '已发药的项目，先看退费弹窗是否提示同时退药。若为“仅退费”，确认药品实际退回后，到【药房】选已发原单，点【退药】，核对药品和数量后确定，再回【收费】核对可退项目。若已同步退药，请勿重复退。',
-      'refund',
-    );
-  }
+  const refundText = refundAction({medicine, simultaneous});
+  if (refundText) return guide(refundText, 'refund');
   if (task === 'change' && !payment)
     return guide(
       '如果原单已收费，不能直接修改。先别退费或撤销执行。请先在【收费】核对原单状态。您要改的是处方内容还是收费金额？',

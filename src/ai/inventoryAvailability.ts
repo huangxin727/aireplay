@@ -1,3 +1,4 @@
+import { availabilityAction, mentions } from '../domain/supportPolicy.js';
 import type { VisionAnalysis } from './vision.js';
 import type { StockChapter } from './stockEvidence.js';
 
@@ -40,16 +41,17 @@ const pendingQuestion = '这款药有待发药或待收费的单子吗？';
 const hover = '在【库存信息】里，把鼠标移到这款药的【可售库存】数字上';
 const unlock = '有锁定数量就点蓝色【解锁】。';
 const checkBoth = '先看【药房】有没有这款药待发，再看【收费】有没有这款药待收。';
+export const checkAvailability = checkBoth + '两边都没有，' + hover + '，看禁售和锁定的数量。';
 const pending = '还有待发药或待收费的单子，先别解锁。等这笔业务处理完，再看可售库存。';
 
 export function availability(t: string, last?: string, v?: VisionAnalysis) {
-  const continuing = /^可售库存(?:差额|明细|占用|待办|解锁|查待发|查待收)$/.test(last ?? '');
+  const continuing = ['差额','明细','占用','待办','解锁','查待发','查待收'].some(stage => last === '可售库存' + stage);
   const stockPage = v?.page === '库存信息' || ((!v?.page || v.page === '未知') && v?.module === '库存管理');
   const details = stockPage ? readAmounts(v?.state ?? '') : undefined;
   const difference =
-    /库存总量|总库存|在库|库存量|库存和可售/.test(t) &&
-    /可售/.test(t) &&
-    /不一|不同|对不上|差|少|区别|不符/.test(t);
+    mentions(t, ['库存总量','总库存','在库','库存量','库存和可售']) &&
+    t.includes('可售') &&
+    mentions(t, ['不一','不同','对不上','差','少','区别','不符']);
   const lockQuestion =
     /库存.{0,5}(?:锁定|解锁|锁住)|(?:锁定|解锁).{0,4}库存/.test(t) && !/设置|自动锁定|最小包装/.test(t);
   if (!continuing && !difference && !lockQuestion && !details) return;
@@ -82,7 +84,15 @@ export function availability(t: string, last?: string, v?: VisionAnalysis) {
     /(?:^|[^没无])有(?:一笔|一单|一个)?待(?:发药|收)|(?:待发药|待收费?)还?有|^(?:待发药|待收费)(?:的)?(?:一笔|一个)?$/.test(
       reply,
     );
-  if (yes || /还有.{0,5}(?:待收|待发)|待发药的有|待收费的有/.test(reply))
+  const noDispense = /^(?:没(?:有)?待发药的?|待发药的?也?没(?:有)?)了?$/.test(answer);
+  const noCharge = /^(?:没(?:有)?待收费?的?|待收费?的?也?没(?:有)?)了?$/.test(answer);
+  const anyPending = yes || /还有.{0,5}(?:待收|待发)|待发药的有|待收费的有/.test(reply);
+  const both = none && (continuing || (t.includes('待发药') && t.includes('待收费')));
+  const action = availabilityAction(
+    anyPending ? 'pending' : both || noDispense || (noCharge && last === '可售库存查待收') ? 'clear' : 'unknown',
+    anyPending ? 'pending' : both || noCharge || (noDispense && last === '可售库存查待发') ? 'clear' : 'unknown',
+  );
+  if (action === 'wait')
     return guide('可售库存待办', pending);
   if (
     stockPage &&
@@ -114,16 +124,11 @@ export function availability(t: string, last?: string, v?: VisionAnalysis) {
   )
     return guide('可售库存占用', checkBoth + '有单就先别解锁。');
 
-  const noDispense = /^(?:没(?:有)?待发药的?|待发药的?也?没(?:有)?)了?$/.test(answer);
-  const noCharge = /^(?:没(?:有)?待收费?的?|待收费?的?也?没(?:有)?)了?$/.test(answer);
-  if (noDispense && last !== '可售库存查待发')
+  if (action === 'checkCharge')
     return guide('可售库存查待收', '再看一下【收费】里有没有这款药待收费的单子。');
-  if (noCharge && last !== '可售库存查待收')
+  if (action === 'checkDispense')
     return guide('可售库存查待发', '再看一下【药房】里有没有这款药待发药的单子。');
-  const clear =
-    (none && (continuing || (/待发药/.test(t) && /待收费/.test(t)))) ||
-    (noDispense && last === '可售库存查待发') ||
-    (noCharge && last === '可售库存查待收');
+  const clear = action === 'checkLock';
   if (details) {
     const fact =
       '图里' +

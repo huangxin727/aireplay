@@ -86,6 +86,7 @@ export function interpretScreenshot(text: string, vision: VisionAnalysis, count:
     return {conflict:true,question:'看截图和描述好像不太对应同一个操作，麻烦确认一下您现在要处理的是哪个页面、哪个终端上的问题呀？',routingText:text};
   }
   const trimmedText = text.trim();
+  const pointingOnly = /^(这个|这里|这|咋回事|怎么回事|怎么办)[呢呀啊?？!！]*$/.test(trimmedText);
   // 视觉已识别出明确报错（errorText / popupErrorText）时，不再触发空泛索图或纯图反问，直接透传线索给主流程排障
   if ((issueType==='unknown' || issueType==='need_more_info') && !effectiveError) {
     if (!trimmedText) {
@@ -107,7 +108,7 @@ export function interpretScreenshot(text: string, vision: VisionAnalysis, count:
     return {
       ...unclear(),
       needsIntentClarify: Boolean(
-        hasSubstantiveSummary || !/^(这个|这里|这|咋回事|怎么回事|怎么办)[呢呀啊?？!！]*$/.test(trimmedText),
+        hasSubstantiveSummary || !pointingOnly,
       ),
     };
   }
@@ -133,7 +134,7 @@ export function interpretScreenshot(text: string, vision: VisionAnalysis, count:
     !trimmedText ||
     isVagueUserQuery(text) ||
     deicticShort ||
-    /^(这个|这里|这|咋回事|怎么回事|怎么办)[呢呀啊?？!！]*$/.test(trimmedText);
+    pointingOnly;
   if (vague && !effectiveError) {
     if (!trimmedText) {
       return {

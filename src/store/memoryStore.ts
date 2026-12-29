@@ -103,7 +103,7 @@ const SAFE_ASKED_SLOTS = new Set<string>([
   'refundReceipt', 'refundLines', 'refundZero', 'billRetry', 'retryButton', 'staffPrint',
   'importKind', 'inventoryPhoto', 'verifySelection', 'verifyRecord', 'duplicateInventory', 'duplicateReason',
   'inventoryRange', 'inventorySheet', 'dispenseLock',
-  'deliveryQuantity', 'stockCountOrAlert', 'voiceUploadPage', 'voiceDeviceTask', 'voiceDeviceTemplate',
+  'deliveryQuantity', 'receiptField', 'stockCountOrAlert', 'voiceUploadPage', 'voiceDeviceTask', 'voiceDeviceTemplate',
   'packMismatch', 'packPage', 'packPurchase', 'packSale',
   'traceDispense', 'traceSyncCheck', 'syncWait', 'syncResult', 'traceIdentifier',
   'refundMode', 'resumeDispensing',
@@ -395,16 +395,45 @@ export function mergeDiagnosis(
   return next;
 }
 
+function sanitizeBriefText(raw: string, maxLen: number): string {
+  const preMasked = raw
+    .replace(/((?:患者|病人|就诊人|患者姓名|病人姓名|姓名)\s*[:：=]\s*)[\u4e00-\u9fa5·]{2,6}/g, '$1[已遮盖]')
+    .replace(/((?:患者|病人|就诊人)(?:叫|名字叫|名字是))[\u4e00-\u9fa5·]{2,4}/g, '$1[已遮盖]');
+  return sanitizeVisionText(preMasked, maxLen);
+}
+
+function cleanShortList(list: unknown, maxLen: number, maxItems: number): string[] | undefined {
+  if (!Array.isArray(list)) return undefined;
+  const cleaned = Array.from(
+    new Set(
+      list
+        .filter((x): x is string => typeof x === 'string')
+        .map((x) => sanitizeBriefText(x, maxLen))
+        .filter((x) => x.length >= 2 && x !== '[已遮盖]'),
+    ),
+  ).slice(-maxItems);
+  return cleaned.length ? cleaned : undefined;
+}
+
 // 长摘要和短期对话分开存储，写入与重启恢复共用白名单，禁止扩展运算符带入原话、账号标识或截图。
-function cleanBrief(b:TaskBrief):TaskBrief {
+export function cleanBrief(b:TaskBrief):TaskBrief {
   const f=b.facts;
   const pick=<T extends string>(v:T|undefined,allowed:readonly string[] | Set<string>) =>
     v && (allowed instanceof Set ? allowed.has(v) : allowed.includes(v)) ? v : undefined;
   const actions=(list:TaskBrief['tried'])=>Array.isArray(list)?[...new Set(list.filter(s=>steps.includes(s)))].slice(-8):[];
+  const triedFreeform = cleanShortList(b.triedFreeform, 16, 5);
+  const rawBlockerDetail = typeof b.blockerDetail === 'string' ? sanitizeBriefText(b.blockerDetail, 30) : '';
+  const blockerDetail = rawBlockerDetail.length >= 2 && rawBlockerDetail !== '[已遮盖]' ? rawBlockerDetail : undefined;
+  const rejectedCauses = cleanShortList(b.rejectedCauses, 20, 3);
   return {
-    at:b.at, tried:actions(b.tried), suggested:actions(b.suggested).slice(-3),
+    at:b.at, tried:actions(b.tried),
+    ...(triedFreeform ? { triedFreeform } : {}),
+    suggested:actions(b.suggested).slice(-3),
     directSuggestion:b.directSuggestion===true || undefined,
-    blocker:pick(b.blocker,blockers), noError:b.noError===true || undefined,
+    blocker:pick(b.blocker,blockers),
+    ...(blockerDetail ? { blockerDetail } : {}),
+    ...(rejectedCauses ? { rejectedCauses } : {}),
+    noError:b.noError===true || undefined,
     facts:{
       goal:typeof f.goal==='string'?goalTerms(f.goal):undefined,
       terminal:pick(f.terminal,['电脑','手机','网页']),

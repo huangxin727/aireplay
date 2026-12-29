@@ -217,6 +217,7 @@ export async function runLongDialogEvaluation(deps: {
           decision.vision,
           {
             askedSlot: decision.askedSlot,
+            progressPatch: decision.progressPatch,
             workflowIds: decision.workflowIds,
             clarification: decision.source === 'clarify',
             pendingTopics: decision.pendingTopics,

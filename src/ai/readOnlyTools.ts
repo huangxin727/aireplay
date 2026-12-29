@@ -24,6 +24,8 @@ export interface LookupFact {
 export interface ReadOnlyLookupTool {
   id: string;
   description: string;
+  /** 只有本地公开速查表提供条目。后台探针和任意 lookup 函数不暴露给模型。 */
+  references?: readonly LookupFact[];
   /** 快速判断是否需要触发本次只读查询 */
   matches: (text: string) => boolean;
   /** 超时毫秒数（默认 2500ms） */
@@ -147,6 +149,7 @@ export async function loadLocalLookupTools(kbDir: string): Promise<ReadOnlyLooku
     tools.push({
       id,
       description,
+      references: validRows.map(row => ({source:description, title:row.title, content:row.content})),
       matches: (text: string) => {
         const lower = text.toLowerCase();
         if (triggers.length > 0 && !triggers.some((t) => lower.includes(t))) {

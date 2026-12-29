@@ -140,7 +140,12 @@ export function splitMultiQuestions(text: string): string[] {
     for (const id of s) unionDomains.add(id);
   }
 
+  // “有效期”也可能指服务期限。只有明确库存语境或显式分题时才单独拆成库存业务。
   const hasExplicitConnector = /(?:另外(?:想?问|再问|还有)|顺便(?:想?问|帮我|查一下)|还有一个问题|再问一个)/.test(trimmed);
+  if (!hasExplicitNumbering && !hasExplicitConnector && unionDomains.size===2 &&
+      unionDomains.has('biz') && unionDomains.has('stock') && trimmed.includes('续费') &&
+      trimmed.includes('有效期') && !detectDomains(trimmed.replaceAll('有效期','')).some(d=>d.id==='stock') &&
+      !trimmed.includes('药')) return [trimmed];
   // 进货方式、库存现象与收费结果常分几个气泡发送。合在一起才能判断实际发生的环节。
   if (!hasExplicitNumbering && !hasExplicitConnector && !/顺便|另外|再问|还有个|同时想|打印|退款|退费|退药|开票|医保|登录|安装|账号|挂号|药师帮|权限/.test(trimmed)) {
     const compact = trimmed.replace(/\s/g,'');
