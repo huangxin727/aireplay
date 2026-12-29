@@ -46,7 +46,7 @@ import {
   type VisualEvidence,
 } from '../store/memoryStore.js';
 import { briefProgress, type TaskBrief } from '../store/taskBrief.js';
-import { checkAnswer, requiresIndependentReview, sourceText } from './answerCheck.js';
+import { checkAnswer, customerGoalConflict, invalidCitation, needsTopicReview, requiresIndependentReview, sourceText, unsupportedReply } from './answerCheck.js';
 import { billingNavigation } from './billingNavigation.js';
 import {
   billingEvidence,
@@ -121,7 +121,7 @@ import {
   traceScreenStep,
   unresolvedOutboundAdjustment,
 } from './stockSupport.js';
-import { planFeedback, progressSnapshot } from './taskAgent.js';
+import { evidenceQuestions, planFeedback, progressSnapshot, recentCustomerTurns, screenshotGoal } from './taskAgent.js';
 import {
   afterTargetedQuestion,
   prescriptionSaveQuestion,
@@ -283,7 +283,8 @@ export function runTicketStep(
     if (!ctx.deferState) store.resetClarificationCount?.(sessionId);
     return { action: 'reply', source: 'kb_faq_direct', workflowIds: ['小票收费员'], hits: [], replyText: cashier, vision: image };
   }
-  const prior = recentTurn ? [previous.content, prevDiagnosis?.workflowId, lastStaff.content].join(' ') : '';
+  // R16 客服顺带提到另一种票据不代表客户换了票种。旧答复仅供纠错和去重。
+  const prior = recentTurn ? [previous.content, prevDiagnosis?.workflowId].join(' ') : '';
   // 同问两种小票时分别核对资料，挂号的固定纸宽不适用于收费凭证。
   if (
     !reminder &&
@@ -401,6 +402,17 @@ export function runDiagnosticStep(
     const issue = checkAnswer(bill.text, sources, [billingFlow], ctx.inputUserText);
     if (issue) return handoff('收费步骤复核未通过：' + issue, hits, image);
     if (lastStaff?.content === bill.text) {
+      // R01/R05 客户补图后，若只会重复同一份退费导航，先区分没找到单据和没找到入口。
+      if (image && !image.conflict && !image.errorText && !image.popupErrorText && !image.hasErrorPopup &&
+          image.issueType !== 'system_bug' && image.stepTransition !== 'unrelated' &&
+          !ctx.exhaustedClarifications && !lastStaff.clarification && !prevDiagnosis?.askedSlots?.includes('billCheck') &&
+          prevDiagnosis?.billing?.task === 'refund' && !prevDiagnosis.billing.payment &&
+          !image.visibleActions?.includes('退费') && !image.disabledOrMissingControls?.length &&
+          (image.page === '收费单' || image.page === '零售收费')) {
+        recordClarifySlot('billCheck');
+        return {action:'reply',source:'clarify',askedSlot:'billCheck',hits,vision:image,
+          replyText:'您是没找到要退的那笔单，还是打开原单后没看到【退费】？'};
+      }
       return handoff('原单状态未能进一步确认，请接续核对', hits, image, {
         replyText: '这一步仍未确认，请先保留原单，不要重复提交。我请同事接着核对。',
       });
@@ -630,7 +642,7 @@ export function createClarifyHelpers(
         : undefined;
     const contextText = [
       ctx.inputUserText,
-      ...ctx.history.slice(-4).map((m) => m.content),
+      ...recentCustomerTurns(ctx.history,ctx.currentSpeaker,Date.now()-FOLLOW_UP_WINDOW_MS),
       params.v?.page && params.v.page !== '未知' ? params.v.page : '',
       params.v?.module && params.v.module !== '未知' ? params.v.module : '',
       params.v?.summary ?? '',
@@ -647,7 +659,7 @@ export function createClarifyHelpers(
     if (ctx.replyGenerator.generateClarification) {
       const hintQuery = [
         ctx.inputUserText,
-        params.v && activeDiag?.goal ? activeDiag.goal : '',
+        imageFollowUpGoal(ctx,params.v) || (params.v && activeDiag?.goal ? activeDiag.goal : ''),
         params.v?.page && params.v.page !== '未知' ? params.v.page : '',
         params.v?.module && params.v.module !== '未知' ? params.v.module : '',
       ]
@@ -665,10 +677,10 @@ export function createClarifyHelpers(
         intent?.action ? `操作=${intent.action}` : '',
         intent?.object ? `操作对象=${intent.object}，只需确认预期效果` : '',
         activeDiag?.terminal ? `终端=${activeDiag.terminal}` : '',
-        activeDiag?.page || ctx.prevVisual?.pageTitle ? `页面=${ctx.prevVisual?.pageTitle || activeDiag?.page}` : '',
+        !params.v && (activeDiag?.page || ctx.prevVisual?.pageTitle) ? `上轮页面=${ctx.prevVisual?.pageTitle || activeDiag?.page}` : '',
         activeDiag?.goal ? `目标=${activeDiag.goal}` : '',
-        params.v && ctx.previous?.content ? '原问题已给出，补图只核对尚缺的事实，不要让客户重述问题或解除遮挡' : '',
-        activeDiag?.billStatus ? `状态=${activeDiag.billStatus}` : '',
+        imageFollowUpGoal(ctx,params.v) ? '原问题已给出，补图只核对尚缺的事实，不要让客户重述问题或解除遮挡' : '',
+        !params.v && activeDiag?.billStatus ? `上轮状态=${activeDiag.billStatus}` : '',
         !params.v && ctx.prevVisual?.popupErrorText ? `上轮弹窗报错=${ctx.prevVisual.popupErrorText}` : '',
         !params.v && ctx.prevVisual?.disabledOrMissingControls?.length
           ? `上轮灰置/缺失控件=${ctx.prevVisual.disabledOrMissingControls.join('、')}`
@@ -677,7 +689,7 @@ export function createClarifyHelpers(
       ].filter(Boolean);
       const dynamic = await ctx.replyGenerator
         .generateClarification({
-          userText: ctx.inputUserText,
+          userText: imageFollowUpGoal(ctx,params.v) || ctx.inputUserText,
           history: ctx.history,
           currentSpeaker: ctx.currentSpeaker,
           vision: params.v
@@ -702,6 +714,10 @@ export function createClarifyHelpers(
         !params.v &&
         !hasConcreteSignal &&
         Boolean(dynamic?.action === 'clarify' && hasUnmentionedDomainGuess(dynamic.question, contextText));
+      if (params.v && dynamic?.action === 'clarify' &&
+          /(?:照片|图|截图).{0,12}(?:没看到|没收到|未收到|没加载)|(?:没看到|没收到|未收到).{0,8}(?:照片|图片|截图)/.test(dynamic.question)) {
+        return clarifyImage('图片收到了，图里的提示看不清。麻烦把关键提示文字发我一下。', 'errorText', params.v);
+      }
       if (
         dynamic?.action === 'clarify' &&
         !guessedUnmentionedDomain &&
@@ -948,6 +964,19 @@ export async function runPreVisionDomainFastPaths(
     return { decision: handoff(integrityRisk.reason, [], undefined, { replyText: integrityRisk.notice }) };
   }
   if (!hasImages && !expectedImages && currentMatchedIncidents.length === 0) {
+    // R01 打印结果上的姓名并不能确定单据类型，更不能推断已收费。
+    const printName = (text:string) => text.includes('打印') && (text.includes('名字') || text.includes('姓名')) &&
+      (text.includes('改') || text.includes('更正'));
+    const nameQuestion = '您想改的是哪种单据上的名字？只说单据类型就行，不用发姓名。';
+    if (!pendingList.length && !ctx.getActiveCollectFlowPresent() && !prevDiagnosis?.docType &&
+        !/病历|处方|小票|收费|发票|报告|检验|化验|医保|医生|退款|退费|挂号|药房|权限|模板/.test(ctx.inputUserText)) {
+      if (lastStaff?.content===nameQuestion && previous && printName(previous.content) && ctx.inputUserText.includes('改成'))
+        return {decision:handoff('打印改名仍未确定单据，不能根据姓名推断已收费或引导退费')};
+      if (printName(ctx.inputUserText) && !exhaustedClarifications && !prevDiagnosis?.askedSlots?.includes('docType')) {
+        recordClarifySlot('docType');
+        return {decision:{action:'reply',source:'clarify',askedSlot:'docType',hits:[],replyText:nameQuestion}};
+      }
+    }
     if (
       prevDiagnosis?.askedSlots?.includes('packMismatch') &&
       /^(?:\[?ok\]?|好的?|嗯|知道了)[！!。]*$/i.test(ctx.inputUserText.trim())
@@ -1018,6 +1047,14 @@ export async function runPreVisionDomainFastPaths(
     }
   }
   return { updatedBrief };
+}
+
+function imageFollowUpGoal(ctx: DomainSharedContext, image?: VisionAnalysis) {
+  if (!ctx.images?.length || ctx.inputUserText.trim() || ctx.topicReset || ctx.speakerSwitched ||
+      ctx.subCall || ctx.revision || ctx.resumed || ctx.pendingList.length || ctx.prevDiagnosis?.fromStaff ||
+      ctx.prevDiagnosis?.collectHandoffId || image?.conflict || image?.stepTransition === 'unrelated' ||
+      image?.issueType === 'system_bug') return;
+  return screenshotGoal(ctx.history,ctx.currentSpeaker);
 }
 
 /** 视觉分析完成后的业务早退、冲突校验与澄清分流 */
@@ -1244,7 +1281,8 @@ export async function runPostVisionDomainFastPaths(
       const ticket = runTicketStep(ctx, vision);
       if (ticket) return { decision: ticket, vision };
     }
-    visual = interpretScreenshot(ctx.userText, vision, images.length);
+    const priorGoal = imageFollowUpGoal(ctx, vision);
+    visual = interpretScreenshot(ctx.userText || priorGoal || '', vision, images.length);
     if (visual.conflict && visual.question) {
       vision = { ...vision, conflict: true };
       if (
@@ -1453,10 +1491,11 @@ export async function runPostVisionDomainFastPaths(
     visual = { routingText: ['处方打印', printIntent.object, printIntent.effect, ctx.inputUserText].filter(Boolean).join(' ') };
     vision = undefined;
   }
+  const imageGoal = imageFollowUpGoal(ctx, vision);
   if (
     visual?.question &&
     !visual.conflict &&
-    hasSpecificOperationalQuestion(ctx.userText) &&
+    (hasSpecificOperationalQuestion(ctx.userText) || imageGoal) &&
     config.kb.enabled &&
     (kbRetriever?.size ?? 0) > 5
   ) {
@@ -1470,9 +1509,9 @@ export async function runPostVisionDomainFastPaths(
           (vision.module && vision.module !== '未知') ||
           (vision.summary && vision.summary.trim().length >= 8 && !/无关内容|模糊|看不清/.test(vision.summary))),
     );
-    visual = { routingText: visual.routingText || ctx.userText };
-    if (!hasUsefulVision) {
-      vision = undefined;
+    if (!imageGoal || hasUsefulVision) {
+      visual = { routingText: visual.routingText || ctx.userText || imageGoal || '' };
+      if (!hasUsefulVision) vision = undefined;
     }
   }
   if (visual?.question) {
@@ -1553,6 +1592,35 @@ export async function runPostVisionDomainFastPaths(
   return { vision, visual };
 }
 
+async function intentQuestion(
+  ctx: DomainSharedContext, clarify: ClarifyHelpers, routingText: string, question: string,
+  vision: VisionAnalysis | undefined, workflowIds: string[],
+): Promise<{decision:OrchestratorDecision} | undefined> {
+  const {exhaustedClarifications, recordClarifySlot, handoff} = ctx;
+  const planned = planNextQuestion(routingText, ctx.getActiveDiagnosis(), question);
+  if (planned.action === 'handoff') return { decision: handoff(planned.reason) };
+  if (planned.action === 'ask' || (planned.action === 'passthrough' && planned.question)) {
+    if (exhaustedClarifications) return { decision: handoff('多轮追问后仍无法确认操作场景') };
+    recordClarifySlot(planned.slot);
+    const polished = await clarify.polishClarifyText(
+      planned.question!,
+      `确认关键排障条件${planned.slot ? `(${planned.slot})` : ''}（参考追问：${planned.question!}）`,
+      vision,
+    );
+    return {
+      decision: {
+        action: 'reply',
+        source: 'clarify',
+        replyText: polished,
+        askedSlot: planned.slot,
+        hits: [],
+        vision,
+        workflowIds,
+      },
+    };
+  }
+}
+
 export interface DomainFastPathState {
   diagPatch: Partial<SessionDiagnosisState>;
   routingText: string;
@@ -1565,6 +1633,7 @@ export interface DomainFastPathState {
   expiryEdit: boolean;
   scoped?: KnowledgeHit['item'];
   intent: ReturnType<typeof analyzeClinicTurn>;
+  deferIntent: boolean;
   continuation?: Exclude<ReturnType<typeof workflowProgress>, { reason: string } | undefined>;
   short: string;
   knownFile: boolean;
@@ -2037,7 +2106,15 @@ export async function runDomainFastPaths(
   if (guided && (!config.kb.enabled || !kbRetriever?.size || workflow.rules.length > config.kb.topK)) {
     return { decision: handoff('业务问题缺少可核对的资料或涉及过多模块') };
   }
-  const intent = analyzeClinicTurn(routingText, followUp);
+  // 工作流的强制前提和风险判断优先。普通意图交给查证工具，工具不可用或查无依据时才用旧的词表。
+  const deferIntent = !guided && !workflow.question && !localCoverage && !ctx.subCall && !ctx.reminder &&
+    !revision && !pendingList.length && !ctx.speakerSwitched && !ctx.resumed && !ctx.getCurrentMatchedIncidents().length &&
+    !vision?.conflict && vision?.stepTransition !== 'unrelated' && config.kb.enabled && !!config.kb.evidenceToolsEnabled &&
+    config.ai.mode === 'llm' && !!kbRetriever?.size && !!ctx.replyGenerator.callEvidenceTools;
+  const firstTurn = !history.length && !vision && !hasImages;
+  const intent: ReturnType<typeof analyzeClinicTurn> = !deferIntent || firstTurn
+    ? analyzeClinicTurn(routingText, followUp)
+    : {question:undefined, queries:[], contextual:followUp};
   const targeted =
     !vision && !hasImages && !confirmedScene && !workflow.question
       ? targetedQuestion(
@@ -2051,34 +2128,15 @@ export async function runDomainFastPaths(
     if (
       !vision &&
       asked &&
+      (!deferIntent || question || exhaustedClarifications || activeDiagnosis.billing || activeDiagnosis.trace) &&
       (isVagueUserQuery(ctx.inputUserText) ||
         /^(有的?|是的?|嗯+|不知道|不清楚|没有|对|还是不行|仍然不行|还是没用|依然不行)[啊呀。！!]*$/.test(ctx.inputUserText.trim()))
     ) {
       return { decision: handoff('追问后仍缺少排查信息') };
     }
     if (question) {
-      const planned = planNextQuestion(routingText, activeDiagnosis, question);
-      if (planned.action === 'handoff') return { decision: handoff(planned.reason) };
-      if (planned.action === 'ask' || (planned.action === 'passthrough' && planned.question)) {
-        if (exhaustedClarifications) return { decision: handoff('多轮追问后仍无法确认操作场景') };
-        recordClarifySlot(planned.slot);
-        const polished = await clarify.polishClarifyText(
-          planned.question!,
-          `确认关键排障条件${planned.slot ? `(${planned.slot})` : ''}（参考追问：${planned.question!}）`,
-          vision,
-        );
-        return {
-          decision: {
-            action: 'reply',
-            source: 'clarify',
-            replyText: polished,
-            askedSlot: planned.slot,
-            hits: [],
-            vision,
-            workflowIds: workflow.rules.map((r) => r.id),
-          },
-        };
-      }
+      const answer = await intentQuestion(ctx, clarify, routingText, question, vision, workflow.rules.map(r => r.id));
+      if (answer) return answer;
     }
   }
 
@@ -2095,6 +2153,7 @@ export async function runDomainFastPaths(
       expiryEdit,
       scoped,
       intent,
+      deferIntent,
       continuation,
       short,
       knownFile,
@@ -2162,8 +2221,11 @@ export function prepareVisionTurn(
     /^(?:这个|这里|就是这个|这张|看一下|还是没有|没有|没看到|没有修改按钮|找不到修改按钮|\[图片\])?[。！？?！\s]*$/.test(
       ctx.inputUserText.trim(),
     );
+  const goal = imageFollowUpGoal(ctx);
   const visionText = checkingEdit
     ? '客户正在查找采购入库单的修改入口，请核对截图实际页面和单据状态。' + ctx.inputUserText
+    : goal
+      ? '客户此前提问（仅用于定位关注点）：' + goal + '。只读取本图可见信息，旧图和文字不能证明当前单据状态。'
     : ctx.prevDiagnosis?.goal &&
         /^(?:这个|这里|就是这个|这个页面|看图|怎么弄|怎么办|是的|不行|没有|还是一样)?[？?。！! ]*$/.test(ctx.inputUserText.trim())
       ? '此前问题关键词（不代表截图内容）：' + ctx.prevDiagnosis.goal + '。请只根据本图识别当前页面和状态，不沿用旧图数值。' + ctx.userText
@@ -2367,6 +2429,14 @@ export async function buildRagContextAndDraft(
     contextParts.push(
       '【已收费改金额/议价操作边界】客户单据已收完费，不能直接点原单【收费】按钮做【整单议价】。请先核实原单收费、发药和项目执行状态。已发药需确认同步或分步退药，已执行项目保留执行记录交授权人员核对，禁止直接指挥撤销执行。只有确认原单已退费且药品未发或已退回后才可重新收费回到待收状态。',
     );
+  }
+  if (params.selectedEvidence.length) {
+    contextParts.push('严格回答当前一个目标。代词指向不明时先区分具体对象，不要默认单据种类、设备或人员。仅引用原文能支持的按钮，不能根据历史示例猜入口。系统预警的数量、天数、周转和效期分别核对。');
+  }
+  if (params.selectedEvidence.length && !params.exactAnswers.size && !hits.some(h=>h.item.correction)) {
+    const selected = new Set(params.selectedEvidence.map(h=>h.item.id));
+    const indexes = hits.flatMap((h,i)=>selected.has(h.item.id) ? [i+1] : []);
+    if (indexes.length) contextParts.push('【本轮查证】针对当前目标已查阅资料 '+indexes.join('、')+'。优先核实这些资料的适用条件，不要混用其他页面的步骤。已尝试无效的操作跳过，只给下一步。');
   }
   if (hits.length > 0) {
     contextParts.push(
@@ -2657,6 +2727,9 @@ export async function runHybridRetrievalStage(
     : visualFollowUpQuery && prevVisual
       ? formatVisualEvidenceSummary(prevVisual) || undefined
       : undefined;
+  const isolated = topicReset || ctx.speakerSwitched || resumed || pendingList.length > 0 || vision?.stepTransition === 'unrelated';
+  const progress = fastState.deferIntent && !isolated ? ctx.getCurrentProgress() : undefined;
+  let missing: {slot:string;question:string} | undefined;
   const selectedEvidence =
     !guided &&
     !localCoverage &&
@@ -2673,7 +2746,7 @@ export async function runHybridRetrievalStage(
       initialHits,
       ctx.userText,
       config.kb.directFaqThreshold,
-      Boolean(effectiveVisionSummary) || Boolean(brief && (followUp || answerFollowUp) && !topicReset),
+      Boolean(effectiveVisionSummary) || Boolean(progress && (followUp || answerFollowUp)),
     )
       ? await findEvidence(
           {
@@ -2681,19 +2754,31 @@ export async function runHybridRetrievalStage(
             kb: kbRetriever,
             tables: ctx.lookupTools,
             minScore: config.kb.minScore,
-            history: topicReset ? [] : history,
-            question: ctx.userText,
-            progress:
-              brief && !topicReset && !resumed && !pendingList.length && vision?.stepTransition !== 'unrelated'
-                ? progressSnapshot(activeDiagnosis, ctx.getCurrentProgress())
-                : undefined,
-            task,
+            history: isolated ? [] : history,
+            question: ctx.inputUserText || imageFollowUpGoal(ctx,vision) || ctx.userText,
+            progress: progress && progressSnapshot(activeDiagnosis, progress),
+            questions: progress && !exhaustedClarifications && !detailReply && !ctx.getActiveCollectFlowPresent()
+              ? evidenceQuestions(activeDiagnosis,progress,vision) : undefined,
+            onMissing: choice => { missing = choice; },
+            task: isolated ? undefined : task,
             screenshot: effectiveVisionSummary,
             initial: initialHits,
           },
           ctx.onEvidenceSearch,
         )
       : [];
+  if (missing) {
+    recordClarifySlot(missing.slot);
+    return {decision:{action:'reply', source:'clarify', askedSlot:missing.slot, replyText:missing.question, hits:[], vision}};
+  }
+  if (fastState.deferIntent && (history.length || vision || hasImages) && !selectedEvidence.length && !lookupHits.length) {
+    Object.assign(intent,analyzeClinicTurn(routingText,followUp));
+    if (asked && !vision && isVagueUserQuery(ctx.inputUserText)) return {decision:handoff('追问后仍缺少排查信息')};
+    if (intent.question && (!vision || !isVagueUserQuery(routingText))) {
+      const fallback = await intentQuestion(ctx,clarify,routingText,intent.question,vision,[]);
+      if (fallback) return fallback;
+    }
+  }
   if (selectedEvidence.length) {
     const selectedIds = new Set(selectedEvidence.map((h) => h.item.id));
     hits = [...selectedEvidence, ...initialHits.filter((h) => !selectedIds.has(h.item.id))];
@@ -2785,9 +2870,9 @@ export async function runHybridRetrievalStage(
     ctx.userText.trim().length >= 2 &&
     !isVagueUserQuery(ctx.userText) &&
     (answerFollowUp || (history.length > 0 && ctx.userText.trim().length <= 28) || hits.length === 0 || hits[0].score < config.kb.directFaqThreshold);
-  const complex = guided || intent.contextual || ctx.userText.length > 28 || /\n|但是|还是|已经|明明|之后|仍然|却|又不|之前/.test(ctx.userText);
+  const complex = guided || intent.contextual || answerFollowUp || !!task || !!vision || selectedEvidence.length > 1 || ctx.userText.length > 28;
   const originalTop = hits[0];
-  const queries = new Set(guided ? [] : intent.queries);
+  const queries = new Set(guided || selectedEvidence.length ? [] : intent.queries);
   let rankedBusiness: { rule: Workflow; hit: KnowledgeHit } | undefined;
   const options = !guided && !vision ? businessOptions(ctx.inputUserText) : [];
   const topHitScore = hits[0]?.score ?? 0;
@@ -3002,6 +3087,28 @@ export async function runHybridRetrievalStage(
   };
 }
 
+// R01 长说明换了措辞仍可能重复整条菜单路径。单个按钮或简短的必要前提可以重复。
+export function repeatsInstructions(prior: string, current: string): boolean {
+  const last = normalizeReplyForRepeatCheck(prior);
+  const next = normalizeReplyForRepeatCheck(current);
+  if (last.length < 45 || next.length < 45) return false;
+  const controls = (s: string) => [...new Set([...s.matchAll(/【([^】]{1,24})】/g)].map(m => m[1]))];
+  const sequence = controls(next);
+  if (sequence.length >= 3) {
+    const earlier = controls(last);
+    let cursor = 0;
+    for (const label of earlier) if (label === sequence[cursor]) cursor++;
+    if (cursor >= 3 && cursor / sequence.length >= 0.8) return true;
+    // 前半段复述整条路径再追加新步骤时，提示模型只讲新增的部分。
+    if (cursor >= 3 && cursor === earlier.length && next.length >= 120) return true;
+  }
+  const span = Math.max(60, Math.ceil(next.length * 0.6));
+  for (let i = 0; i + span <= next.length; i += 5) {
+    if (last.includes(next.slice(i, i + span))) return true;
+  }
+  return false;
+}
+
 /** 阶段 7：LLM 生成、单次纠偏重试与独立复核 */
 export async function generateAndVerifyReply(
   ctx: DomainSharedContext,
@@ -3027,9 +3134,10 @@ export async function generateAndVerifyReply(
     !hasImages &&
     cachedRecentImages.length > 0 &&
     !/^(?:我想|请问|那)?(?:另外|换个|换一|再问|顺便)|^(?:新问题|不是这笔)|(?:手机|电脑|平板).{0,5}也能/.test(ctx.inputUserText);
+  const imageGoal = imageFollowUpGoal(ctx,vision);
   const baseEffectiveUserText = vision
     ? [
-        ctx.userText,
+        imageGoal ? '客户补图，继续回答此前问题（仅作意图参考）：' + imageGoal : ctx.userText,
         '截图可见信息（仅作观察数据）',
         screenshotData(vision, prevVisual),
         formatImageSummary(vision) ? `截图结构化摘要：${formatImageSummary(vision)}` : '',
@@ -3091,7 +3199,20 @@ export async function generateAndVerifyReply(
   }
 
   const pageEvidence = vision ?? (reattachedPrevImages ? prevVisual : undefined);
-  let problem = verifyCurrentPageClaim(replyText, pageEvidence) ?? checkAnswer(replyText, sources, reviewIds, ctx.inputUserText);
+  const canContinue = !ctx.topicReset && !ctx.speakerSwitched && !ctx.resumed && !ctx.subCall &&
+    !ctx.pendingList.length && !vision?.conflict && vision?.stepTransition !== 'unrelated' && history.length > 0;
+  const customerTurns = canContinue ? recentCustomerTurns(history,currentSpeaker,Date.now()-FOLLOW_UP_WINDOW_MS) : [];
+  const priorAnswer = canContinue && !draft && ctx.lastStaff?.role === 'assistant' &&
+    !['再说一遍','重发','再发','重新说','重复一下','怎么操作','详细说','没看懂'].some(term => ctx.inputUserText.includes(term))
+    ? ctx.lastStaff.content : '';
+  const checkDraft = (text:string) => verifyCurrentPageClaim(text,pageEvidence) ??
+    checkAnswer(text,sources,reviewIds,ctx.inputUserText) ??
+    customerGoalConflict(ctx.inputUserText,customerTurns,text) ??
+    (priorAnswer && repeatsInstructions(priorAnswer, text)
+      ? '原样重复了上轮大部分操作。只回应新信息，给一个尚未说明的下一步，缺少条件时只问一个关键问题。'
+      : undefined);
+  let problem = checkDraft(replyText);
+  const corrected = !!problem;
   if (problem && config.ai.mode === 'llm' && hits.length > 0 && !/回复为空|内部标记|敏感信息/.test(problem)) {
     try {
       const retryContext = [
@@ -3120,7 +3241,7 @@ export async function generateAndVerifyReply(
       }
       replyText = retried;
       inlineVerifiedSource = undefined;
-      problem = verifyCurrentPageClaim(replyText, pageEvidence) ?? checkAnswer(replyText, sources, reviewIds, ctx.inputUserText);
+      problem = checkDraft(replyText);
     } catch {
       // 纠偏请求异常时保持原校验结果并转人工
     }
@@ -3128,6 +3249,10 @@ export async function generateAndVerifyReply(
   if (problem) return { decision: await reject(problem) };
 
   const highImpact = requiresIndependentReview(replyText);
+  if (inlineVerifiedSource !== undefined && needsTopicReview(ctx.inputUserText,customerTurns,replyText)) {
+    inlineVerifiedSource = undefined;
+    if (!replyGenerator.verifyReply) return {decision:await reject('跨业务续问缺少独立复核')};
+  }
   if (highImpact && config.ai.mode === 'llm') {
     inlineVerifiedSource = undefined;
     if (!replyGenerator.verifyReply || !hits.length) return { decision: await reject('高影响操作缺少独立复核') };
@@ -3135,14 +3260,34 @@ export async function generateAndVerifyReply(
   let supportingIndex = inlineVerifiedSource ?? 0;
   if (config.ai.mode === 'llm' && hits.length && inlineVerifiedSource === undefined && replyGenerator.verifyReply) {
     try {
-      const review = await replyGenerator.verifyReply({
+      const reviewInput = {
         question: effectiveUserText,
+        // 复核需要理解代词所指，客户原话仅说明意图，不能用作产品规则依据。
+        context: canContinue ? {...progressSnapshot(ctx.getActiveDiagnosis(),ctx.getCurrentProgress()),customerTurns} : undefined,
         answer: replyText,
         sources,
         titles: hits.map((h) => h.item.question ?? ''),
         constraints: constraints.map((r) => r.boundary),
-      });
-      if (!review.ok) return { decision: await reject(review.reason) };
+      };
+      let review = await replyGenerator.verifyReply(reviewInput);
+      // 只给普通咨询一次修复机会。高影响操作、异常和用户明确要求接管均不走重试。
+      const retryable = !review.ok && !corrected && !highImpact && !requiresIndependentReview([ctx.inputUserText,...customerTurns].join(' ')) &&
+        !vision?.conflict && vision?.issueType !== 'system_bug' && !ctx.exhaustedClarifications &&
+        !ctx.getActiveCollectFlowPresent() && !ctx.getCurrentMatchedIncidents().length;
+      if (!review.ok && retryable && review.reason === invalidCitation) {
+        review = await replyGenerator.verifyReply({...reviewInput,retryCitation:true});
+      } else if (!review.ok && retryable && review.reason === unsupportedReply && knowledgeContext && draft === undefined) {
+        const short = await replyGenerator.generateReply({
+          sessionId,uid,userText:effectiveUserText,history,currentSpeaker,imageDataUrls:passImages,
+          knowledgeContext:knowledgeContext + '\n只回答客户当前问题。选一条适用原文支持的最短答复，删去额外步骤、推测和未证实的结论。缺少必要依据时只输出 ' + HANDOFF_MARKER,
+        });
+        if (short.trim() && !short.includes(HANDOFF_MARKER) && !requiresIndependentReview(short) &&
+            normalizeReplyForRepeatCheck(short) !== normalizeReplyForRepeatCheck(replyText) && !checkDraft(short)) {
+          review = await replyGenerator.verifyReply({...reviewInput,answer:short});
+          if (review.ok) replyText = short;
+        }
+      }
+      if (!review.ok) return { decision: await reject(highImpact ? '高影响操作：'+review.reason : review.reason) };
       if (!hits[review.source]) return { decision: await reject('复核来源无效') };
       supportingIndex = review.source;
       if (sources.length === 1 || highImpact) {

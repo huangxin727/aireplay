@@ -183,3 +183,142 @@ test('R27 盘亏填实物数，盘点报损不重复，区分过期和原单异�
     assert.equal(confirmedGuidance({ text }), undefined);
   }
 });
+
+test('R28 客户问出入库率后连续补图，沿用查看目标，不询问重复信息', async()=>{
+  const ask=conversation();
+  const start=await ask('我想问一下从我这边能看见出入库率吗');
+  assert.match(start.replyText,/云诊里看不到.*码上放心/);
+  const rate=screen({module:'医保与追溯码',page:'码上放心',state:'入库自验证率 6.24% 出库自验证率 97.1%'});
+  const first=await ask('',rate);
+  assert.match(first.replyText,/追溯码合规中心.*药品品种数据概况.*未上传/);
+  const second=await ask('',{...rate,stepTransition:'next_step',pageTitle:'药品品种数据概况'});
+  assert.equal(second.action,'reply',second.reason);
+  assert.notEqual(first.replyText,second.replyText);
+  assert.doesNotMatch(second.replyText,/？|上传记录|商品盘存/);
+});
+
+test('R28 出库率不套入库指标，客户纠正数字后不倒推上传结论',async()=>{
+  const ask=conversation();
+  const first=await ask('这个本企业出库自验证率按正常应该是100%呀，我查了我都入库了');
+  assert.match(first.replyText,/出库自验证率.*药品品种数据概况/);
+  const next=await ask('不是，是97那个，97.1%');
+  assert.equal(next.action,'reply',next.reason);
+  assert.doesNotMatch(next.replyText,/入库自验证率|说明.*上传|补传/);
+  const inbound=conversation();
+  assert.match((await inbound('码上放心入库自验证率怎么提升')).replyText,/入库自验证率/);
+  assert.match((await inbound('都是扫码出库为什么还提升不了')).replyText,/出库自验证率.*未上传明细/);
+  for (const text of ['单笔上传记录怎么看','上传失败如何重新上传','库存周转率','自验证率低能不能删除单据'])
+    assert.equal(confirmedGuidance({text}),undefined,text);
+});
+
+test('R29 从职责追问到手机拍照入库，不引入盘点或电脑端路径',async()=>{
+  const ask=conversation();
+  const first=await ask('药，主要是她负责进出的');
+  assert.equal(first.askedSlot,'actionGoal');
+  const next=await ask('他想手机拍照入库');
+  assert.match(next.replyText,/手机.*【库存】.*【拍单入库】/);
+  assert.doesNotMatch(next.replyText,/电脑|盘点|采购入库|？/);
+  for(const text of ['手机拍照入库失败','电脑怎么拍单入库','手机拍单入库已入库了想修改','手机拍单入库重复入库'])
+    assert.equal(confirmedGuidance({text}),undefined,text);
+});
+
+test('R28 从未验证筛选页进入概况，记住查看比例的目标，不套单笔上传', async()=>{
+  const ask=conversation();
+  await ask('我想问一下从我这边能看见出入库率吗');
+  const list=await ask('',screen({module:'医保与追溯码',page:'码上放心',pageTitle:'上下游出入库单',state:'筛选条件 未验证',summary:'左侧有追溯合规中心'}));
+  assert.match(list.replyText,/追溯合规中心.*药品品种数据概况/);
+  assert.doesNotMatch(list.replyText,/商品销售|上传记录/);
+  const ratio=await ask('',screen({page:'码上放心',state:'本企业出库自验证率',pageTitle:'药品品种数据概况'}));
+  assert.match(ratio.replyText,/未上传明细/);
+  assert.doesNotMatch(ratio.replyText,/云诊里看不到/);
+  assert.equal(confirmedGuidance({text:'',state:{workflowId:'R28',updatedAt:1},image:screen({page:'码上放心',popupErrorText:'上传失败'})}),undefined);
+});
+
+test('R01 纯问候不转接，不抢带有实际问题的消息',async()=>{
+  const ask=conversation();
+  assert.equal((await ask('有老师在吗')).source,'greeting');
+  assert.match((await ask('码上放心入库自验证率怎么提升')).replyText,/药品品种数据概况/);
+  assert.notEqual((await conversation()('有老师在吗，手机怎么拍单入库')).source,'greeting');
+});
+
+test('R01 打印改名仅给姓名不能推定已收费，退货类型不明不指导患者退药',async()=>{
+  const ask=conversation();
+  const one=await ask('打印结果，怎么把名字修改一下，重新打印');
+  assert.equal(one.askedSlot,'docType');
+  const next=await ask('原姓名改成新姓名');
+  assert.equal(next.action,'handoff');
+  assert.doesNotMatch(next.replyText||'',/重新收费|退药|退费/);
+  const refund=await conversation()('退货收到，可以退款了吧？');
+  assert.equal(refund.source,'clarify');
+  assert.match(refund.replyText,/患者.*供应商.*设备/);
+});
+
+test('R30 只在码上放心网页入库可补录，追问同一笔去重不重复问状态', async () => {
+  const ask = conversation();
+  const first = await ask('我这个单号已经在码上放心网页成功入库了，你们平台的上游推送单还是显示未入库');
+  assert.match(first.replyText!, /云诊还没入库.*补录.*去重/);
+  const next = await ask('那会不会出现同一批药品两个单据？');
+  assert.match(next.replyText!, /同步到码上放心.*平台会去重/);
+  assert.notEqual(next.replyText, first.replyText);
+  assert.match((await conversation()('云诊入库后还要在码上放心入库吗？')).replyText!, /只需在云诊入库.*同步到码上放心/);
+  const supplier = conversation();
+  await supplier('云诊入库后还要在码上放心入库吗？');
+  assert.match((await supplier('我还没有入，大部分是药师帮入库')).replyText!, /药师帮.*供应商维护.*补齐/);
+});
+
+test('R30 云诊已入库、单据报错和关闭同步不承诺去重或重复录入', () => {
+  for (const text of ['云诊已经入库，码上放心网页显示未入库', '码上放心网页已经入库，云诊同步失败',
+    '关闭了追溯码入库开关还会同步到码上放心吗', '码上放心批量同步历史库存怎么入库']) {
+    assert.notEqual(confirmedGuidance({text})?.id, 'R30');
+  }
+});
+
+test('R31 问诊字段只解释设置，混合临床和明确转人工需求保留拦截', async () => {
+  const both = await conversation()('系统问诊，没有填写过敏史那位置，也没有智能审方，药开的冲突或者剂量不对，都有提示');
+  assert.match(both.replyText!, /问诊模式.*勾选.*过敏史.*智能审方默认开启/);
+  assert.doesNotMatch((await conversation()('问诊过敏史在哪填写')).replyText!, /智能审方/);
+  assert.match((await conversation()('智能审方默认开启吗')).replyText!, /^智能审方默认开启/);
+  for (const text of ['问诊过敏史在哪填写，有过敏史能吃什么药？','有过敏史可以用阿莫西林吗',
+    '问诊过敏史怎么显示，帮我转人工','智能审方怎么开启，儿童用量多少合适？']) {
+    assert.equal((await conversation()(text)).action, 'handoff', text);
+  }
+});
+
+test('R01 客户表示好了但没用熟练时结束引导，保留未解决及换题', async () => {
+  const ask = conversation();
+  await ask('问诊过敏史在哪里填写');
+  assert.equal((await ask('好了,谢谢,还是没用熟练[抱拳]')).action, 'silent');
+  const {classifyResolutionFeedback} = await import('../src/ai/resolutionFeedback.js');
+  assert.equal(classifyResolutionFeedback('试过了，还是没用'), 'explicit_unresolved');
+  assert.notEqual(classifyResolutionFeedback('谢谢，我还没用熟练，怎么打印？'), 'ack_thanks');
+});
+
+test('R32 效期预警统一设置，不把截图角标当成预警天数或更改批次效期', async () => {
+  const ask = conversation();
+  const first = await ask('效期武警能设置吗？设置三个月提示', screen({pageTitle:'库存信息',summary:'最近有效期 30'}));
+  assert.match(first.replyText!, /默认.*三个月.*统一.*管理.*库存设置.*预警周期.*保存/);
+  assert.doesNotMatch(first.replyText!, /30天|单个药品/);
+  assert.match((await ask('怎样设置')).replyText!, /已经是三个月.*不用改/);
+  assert.notEqual(confirmedGuidance({text:'怎么改最近有效期'})?.id,'R32');
+});
+
+test('R33 历史库存按原发货单导入，不能和单笔去重或已入库混淆', async () => {
+  const ask = conversation();
+  assert.match((await ask('码上放心的库存怎么与光谱同步？')).replyText!, /发货单导入.*同一供应商/);
+  assert.match((await ask('码上放心的订单在哪里下载')).replyText!, /供应商和日期.*云诊没入库/);
+  assert.match((await ask('没有新采购，想把码上放心平台的货跟光谱库存同步')).replyText!, /原来的货.*拦截重复上传/);
+  assert.notEqual(confirmedGuidance({text:'云诊已经入库了，码上放心历史库存一起入库吗'})?.id,'R33');
+});
+
+test('R34 有码采集，手机卡住重启后仍失败转人工，电脑不套用', async () => {
+  const ask = conversation();
+  assert.match((await ask('注射器和输液器也要追溯码吗，录不进去就结不了账')).replyText!, /有追溯码.*可以扫/);
+  assert.match((await ask('点确定没反应',screen({terminal:'手机',module:'医保与追溯码'}))).replyText!, /重启.*App/);
+  assert.equal((await ask('手机重启了还是不行')).action, 'handoff');
+  const again = conversation();
+  await again('手机上注射器追溯码点确定没反应');
+  assert.match((await again('手机不行，电脑可以')).replyText!, /重启后/);
+  assert.equal((await again('是的')).action, 'handoff');
+  assert.notEqual(confirmedGuidance({text:'电脑上输液器追溯码点不动'})?.id,'R34');
+  assert.notEqual(confirmedGuidance({text:'注射器追溯码点不动，手机已经扣款'})?.id,'R34');
+});

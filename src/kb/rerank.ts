@@ -19,6 +19,21 @@ export function exactQuestion(text:string, hit:KnowledgeHit) {
   return Boolean(key(text)) && key(text)===key(question(hit));
 }
 
+function conflicts(q:string,requested:string[],full:string,title:string) {
+    const device=requested.length===1?requested[0]:undefined;
+    const terminalConflict=device && !full.includes(device) && devices.some(t=>full.includes(t));
+    const printTask = /打印病历|病历打印/.test(q) && !/格式|设置|调整|字体|模板|不显示|历史|调试|纸张/.test(q);
+    const wrongCode = /医保编码|医保代码/.test(q) && /药品|药物|药材|诊疗项目/.test(q)
+      && /医生医保代码|医师医保代码/.test(full) && !/药品|药物|药材|诊疗项目/.test(full);
+    return wrongCode || terminalConflict || (printTask && /资料设置|格式|历史/.test(title));
+}
+
+// 查证工具已经按语义选过资料，只做终端、业务冲突过滤，不再用关键词打分重排。
+export function compatibleEvidence(text:string, hit:KnowledgeHit) {
+  const q=clean(text), title=clean(question(hit));
+  return !conflicts(q,devices.filter(t=>q.includes(t)),title+clean(hit.item.answer || hit.item.content),title);
+}
+
 export function rankCandidates(text:string, hits:KnowledgeHit[], limit:number): KnowledgeHit[] {
   const q=clean(text);
   const terms=specifics.filter(t=>q.includes(t));
@@ -30,11 +45,7 @@ export function rankCandidates(text:string, hits:KnowledgeHit[], limit:number): 
     const body=clean(hit.item.answer || hit.item.content);
     const full=title+body;
     const device=requested.length===1?requested[0]:undefined;
-    const terminalConflict=device && !full.includes(device) && devices.some(t=>full.includes(t));
-    const printTask = /打印病历|病历打印/.test(q) && !/格式|设置|调整|字体|模板|不显示|历史|调试|纸张/.test(q);
-    const wrongCode = /医保编码|医保代码/.test(q) && /药品|药物|药材|诊疗项目/.test(q)
-      && /医生医保代码|医师医保代码/.test(full) && !/药品|药物|药材|诊疗项目/.test(full);
-    const conflict = wrongCode || terminalConflict || (printTask && /资料设置|格式|历史/.test(title));
+    const conflict = conflicts(q,requested,full,title);
     const overlap=terms.reduce((sum,t)=>sum+(title.includes(t)?1:body.includes(t)?0.65:0),0)/Math.max(terms.length,1);
     const action = ['同时','退药','退费','发药','采集','导入','修改','设置','补录'].find(t=>q.includes(t));
     const mismatch = action && !full.includes(action) ? 0.16 : 0;

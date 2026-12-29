@@ -1409,6 +1409,14 @@ const ticketSetup = () => ({...serviceSetup(),store:new InMemorySessionStore(),
 const receipt = {module:'未知',page:'未知',summary:'门诊挂号凭证的实物照片，客户咨询如何修改打印版式（从50改为80）',
   reason:'',errorText:'',issueType:'need_more_info'} as const;
 
+test('R16 收费小票续问共享打印机，不继承 AI 额外提到的挂号小票', async()=>{
+  const bot = new ReplyOrchestrator(ticketSetup());
+  bot.recordExchange('thermal','收费小票怎么配热敏打印机','在收费设置打印机。另提醒，挂号小票只支持58mm。');
+  const d = await bot.decide({sessionId:'thermal',uid:'u',userText:'多台电脑想共用一台热敏打印机'});
+  assert.ok(!d.workflowIds?.includes('挂号小票'));
+  assert.doesNotMatch(d.replyText ?? '',/挂号预约|候诊/);
+});
+
 test('R16 挂号凭证实拍图和单独催问，分步补充、无问诊配图、连续催问不重发', async()=>{
   const deps = ticketSetup();
   const bot = new ReplyOrchestrator({...deps,visionAnalyzer:{async analyze(){return receipt}}});
@@ -1570,4 +1578,47 @@ test('R18 收费小票收费员取自登录账号，文字、补图、短答均�
   assert.ok(checkAnswer('在打印设置里可以修改收费员。',[],[],input.userText));
   for(const q of ['收费员权限怎么改','收费小票纸张怎么改','收费员如何修改小票模板','收费员统计怎么筛选','收据上怎么隐藏收费员','挂号小票怎么打印','怎么修改收费员的密码'])
     assert.equal(receiptCashierReply(q,undefined,'收费小票里的收费员怎么改'),undefined,q);
+});
+
+test('R07 同轮说明已经发药也核对过变动记录，不重复要求核对或发药',async()=>{
+ const ask=serviceConversation();
+ const first=await ask('movement','处方开了 收费后 库存不减少');
+ assert.match(first.replyText,/发药记录/);
+ const next=await ask('movement','发药了 库存里面的变动记录也没有变化');
+ assert.equal(next.action,'handoff');
+ assert.match(next.reason,/变动记录/);
+});
+
+test('R05 退费导航后补图仍找不到入口，先区分原单和按钮',async()=>{
+ const store=new InMemorySessionStore();
+ const bot=new ReplyOrchestrator({...serviceSetup(true),store,
+  replyGenerator:{async generateReply(){return '[NEED_HANDOFF]'}},
+  visionAnalyzer:{async analyze(){return {module:'收费与药房',page:'收费单',summary:'收费列表',state:'零售收费列表',reason:'',errorText:'',issueType:'user_operation'};}}});
+ const sessionId='refund-nav',uid='u';
+ const userText='老师，退费在哪退';
+ const first=await bot.decide({sessionId,uid,userText,deferState:true});
+ assert.equal(first.action,'reply');
+ bot.recordExchange(sessionId,userText,first.replyText,undefined,false,undefined,{workflowIds:first.workflowIds});
+ const next=await bot.decide({sessionId,uid,userText:'没有啊',images:['data:image/png;base64,AA=='],deferState:true});
+ assert.equal(next.action,'reply',next.reason);
+ assert.match(next.replyText,/没找到.*单.*没看到.*退费/);
+ assert.equal(next.askedSlot,'billCheck');
+});
+
+test('R06 整单议价连续确认只答当前一步，收款后不复用未收款路径',()=>{
+  const first=billingStep('那个整单议价怎么改呢？只能改单独的每项么');
+  assert.ok(first && 'text' in first);
+  const state={updatedAt:1,billing:{task:'price' as const},lastReply:first.text};
+  const second=billingStep('对的 不然我每次都要改单独的项目比较麻烦',state);
+  assert.ok(second && 'text' in second);
+  assert.match(second.text,/不用逐项改/);
+  state.lastReply=second.text;
+  const third=billingStep('哦哦好的好的要先点收费才能改是吧',state);
+  assert.ok(third && 'text' in third);
+  assert.match(third.text,/打开弹窗.*先别确认收款/);
+  assert.deepEqual(third.sources,['limit','price']);
+  for(const payment of ['paid','partial','owed'] as const){
+    const unsafe=billingStep('先点收费吗',{...state,billing:{task:'price',payment}});
+    if(unsafe && 'text' in unsafe)assert.notEqual(unsafe.text,third.text);
+  }
 });

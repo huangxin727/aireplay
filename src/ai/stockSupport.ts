@@ -788,6 +788,8 @@ export function stockSupport(
         break;
       case 'twoOrders':
       case 'dispensed':
+        if (wasSold && t.includes('变动记录') && absent.test(t) && !trace)
+          return transfer('已确认发药，变动记录没有对应出库明细，请保留原单核对库存流水，避免重复发药');
         if (/未发药|没发药|没有发药|没找到|没有记录|查不到/.test(t))
           return transfer('收费后未确认发药记录，请核对收费单与发药状态，避免重复发药');
         if (/已(?:经)?发药|发药了|有发药记录/.test(t)) return ask(stock, 'movement');
@@ -1092,7 +1094,7 @@ export function stockSupport(
     return ask(stock, 'stockStage');
   if (
     /收费|发药|销售/.test(t) &&
-    /库存.{0,5}(?:没变|没有变|没扣|没有扣|没减|没有减|未减少)/.test(t) &&
+    /库存.{0,5}(?:没变|没有变|没扣|没有扣|没减|没有减|未减少|不减少)/.test(t) &&
     !/码上放心|医保|诊疗项目|挂单/.test(t)
   ) {
     return ask(

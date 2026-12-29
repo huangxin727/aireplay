@@ -122,7 +122,7 @@ export function billingFacts(previous: BillingProgress | undefined, text: string
   const prev = cleanBillingProgress(previous);
   let task = prev?.task;
   if (prev?.task === 'kind' && /患者|顾客|门店|卖出|零售/.test(t)) task = 'refund';
-  else if (/退货退款|退款退货/.test(t) && !/码|库存|采购/.test(t)) task = 'kind';
+  else if (t.includes('退货') && t.includes('退款') && !/码|库存|采购|设备|机器|试剂/.test(t)) task = 'kind';
   else if (/退费.*(?:信息|记录|明细|流水)|查.*退费商品/.test(t)) task = 'records';
   else if (/应收.*实收|实收.*应收|还显示要收|剩下.*不收/.test(t)) task = 'balance';
   else if (

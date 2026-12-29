@@ -326,3 +326,244 @@ test('R14 只看到库存列表规格不能引导删档重建，禁止性提醒�
   }
   assert.doesNotMatch(checkAnswer('库存里的包装规格还需核对，先别删药品档案。',[],[])??'',/重建/);
 });
+
+import { evidenceQuestions } from '../src/ai/taskAgent.js';
+import { rankEvidence } from '../src/ai/evidenceAgent.js';
+import { recentCustomerTurns } from '../src/ai/taskAgent.js';
+
+test('R01 复核短句只补充最近两轮同一客户的脱敏原话，遇换人中止',()=>{
+  const user=(content:string,speaker='甲')=>({role:'user' as const,speaker,content,timestamp:1});
+  const history=[user('原话'),user('检验出不来'),{role:'assistant' as const,content:'发货单',timestamp:2},user('黄灯亮了')];
+  assert.deepEqual(recentCustomerTurns(history,'甲'),['检验出不来','黄灯亮了']);
+  assert.deepEqual(recentCustomerTurns(history,'乙'),[]);
+  assert.deepEqual(recentCustomerTurns([...history,user('另一个问题','乙'),user('下一步')],'甲'),['下一步']);
+  assert.doesNotMatch(recentCustomerTurns([user('手机号：13900001111')],'甲').join(),/13900001111/);
+});
+
+test('R01 查阅通用条目后可再查实际任务进度，最后一轮只允许选择',async()=>{
+  const snapshot = progressSnapshot({updatedAt:1,terminal:'手机'}, {at:1,facts:{},tried:['刷新页面'],suggested:[]});
+  const messages = [
+    {tool_calls:[call('read_reference',{id:'R08'})]},
+    {tool_calls:[call('inspect_progress',{})]},
+    {content:'{"ids":["R08"]}'},
+  ];
+  const toolsEnabled:boolean[]=[];
+  const hits = await findEvidence({kb, question:'在手机上，弄过了，怎么还看不到？', minScore:0, history:[],
+    progress:snapshot,generator:{async generateReply(){throw Error('不应在查证时生成回复')},async callEvidenceTools(input){
+      return runToolCallingLoop({...input,model:'test',finalize:{instruction:'选择依据'},maxSteps:3,maxCalls:3,
+        client:{chat:{completions:{async create(body){
+          toolsEnabled.push(Boolean(body.tools));
+          return {choices:[{message:messages.shift()}]} as never;
+        }}}}});
+    }}});
+  assert.deepEqual(toolsEnabled,[true,true,false]);
+  assert.equal(hits[0]?.item.id,'rule:R08');
+  assert.equal(referenceDraft(hits,hits[0]),undefined);
+});
+
+test('R01 图中已知、已问和明确无报错的条件不能让模型再次选择',()=>{
+  const brief:TaskBrief={at:1,facts:{},tried:[],suggested:[],noError:true};
+  const options=evidenceQuestions({updatedAt:1,askedSlots:['docType'],billing:{task:'price',payment:'partial'}},brief,
+    {terminal:'手机',pageTitle:'零售收费',issueType:'user_operation',module:'收费',errorText:'',summary:'',reason:''});
+  for(const key of ['terminal','page','docType','errorText','orderStatus'])assert.equal(options.has(key),false,key);
+  assert.equal(evidenceQuestions({updatedAt:1,fromStaff:true},brief).size,0);
+});
+
+test('R01 只接受实际读取过的本轮追问选项，工具不能自拟话术或同时下达操作',async()=>{
+  const state={updatedAt:1,terminal:'手机' as const};
+  const progress:TaskBrief={at:1,facts:{},tried:[],suggested:[]};
+  const questions=evidenceQuestions(state,progress);
+  assert.ok(questions.has('page'));
+  for(const [args,data,ok] of [
+    [{},{ids:[],missing:'page'},true],
+    [{},{ids:[],missing:'terminal'},false],
+    [{sessionId:'another'},{ids:[],missing:'page'},false],
+    [{},{ids:[],missing:'点击退费'},false],
+    [{},{ids:['R04'],missing:'page'},false],
+    [null,{ids:[],missing:'page'},false],
+  ] as const) {
+    const asked:string[]=[];
+    const hits=await findEvidence({kb,question:'入口不见了',minScore:0.1,history:[],progress:progressSnapshot(state,progress),questions,
+      onMissing:x=>asked.push(x.question),generator:{async generateReply(){return '';},callEvidenceTools:invoke(
+        {tool_calls:[args?call('inspect_progress',args):call('read_reference',{id:'R04'})]}, {content:JSON.stringify(data)},
+      )}});
+    assert.deepEqual(hits,[]);
+    assert.deepEqual(asked,ok?[questions.get('page')]:[]);
+  }
+});
+
+test('R01 语义选择按工具选取的顺序保留，不混入泛匹配章节，不绕过终端冲突',()=>{
+  const hit=(id:string,title:string,score:number)=>({item:{id,question:title,content:title,source:'手册',isFaq:false},score});
+  const hits=[hit('a','收费退费',0.99),hit('b','原单操作',0.25),hit('c','电脑配置',1),hit('d','移动端步骤',0.4)];
+  assert.deepEqual(rankEvidence('手机收费问题',hits,[hits[1],hits[3],hits[2]],4).map(h=>h.item.id),['b','d']);
+  assert.equal(rankEvidence('收费退费',hits,[hits[1]],4)[0].item.id,'a');
+});
+
+test('R01 本轮可先查排障进度选一个缺失条件，下一轮不能再问相同条件',async()=>{
+  const config=loadConfig();
+  Object.assign(config.kb,{enabled:true,dir:'',evidenceToolsEnabled:true});
+  config.ai.mode='llm';
+  const bot=new ReplyOrchestrator({config,kbRetriever:kb,store:new InMemorySessionStore(),replyGenerator:{
+    async generateReply(){return '[NEED_HANDOFF]';},callEvidenceTools:inspect({ids:[],missing:'page'})
+  }});
+  const sessionId='no-repeat',uid='u',userText='以前那个位置一点就能看，现在怎么也找不到入口了';
+  const first=await bot.decide({sessionId,uid,userText,deferState:true});
+  assert.equal(first.askedSlot,'page');
+  bot.recordExchange(sessionId,userText,first.replyText,undefined,false,undefined,{clarification:true,askedSlot:first.askedSlot});
+  const next=await bot.decide({sessionId,uid,userText:'就在问诊页面，之前的记录没有了',deferState:true});
+  assert.notEqual(next.askedSlot,'page');
+  assert.notEqual(next.replyText,first.replyText);
+});
+
+test('R25 续费与明确高风险操作优先分流，工具不参与放行',async()=>{
+  const config=loadConfig();
+  config.ai.mode='llm';
+  Object.assign(config.kb,{enabled:true,dir:'',evidenceToolsEnabled:true});
+  let calls=0;
+  const bot=new ReplyOrchestrator({config,kbRetriever:kb,store:new InMemorySessionStore(),replyGenerator:{
+    async generateReply(){return '';},async callEvidenceTools(){calls++; return undefined;}
+  }});
+  for(const [i,userText] of ['软件续费在哪','已销售出库漏扫追溯码，能把码删掉吗','药物一起吃有配伍禁忌吗'].entries()) {
+    const d=await bot.decide({sessionId:'risk'+i,uid:'u',userText,deferState:true});
+    assert.equal(d.action,'handoff',userText);
+  }
+  assert.equal(calls,0);
+});
+
+test('R12 监管对接需要客户明确点名，不能从已入驻或上一条草稿误选',async()=>{
+  for (const [text,role,ok] of [
+    ['入驻了','assistant',false],['入驻了','user',true],['这个药监局要如何对接','assistant',true],
+  ] as const) {
+    const hits=await findEvidence({kb,question:text,minScore:0.1,history:[{role,content:'码上放心怎么对接药监局？',timestamp:1}],
+      generator:{async generateReply(){return ''},callEvidenceTools:invoke(
+        {tool_calls:[call('read_reference',{id:'R12'})]},{content:'{"ids":["R12"]}'},
+      )}});
+    assert.equal(hits.length,ok?1:0);
+  }
+});
+
+test('R01 未核实字段含义和强制采集条件时不引导绕过检查',()=>{
+  assert.match(checkAnswer('把周转天数改成90天',[],[],'效期提前三个月提醒') ?? '',/周转天数/);
+  assert.match(checkAnswer('取消强制拦截就能结账',[],[],'点确定没反应') ?? '',/拦截/);
+  assert.doesNotMatch(checkAnswer('先别取消强制拦截。',[],[]) ?? '',/拦截/);
+});
+
+test('R01 客户表示稍等时保留进度，不追问、不触发检索',async()=>{
+  const store=new InMemorySessionStore(),config=loadConfig();
+  Object.assign(config.kb,{enabled:true,dir:'',evidenceToolsEnabled:true});
+  config.ai.mode='llm';
+  let calls=0;
+  const bot=new ReplyOrchestrator({config,store,kbRetriever:kb,replyGenerator:{
+    async generateReply(){return '';},async callEvidenceTools(){calls++;return undefined}
+  }});
+  bot.recordExchange('later','之前的记录在哪看','在问诊页面查看历史处方。');
+  const d=await bot.decide({sessionId:'later',uid:'u',userText:'OK 等一下哈',deferState:true});
+  assert.equal(d.action,'silent');
+  assert.equal(d.resolved,false);
+  assert.equal(calls,0);
+});
+
+import {generateAndVerifyReply, type DomainSharedContext, type ClarifyHelpers} from '../src/ai/domainFastPaths.js';
+import {customerGoalConflict, invalidCitation, unsupportedReply, reviewResponse} from '../src/ai/answerCheck.js';
+import {screenshotGoal} from '../src/ai/taskAgent.js';
+
+test('R01 连续图片找到同一发言人的问题，不能引用旧图状态、客服建议或其他发言人',()=>{
+  const user=(content:string,speaker='甲',timestamp=Date.now())=>({role:'user' as const,content,speaker,timestamp});
+  const goal='之前的检验报告怎么打印？';
+  const history=[user(goal),{role:'assistant' as const,content:'请去发货单查看',timestamp:Date.now()},user(''),user('')];
+  assert.equal(screenshotGoal(history,'甲'),goal);
+  assert.equal(screenshotGoal(history,'乙'),undefined);
+  assert.equal(screenshotGoal([...history,user('其他内容','乙'),user('')],'甲'),undefined);
+  assert.equal(screenshotGoal([user(goal,'甲',1)],'甲'),undefined);
+  assert.equal(screenshotGoal([...history,user('收费小票怎么打？')],'甲'),'收费小票怎么打？');
+});
+
+test('R01 联合 R16、R28 只拦截明确跨业务或用错指标的回答',()=>{
+  assert.ok(customerGoalConflict('以前黄灯都不亮',['血常规的结果出不来'],'这笔发货单还没有完成入库。'));
+  assert.ok(customerGoalConflict('多台电脑怎么连接',['打印收费小票'],'进入【挂号预约】点击打印。'));
+  assert.ok(customerGoalConflict('不是，是97那个',['本企业出库自验证率'],'入库自验证率只有6.24%。'));
+  assert.equal(customerGoalConflict('挂号小票怎么打',['打印收费小票'],'进入【挂号预约】点击打印。'),undefined);
+  assert.equal(customerGoalConflict('另外问一下发货单入库',['检验结果'],'采购入库'),undefined);
+});
+
+async function replayReview(question:string,answers:string[],reviews:string[],prior?:string,inline=false) {
+  const config=loadConfig(); config.ai.mode='llm';config.ai.inlineVerify=inline;
+  const sources=['在问诊中查看历史处方。'];
+  const logs:{answer:string;retry?:boolean}[]=[];
+  const generator:ReplyGenerator={
+    async generateReply(){return answers.shift() ?? '[NEED_HANDOFF]';},
+    async generateVerifiedReply(){return {replyText:answers.shift()!,verifiedSource:0};},
+    async verifyReply(input){
+      logs.push({answer:input.answer,retry:input.retryCitation});
+      return reviewResponse(reviews.shift() ?? '{"ok":false}',input.sources);
+    }
+  };
+  const ctx={config,replyGenerator:generator,userText:question,inputUserText:question,
+    history:prior ? [{role:'user',content:prior,timestamp:Date.now()}] : [],
+    sessionId:'offline',pendingList:[],getActiveCollectFlowPresent:()=>false,getCurrentMatchedIncidents:()=>[],
+    getActiveDiagnosis:()=>({updatedAt:1}),getCurrentProgress:()=>({at:1,facts:{},suggested:[],tried:[]}),
+    handoff:(reason:string)=>({action:'handoff',reason})} as unknown as DomainSharedContext;
+  const reject=async(reason:string)=>({action:'handoff' as const,reason,replyText:'交给同事核实',hits:[]});
+  const result=await generateAndVerifyReply(ctx,{askScreenshotOrHandoff:reject} as ClarifyHelpers,{
+    uid:'offline',hits:[{item:{id:'history',source:'手册',isFaq:false,content:sources[0]},score:1}],
+    sources,knowledgeContext:sources[0],cachedRecentImages:[],constraints:[],reviewIds:[],workflowRulesCount:0,reject,
+  });
+  return {result,logs};
+}
+const goodCitation='{"ok":true,"source":1,"quote":"查看历史处方"}';
+const badCitation='{"ok":true,"source":1,"quote":"不存在的引文"}';
+
+test('R01 复核引文不合法时仅允许一次重新核验，不能默认放行',async()=>{
+  const answer='在问诊中查看历史处方。';
+  const ok=await replayReview('之前开的方子哪里找',[answer],[badCitation,goodCitation]);
+  assert.equal(ok.result.replyText,answer);
+  assert.deepEqual(ok.logs.map(r=>r.retry),[undefined,true]);
+  const fails=await replayReview('之前开的方子哪里找',[answer],[badCitation,badCitation,goodCitation]);
+  assert.equal(fails.result.decision?.reason,invalidCitation);
+  assert.equal(fails.logs.length,2);
+});
+
+test('R01 依据不足时仅对改写过的低风险答复复核，拒绝重复答案或新增高风险动作',async()=>{
+  const first='在问诊中查看历史处方，还能打印。',short='在问诊中查看历史处方。';
+  const {result,logs}=await replayReview('以前的方子在哪看',[first,short],['{"ok":false}',goodCitation]);
+  assert.equal(result.replyText,short);
+  assert.deepEqual(logs.map(r=>r.answer),[first,short]);
+  for(const bad of [first,'直接删除','[NEED_HANDOFF]']){
+    const x=await replayReview('以前的方子在哪看',[first,bad],['{"ok":false}',goodCitation]);
+    assert.equal(x.result.decision?.reason,unsupportedReply);
+    assert.equal(x.logs.length,1);
+  }
+});
+
+test('R01 复核拒绝后不重试高风险问题或沿用高风险前文，内联引文不豁免串题',async()=>{
+  for(const [current,prior] of [['需要退药吗',''],['下一步','如何删除记录']]){
+    const x=await replayReview(current,['在问诊中查看历史处方。'],[badCitation,goodCitation],prior);
+    assert.equal(x.result.decision?.reason,invalidCitation);
+    assert.equal(x.logs.length,1);
+  }
+  const x=await replayReview('黄灯亮了',['发货单还没有完成入库。','这笔发货单待入库。'],[goodCitation],'血常规检验没有结果',true);
+  assert.equal(x.result.decision?.action,'handoff');
+  assert.equal(x.result.replyText,undefined);
+});
+
+test('R01 跨业务续问即使带有引文也重新核对目标，不直接采纳或直接拒绝',async()=>{
+  const answer='在问诊中查看历史处方。';
+  const x=await replayReview('这个怎么弄',[answer],[goodCitation],'打印小票',true);
+  assert.equal(x.logs.length,1);
+  assert.equal(x.result.replyText,answer);
+  const denied=await replayReview('这个怎么弄',[answer],['{"ok":false}'],'打印小票',true);
+  assert.equal(denied.result.decision?.action,'handoff');
+  const same=await replayReview('这个怎么弄',[answer],[],'问诊页面',true);
+  assert.equal(same.logs.length,0);
+});
+
+test('R01 长步骤更换问候语仍能识别重复，允许相同菜单下的新一步', async () => {
+  const {repeatsInstructions} = await import('../src/ai/domainFastPaths.js');
+  const steps = '请看一下电脑端【管理】里的【诊所设置】，先看看是否已经绑定了设备，再看当前账号是否和设备端一致。如果两边一致，再回到原来的检验页面看一下检验报告的状态。';
+  assert.equal(repeatsInstructions('您好，'+steps, '明白了。'+steps), true);
+  assert.equal(repeatsInstructions('进入【管理】再到【诊所设置】查看【POCT设置】。'+steps,
+    '先点【管理】左侧的【诊所设置】然后看一下【POCT设置】。已经绑定的话请再核对一下手机号是否一致，您看上面显示已经绑定了吗？'), true);
+  assert.equal(repeatsInstructions(steps, '在【诊所设置】里看一下绑定状态。'), false);
+  const path = '【管理】→【诊所设置】→【POCT设置】';
+  assert.equal(repeatsInstructions(path + steps, path + steps + '【问诊】→【检验】' + steps), true);
+});

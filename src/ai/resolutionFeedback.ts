@@ -33,7 +33,8 @@ export function questionAfterConfirmation(text:string){
  * - neutral: 普通提问或过渡短语（如“我先看看”“好的”）
  */
 export function classifyResolutionFeedback(text: string): ResolutionFeedbackKind {
-  const cleaned = (text ?? '').trim();
+  // “没用熟练”描述熟悉程度。只去掉末尾客套语，保留“还是没用”和后续新问题。
+  const cleaned = (text ?? '').trim().replace(/[，,。\s]+(?:我)?(?:还是|还)?没用熟练(?:[。！!\s]|\[抱拳\])*$/, '');
   if (!cleaned) return 'neutral';
   if (EXPLICIT_UNRESOLVED_RE.test(cleaned)) return 'explicit_unresolved';
   // 有结果、有明确解决措辞且没有新问题。只找到入口或仅致谢不满足条件。

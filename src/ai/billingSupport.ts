@@ -49,6 +49,8 @@ export function billingScreen(v?: VisionAnalysis) {
     : undefined;
 }
 const guide = (text: string, ...sources: Chapter[]) => ({ text, sources });
+const priceGuide = '整单议价只适用于还没收过钱的单。先在【管理】→【收费设置】核对是否允许整单议价。未收款时选中待收单，打开收费弹窗点【整单议价】，输入总价或折扣，点【确定】后核对实收。';
+const priceTotal = '还没收款的话，不用逐项改。在收费弹窗点【整单议价】，直接输入总价或折扣。';
 // R10 的操作依据只绑定到本分支，不能授权其他场景或模型生成的重新发药建议。
 const conditionalResume =
   '如果这笔还没退费，回【药房】打开原单，核对刚退回的药品和数量，重新发药即可。已退费或已经重新发过的，先别再发。';
@@ -590,6 +592,15 @@ export function billingStep(text: string, session?: SessionDiagnosisState, v?: V
   if (v && /执行.{0,6}\d+\s*\/\s*\d+/.test(v.state ?? '')) return;
   if (v && !billingScreen(v) && prev && !/退费|药房|退药|议价|收费/.test(t)) return;
   if (err) return; // 弹窗交给专项排障，不能借用普通操作路径绕过报错
+  // R06 沿用前一轮已核验的议价入口，仍需由调用方重新匹配正式资料。打开弹窗不等于收款。
+  if (!v && task === 'price' && prev?.task === 'price' && (!payment || payment === 'unpaid') &&
+      !session?.fromStaff && !executed && !medicine && (session?.lastReply === priceGuide || session?.lastReply === priceTotal) &&
+      !['已收','收了','收过','实收','欠费','部分','退','没找到','不能','点不了','没有','失败'].some(term=>t.includes(term))) {
+    if (t.includes('先点收费') || t.includes('先打开收费'))
+      return guide('未收款的单，先点【收费】打开弹窗，点【整单议价】改总价。先别确认收款。','limit','price');
+    if (session.lastReply === priceGuide && (t.includes('每项') || t.includes('逐项') || t.includes('单独的项目')))
+      return guide(priceTotal,'limit','price');
+  }
   if (
     prev &&
     !/患者|顾客|门店|卖出|零售|费|发药|退款|退药|还款|退了|没发|发了|开了|仅退|执行|药房|议价|单据|原单|已收|待收|已退|药品|药已|没药|没有药|收完|下一步|怎么操作|怎么改|哪里|哪儿|怎么进|在哪|灰色|点不了|没反应|怎么弄|部分|优惠|以后收|不收|补交|设置|不行|没找到|找不到|没有|没有反应|还是|^(是|否|有|没)$/.test(
@@ -635,7 +646,7 @@ export function billingStep(text: string, session?: SessionDiagnosisState, v?: V
     );
   if (task === 'kind')
     return guide(
-      '两种单据的入口不同，先别重复操作。您要处理的是患者在门店买的药，还是向供应商退回采购的药？',
+      '您说的是患者买的药、供应商的采购单，还是设备或耗材的售后订单？',
     );
   if (/^(?:没(?:有)?退费|没(?:有)?退药|退了没|退了|还没退|已经退了|退好了)[？?。！!]*$/.test(t) && !medicine)
     return guide(
@@ -772,11 +783,7 @@ export function billingStep(text: string, session?: SessionDiagnosisState, v?: V
     );
   }
   if ((task === 'price' || task === 'balance') && (!payment || payment === 'unpaid')) {
-    return guide(
-      '整单议价只适用于还没收过钱的单。先在【管理】→【收费设置】核对是否允许整单议价。未收款时选中待收单，打开收费弹窗点【整单议价】，输入总价或折扣，点【确定】后核对实收。',
-      'limit',
-      'price',
-    );
+    return guide(priceGuide,'limit','price');
   }
   if (payment === 'unpaid')
     return guide(

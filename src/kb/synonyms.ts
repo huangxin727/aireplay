@@ -73,7 +73,8 @@ export function expandColloquialQuery(correctedQuery: string): string | null {
 export function isGreetingQuery(text: string): boolean {
   const clean = text.trim();
   if (!clean || clean.length > 18) return false;
-  return /^(?:(?:老师|老板|客服|美女|帅哥|工作人员|朋友|您好|你好|请问|哈喽|嗨|hi|hello)[，,、\s]*)?(?:你好|您好|在吗|在嘛|在不在|有人吗|有人在吗|请问在吗|在呢吗|早上好|上午好|中午好|下午好|晚上好|哈喽|嗨|hi|hello|打扰一下|麻烦问一下|咨询一下|请教一下)(?:[，,。！!？?~～\s]|老师|您好|你好|啊|呀|哦|哈|呢|吗)*$/i.test(
+
+  return /^(?:(?:有?老师|老板|客服|美女|帅哥|工作人员|朋友|您好|你好|请问|哈喽|嗨|hi|hello)[，,、\s]*)?(?:你好|您好|在吗|在嘛|在不在|有人吗|有人在吗|请问在吗|在呢吗|早上好|上午好|中午好|下午好|晚上好|哈喽|嗨|hi|hello|打扰一下|麻烦问一下|咨询一下|请教一下)(?:[，,。！!？?~～\s]|老师|您好|你好|啊|呀|哦|哈|呢|吗)*$/i.test(
     clean,
   );
 }

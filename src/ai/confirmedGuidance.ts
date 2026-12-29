@@ -5,7 +5,7 @@ import type { SessionDiagnosisState } from '../store/memoryStore.js';
 import type { VisionAnalysis } from './vision.js';
 
 type Rule = keyof typeof serviceRules;
-type Advice = { id: Rule; text: string; slot?: 'traceDeletePage' } | { id: Rule; reason: string; notice: string };
+type Advice = { id: Rule; text: string; slot?: 'traceDeletePage' | 'actionGoal' } | { id: Rule; reason: string; notice: string };
 const answer = (id: Rule, text: string): Advice => ({ id, text });
 const matches = (text: string, ...terms: string[]) => mentions(text, terms);
 
@@ -325,6 +325,123 @@ function stock(t: string, state?: SessionDiagnosisState, image?: VisionAnalysis)
     return answer('R27', serviceRules.R27.loss);
 }
 
+function expiryWarning(t: string, state?: SessionDiagnosisState): Advice | undefined {
+  const { R32 } = serviceRules;
+  if (matches(t, '软件', '账号', '会员', '权限', '报错', '失败', '收不到', '没提醒', '不生效', '无法保存')) return;
+  if (state?.workflowId === 'R32' && !state.fromStaff && state.lastReply === R32.period &&
+      ['怎样设置', '怎么设置', '在哪里设置', '在哪设置', '在哪改'].includes(t.replace(/[？?。]/g, '')))
+    return answer('R32', R32.check);
+  if (matches(t, '效期', '过期', '近效') && matches(t, '预警', '提醒', '提前', '效期武警'))
+    return answer('R32', R32.period);
+}
+
+// R34 设备端未知时只给条件指引，不把再次描述卡点当成已重启。
+function consumableScan(t: string, state?: SessionDiagnosisState, image?: VisionAnalysis): Advice | undefined {
+  const { R34 } = serviceRules;
+  const follow = state?.workflowId === 'R34' && !state.fromStaff;
+  const item = matches(t, '注射器', '输液器') && matches(t, '追溯码', '采码');
+  if (!item && !follow) return;
+  if (matches(t, '支付成功', '收费成功', '重复收费', '已收费', '退款', '入库', '退药', '退费', '上传', '医保', '解绑', '删除', '改价')) return;
+  const blocked = matches(t, '没反应', '无响应', '点不动', '点不了', '不行', '卡住', '没用', '没解决', '还是一样');
+  const mobile = matches(t, '手机', 'app') || image?.terminal === '手机';
+  const checkRestart = '手机 App 重启后还是点不动吗？';
+  const tried = !matches(t, '没重启', '还没', '未重启', '如果', '怎么重启') &&
+    matches(t, '重启了', '重启过', '重启后', '重启还是', '重新打开了');
+  if ((tried && blocked && (mobile || (follow && state.lastReply?.includes('重启')))) ||
+      (follow && state.lastReply === checkRestart && !matches(t, '没重启', '还没', '未重启') &&
+        (blocked || ['是', '是的', '对', '嗯'].includes(t))))
+    return { id: 'R34', reason: '手机端耗材采码重启后仍无响应', notice: R34.transfer };
+  if (blocked && (mobile || (follow && t.includes('确定') && image?.terminal !== '电脑' && !t.includes('电脑')))) {
+    if (follow && state.lastReply?.includes(R34.restart)) return answer('R34', checkRestart);
+    return answer('R34', (item ? R34.scan : '') + (mobile ? '' : '如果是') + R34.restart);
+  }
+  if (item && !blocked) return answer('R34', R34.scan);
+}
+
+// R30 单笔去重、R33 历史发货单导入。不能根据列表“未入库”推断云诊库存。
+function inboundSync(t: string, state?: SessionDiagnosisState): Advice | undefined {
+  const { R30, R33 } = serviceRules;
+  const follow = state?.workflowId === 'R30' && !state.fromStaff;
+  const historical = state?.workflowId === 'R33' && !state.fromStaff;
+  const platform = matches(t, '码上放心', '马上放心', '放心码平台');
+  if (!follow && !historical && !platform) return;
+  if (matches(t, '已手动入库', '手工入库', '已在云诊', '云诊已', '云诊里已', '拍单入库', '开关', '关闭', '没绑定',
+    '未绑定', '没对接', '未对接', '解绑', '出库', '销售', '退货', '盘点', '删除', '撤销', '修改', '报错', '失败',
+    '异常', '差异', '不一致', '自验证率', '供应商不', '重复了', '已经重复', '换一笔', '另一笔', '没找到', '找不到', '无法导入')) return;
+  if (historical && matches(t, '没有导入吗', '没导入吗'))
+    return answer('R33', '只看两边的数据还不能确定。先看云诊的【采购入库】里有没有这笔入库单，已有的不要重复导入。');
+  if (historical && matches(t, '手动可以入库', '手动入库了', '已经手动入库'))
+    return answer('R33', '如果云诊已手动入库，这笔就不用再导入了。后续新到货直接在云诊入库即可。');
+  const stockSync = t.includes('库存') && matches(t, '同步', '导入', '批量') &&
+    matches(t, '光谱', '云诊', '历史', '存量', '以前', '原来');
+  if ((platform || historical) && (stockSync || matches(t, '批量入库', '订单在哪里下载', '平台都有数据', '一起入库'))) {
+    if (historical && state.lastReply === R33.select) return answer('R33', '原来的货也可以按发货单导入，只补云诊没有的那部分。' + R33.verified);
+    if (historical) return answer('R33', R33.select);
+    return answer('R33', R33.import);
+  }
+  if (historical && matches(t, '已验证', '验证过', '重复上传', '会重复')) return answer('R33', R33.verified);
+  if (follow && t.includes('药师帮') && matches(t, '还没入', '还没有入', '未入库', '还没开始') && !matches(t, '数量', '价格', '不对', '匹配'))
+    return answer('R26', '从药师帮进的货，直接在云诊导入药师帮订单入库即可。' + serviceRules.R26.fields);
+  const duplicate = matches(t, '两个单据', '两笔', '会重复', '会不会重', '重复吗', '去重');
+  if (follow && duplicate && state.lastReply === R30.supplement) return answer('R30', R30.duplicate);
+  if (!t.includes('入库') || !platform) return;
+  const webFirst = matches(t, '网页', '平台已', '码上放心已', '入库码上放心', '先在码上放心', '只在码上放心');
+  if (webFirst && matches(t, '未入库', '还没', '补录', '已经入库', '入库了', '入库码上放心', '已入库')) {
+    if (follow && state.lastReply === R30.supplement) return;
+    return answer('R30', R30.supplement);
+  }
+  if (matches(t, '同步', '两边', '两次', '还需要', '还要', '需要再', '上传吗') &&
+      !matches(t, '待入库', '未入库', '没有同步', '没同步', '不同步', '未同步', '历史库存', '下载', '没上传'))
+    return answer('R30', R30.normal);
+}
+
+// R28/R29 只解释查看位置，不以截图中的比例推断某笔单据已上传或允许重新入库。
+function lookupGuide(t:string, previous:string, state?:SessionDiagnosisState, image?:VisionAnalysis):Advice|undefined {
+  if (matches(t,'退费','退药','删除','补传','重新上传','怎么上传','撤销','解绑','重复入库','重新入库','盘点','报错','失败','异常','修改','无法','点不了','打不开','没反应','识别错','不识别','找不到','没有入口')) return;
+  const {R28,R29}=serviceRules;
+  const screen=[image?.pageTitle,image?.state,image?.focus,image?.summary].join(' ');
+  const metric=(s:string)=>matches(s,'自验证率','出入库验证率','出库验证率','入库验证率');
+  const follow=state?.workflowId==='R28' && !state.fromStaff;
+  const rateOnScreen=!!image && metric(screen) && (image.page==='码上放心' || screen.includes('码上放心') || follow || previous.includes('出入库率'));
+  // 自验证率续问的第一张图常停在上下游出入库单列表，“未验证”可能只是筛选条件。
+  if (follow && !t && image && (image.page==='码上放心' || screen.includes('码上放心'))) {
+    if (rateOnScreen || screen.includes('药品品种数据概况')) {
+      if (!state.lastReply?.includes('药品品种数据概况')) return answer('R28',R28.detail);
+      if (!state.lastReply.endsWith(R28.next)) return answer('R28',R28.next);
+    } else if (!state.lastReply?.includes('药品品种数据概况')) {
+      const center=screen.includes('追溯合规中心') ? '追溯合规中心' : '追溯码合规中心';
+      return answer('R28','您已打开码上放心。点左侧【'+center+'】→【药品品种数据概况】，查看入库、出库自验证率和未上传明细。');
+    }
+  }
+  const detail=matches(t,'未上传明细','未上传的明细') && (follow || t.includes('码上放心'));
+  const supplement=follow && !t && image && !image.pageTitle && (!image.page || image.page==='未知') &&
+    image.issueType==='need_more_info' && !image.state && !image.formAnomaly && previous.includes('出入库率');
+  if (metric(t) || t.includes('出入库率') || detail || supplement ||
+      (rateOnScreen && (!t || t==='这个' || t==='怎么看' || t==='这里')) ||
+      (follow && !image && matches(t,'提升','百分百','%','％','哪个页面') && !matches(t,'折扣','毛利','议价','优惠','加成'))) {
+    if (t.includes('出入库率') && !metric(t) && !rateOnScreen)
+      return answer('R28','如果您问的是码上放心的自验证率，云诊里看不到，要到【码上放心】查看。');
+    const target = t.includes('出库自验证率') && !t.includes('入库自验证率') ? '出库' :
+      t.includes('入库自验证率') && !t.includes('出库自验证率') ? '入库' : '';
+    if (!detail && !follow && !matches(t,'提升','100','未上传','为什么','怎么提高')) return answer('R28',R28.where);
+    if (follow && state.lastReply?.includes('药品品种数据概况') && !detail) {
+      if (state.lastReply.endsWith(R28.next)) return;
+      if (state.lastReply.includes('入库自验证率') && t.includes('扫码出库') && !t.includes('入库'))
+        return answer('R28','之前看的是入库自验证率。扫码出库要看【药品品种数据概况】里的出库自验证率和未上传明细，不用重复出库。');
+      return answer('R28',(target ? '这里看'+target+'自验证率。' : '') + R28.next);
+    }
+    return answer('R28',(target ? '您问的是'+target+'自验证率。' : '') + R28.detail);
+  }
+  const mobile = matches(t,'手机','app') || image?.terminal==='手机' ||
+    (!image && !matches(t,'电脑','平板','网页') && state?.terminal==='手机');
+  if (mobile && !matches(t,'电脑','平板','网页','视频','教程','未匹配','不对','不会识别','已入库','拍过','已拍','拍不了','识别不了','入库不了','入库后') &&
+      (!image || image.terminal!=='电脑') && matches(t,'拍单入库','拍照入库'))
+    return answer('R29',R29.mobile);
+  if (!image && t.includes('负责') && t.includes('药') && matches(t,'进出','出入库') &&
+      !state?.askedSlots?.includes('actionGoal') && !matches(t,'权限','账号','统计','查询','记录','设置'))
+    return {id:'R29',text:R29.action,slot:'actionGoal'};
+}
+
 export function confirmedGuidance({ text, previous = '', state, image }: Turn): Advice | undefined {
   if (image?.conflict || image?.stepTransition === 'unrelated' || image?.issueType === 'system_bug') return;
   const t = text.trim().toLowerCase().replace(/\s+/g, '');
@@ -332,6 +449,12 @@ export function confirmedGuidance({ text, previous = '', state, image }: Turn): 
   const remove = deletion(t, previous, state, image);
   if (remove) return remove;
   if (image?.hasErrorPopup || image?.popupErrorText || image?.errorText) return;
+  const consumable = consumableScan(t, state, image);
+  if (consumable) return consumable;
+  const lookup=lookupGuide(t,previous,state,image);
+  if (lookup) return lookup;
+  const sync = expiryWarning(t, state) ?? inboundSync(t, state);
+  if (sync) return sync;
   const printTogether = matches(t, '印在一张', '打在一张', '同一张', '还是一张', '一张纸', '打印到一张');
   if (
     state?.workflowId === 'R21' &&

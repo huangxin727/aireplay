@@ -231,7 +231,7 @@ function platform(t: string, last: string | undefined) {
   if (
     /码上放心/.test(t) &&
     /对接|怎么绑定|能直接连/.test(t) &&
-    !/入驻|审核|绑定了|已绑定|上传|同步|手机|失败/.test(t)
+    !/入驻|审核|绑定了|已绑定|上传|同步|手机|失败|POCT/i.test(t)
   )
     return bind(
       '平台对接',

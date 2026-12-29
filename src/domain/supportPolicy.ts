@@ -63,10 +63,21 @@ const guardrails: {id:string; terms:string[]; pattern?:RegExp; instruction:strin
   {id:'R14', terms:['拆零','包装'], instruction:'不能仅凭禁止符号或库存为零让客户删除档案。拆零记录锁定后的重建由专门流程处理。'},
   {id:'R13', terms:identifierTerms, instruction:identifierRule},
   {id:'R12', terms:['药监局'], instruction:regulatorSetting + '开通对接不代表监管方已收到某笔数据。'},
+  {id:'R28', terms:['自验证率','出入库验证率','出入库率'], instruction:serviceRules.R28.where + serviceRules.R28.detail + '不能凭比例推断单据状态。'},
+  {id:'R29', terms:['拍单入库','拍照入库'], instruction:serviceRules.R29.mobile + '仅适用于手机端的操作入口。'},
+  {id:'R30', terms:['码上放心入库','入库同步','入库去重'], instruction:serviceRules.R30.normal + serviceRules.R30.supplement},
   {id:'R11', terms:['单位录错','包装单位填错'], pattern:/支.{0,6}成.{0,4}盒/, instruction:'先区分采购入库和销售发药。' + packCorrection.purchase + packCorrection.sale},
 ];
+function matchingGuardrails(text:string) {
+  return guardrails.filter(g=>mentions(text,g.terms) || g.pattern?.test(text));
+}
+// 监管对接和档案标识需要客户自己提到对应对象。助手之前提出的猜测不算确认。
+export function scopedReferences(text:string) {
+  const topics = new Set(matchingGuardrails(text).map(rule=>rule.id));
+  return (id:string) => (id!=='R12' && id!=='R13') || topics.has(id);
+}
 export function ruleInstructions(text:string) {
-  return guardrails.filter(g=>mentions(text,g.terms) || g.pattern?.test(text)).map(g=>g.instruction);
+  return matchingGuardrails(text).map(g=>g.instruction);
 }
 
 // R06 仅在确认改价意图并排除实收流水异常后调用。
@@ -102,9 +113,15 @@ export const procedures = {
   R21: ['问诊中口服药与针剂分开开方和打印，不涉及临床用药', serviceRules.R21.start + serviceRules.R21.print],
   R22: ['药品用完后想删除追溯码记录', '先从当前图文定位页面，未知时只问页面名称。未确认该页面删除条件时不指导删除。'],
   R23: ['手机零售现金收费输入实收金额变零', serviceRules.R23.start + '不能根据金额为零断言缺少商品或零售价。'],
-  R24: ['手机零售扫码选药、采集和上传', serviceRules.R24.mobile],
+  R24: ['仅手机零售扫码选药顺序，不适用于器械、采集拦截或按钮无响应', serviceRules.R24.mobile],
   R26: ['药师帮入库缺少批号、生产日期、有效期', serviceRules.R26.fields + '不用于药品匹配、数量或追溯码问题。'],
   R27: ['实物少于系统数量，盘点与报损如何选择', serviceRules.R27.loss + serviceRules.R27.expired],
+  R28: ['码上放心入库与出库自验证率、未上传明细', serviceRules.R28.where + serviceRules.R28.detail],
+  R29: ['手机端在哪里拍照录入随货单，仅说明入口', serviceRules.R29.mobile],
+  R30: ['已对接码上放心，云诊入库顺序及同笔网页入库后补录，不含批量同步', serviceRules.R30.normal + serviceRules.R30.supplement],
+  R32: ['全部药品的效期预警，不是修改药品有效期', serviceRules.R32.period],
+  R33: ['码上放心历史发货单导入云诊，不重复导入已入库的货', serviceRules.R33.import + serviceRules.R33.verified],
+  R34: ['注射器、输液器有追溯码时可采集，手机点确定无响应', serviceRules.R34.scan + serviceRules.R34.restart + '重启仍不行转人工。'],
   R03: ['待发药品勾选不了或显示禁止符号', '仅适用于待发药品勾选框。库存不足或没有该药时按实际到货补足再回药房原单发药，无需退费。已有货先核对规格、厂家和可售数量，不重复入库。已发药不要再发。'],
   R05: ['已发药退费按钮不可用，区分单独退药与同步退药', '按钮灰色不能证明已发药。已发药且分开退时先在【药房】按实际退回数量退药，再回【收费】退费。未发药、已退药或已同步的不重复退药。只看见选项名不表示已开启。'],
   R06: ['优惠误改实收导致部分收费', '仅明确部分收费并希望改价且流水清楚时适用。应收实收差额不能证明仍待收。' + partialSteps],

@@ -1,5 +1,6 @@
 import { isSoftwarePrescription } from './clinicIntent.js';
 import { separatePrescriptions } from './confirmedGuidance.js';
+import { mentions } from '../domain/supportPolicy.js';
 
 export interface GuardResult {
   shouldHandoff: boolean;
@@ -26,6 +27,21 @@ const DEFAULT_HANDOFF_KEYWORDS = [
 
 const CLINICAL_RISK_RE =
   /怎么吃|如何吃|吃多少|用多少|服用|一起吃|能吃|可以吃|开药建议|怎么配药|配什么药|加(?:什么|哪种|哪些|哪几种|啥)药|开啥药|推荐.*药|什么药好|能不能吃|吃几|开多少|开哪些药|开什么药|怎么服|怎么用药|配伍|能否服|几毫克|几片|几粒|能吃吗|怎么治|过敏|不良反应|中毒|吃错了|用药建议|禁忌|副作用|相互作用|给(?:患者|病人|小孩|老人|孕妇).{0,6}(?:吃|用|开)/;
+
+// R31 只返回已确认的设置说明，不让临床问题经由字段名绕过原有门禁。
+export function consultationFields(text: string) {
+  const t = text.replace(/\s/g, '');
+  const history = t.includes('过敏史') && mentions(t, ['填写','显示','勾选','哪里','在哪','设置','找不到','看不到','怎么填','不见了']);
+  const review = t.includes('智能审方') && mentions(t, ['显示','开启','开通','默认','设置','没有','怎么开']);
+  if (!history && !review) return;
+  let rest = t.replaceAll('过敏史', '');
+  if (review && history && t.includes('问诊')) rest = rest.replace('剂量不对，都有提示', '').replace('剂量不对,都有提示', '');
+  if (CLINICAL_RISK_RE.test(rest) ||
+      /\d/.test(rest) || mentions(rest, ['用药','患者','病人','孩子','孕妇','多少','能用','能开','可以用','能否用','建议','药名',
+        '吃','注射','能否开','处方','治疗','诊断','症状','禁用','安全','风险','毫克','删除','导出','报错','失效','未提醒','没提醒','退款'])) return;
+  if (evaluateMessageGuard(rest).shouldHandoff) return;
+  return { history, review };
+}
 
 const UI_USAGE_DISPLAY_ONLY_RE =
   /^(?:界面|收费|打印|页面|平板|ipad|处方单?)?(?:上|里)?(?:不显示|没显示|未显示|看不到)(?:怎么服用|服用方法|怎么服)[？?。！!]*$/i;

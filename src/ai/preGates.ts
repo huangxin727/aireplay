@@ -40,6 +40,7 @@ import {
 } from './domainFastPaths.js';
 import { groupMessage, groupReminder } from './groupMention.js';
 import {
+  consultationFields,
   detectUserRejectsAi,
   evaluateMessageGuard,
   isGroupNonQuestionChatter,
@@ -377,7 +378,7 @@ export async function runPreGates(input: PreGatesInput): Promise<PreGatesResult>
         /^(?:好[的哒嘞]?|收到|明白了|ok(?:ay)?|(?:好[的]?[，, ]*)?我知道了)(?:[。！!~～\s]|👌|👍)*$/iu.test(trimmedInput)) ||
       /^(?:好[的嘞]?[，,\s]*)?我(?:来|先|去)?试(?:试|一下)(?:[，,。！!\s]|谢谢|老师)*$/.test(trimmedInput) ||
       /^(?:我看看啊|我先看看|我看一下)(?:[，,。！!\s]|谢谢|好的)*$/.test(trimmedInput) ||
-      /^(?:我(?:先)?(?:看看|看一下|看下|去看看|去看下|查一下|查下)|稍等(?:一下|会|哈)?|等一下)(?:.{0,12}(?:上面|单据|状态|页面|写了啥字?|写了什么|什么字|什么状态|怎么样|再说|哈|啊|哦))?[，,。！!\s]*$/.test(
+      /^(?:(?:[Oo][Kk]|好的?)[，,。！!\s]*)?(?:我(?:先)?(?:看看|看一下|看下|去看看|去看下|查一下|查下)|稍等(?:一下|会|哈)?|等一下)(?:.{0,12}(?:上面|单据|状态|页面|写了啥字?|写了什么|什么字|什么状态|怎么样|再说|哈|啊|哦))?[，,。！!\s]*$/.test(
         trimmedInput,
       );
     if (explicitConfirmed || pureThanks || checkingSelf) {
@@ -425,6 +426,17 @@ export async function runPreGates(input: PreGatesInput): Promise<PreGatesResult>
   );
   // 1. 敏感词 / 临床红线 / 转人工前置拦截
   if (ctx.userText) {
+    const fields = !images?.length && !expectedImages && !activeCollectFlow && consultationFields(ctx.userText);
+    if (fields) {
+      const { history, review } = serviceRules.R31;
+      return {
+        decision: {
+          action: 'reply', source: 'kb_faq_direct', workflowIds: ['R31'], hits: [],
+          replyText: (fields.history ? history : '') + (fields.review ? review : ''),
+        },
+        confirmedRemoval,
+      };
+    }
     const confirmedHistory =
       followUp && !images?.length && !expectedImages && confirmsOldPrescription(history.at(-1)!.content, ctx.inputUserText);
     const searchResult =

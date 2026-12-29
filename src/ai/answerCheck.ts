@@ -2,6 +2,8 @@ import { receiptCashierReply } from './receiptCashier.js';
 import { rebuildPack, receiptCashier } from '../domain/confirmedRules.js';
 import { ambiguousOutboundScan, soldTraceQuery, traceCode, soldMedicine, tracePlatformQuery } from '../domain/traceability.js';
 import type { KnowledgeHit } from '../kb/retriever.js';
+import { isRegistrationTicket } from './registrationTicket.js';
+import { detectDomains } from './multiQuestion.js';
 
 export function asksToUnmask(answer: string) {
   const plain = answer.replace(/(?:不必|不用|无需|请勿|不要|不能|切勿|禁止)(?:再|把|将)?(?:去除|去掉|取消|移开|移除|挪开|解除)?(?:打码|遮挡|马赛克|遮盖)(?:挪开|移开|去掉)?/g,'');
@@ -9,6 +11,8 @@ export function asksToUnmask(answer: string) {
 }
 
 export interface ReviewInput {
+  retryCitation?: boolean;
+  context?: ReturnType<typeof import('./taskAgent.js').progressSnapshot> & {customerTurns?: string[]};
   question:string;
   answer:string;
   sources:string[];
@@ -16,6 +20,42 @@ export interface ReviewInput {
   titles?:string[];
 }
 export type ReviewResult = {ok:true; source:number} | {ok:false; reason:string};
+
+export const invalidCitation = '复核结果缺少可验证的原文依据';
+export const unsupportedReply = '资料不支持答案或适用条件不足';
+
+// 续问中，引用了真实原文也可能答错对象。领域不一致时交给独立复核理解跨页面操作。
+export function needsTopicReview(current:string, recent:readonly string[], reply:string) {
+  if (!recent.length) return false;
+  const domains = [current,...recent.slice().reverse()].map(detectDomains).find(list=>list.length);
+  if (!domains) return false;
+  const answer = detectDomains(reply);
+  return answer.length > 0 && !answer.some(d=>domains.includes(d));
+}
+
+// 只否决能明确判断的对象冲突，不凭词频决定该给客户什么操作。
+export function customerGoalConflict(current: string, recent: readonly string[], answer: string) {
+  const goal = [...recent, current].join(' ');
+  if ((goal.includes('注射器') || goal.includes('输液器')) && goal.includes('追溯码') &&
+      /必须|强制|系统会要求|不需要采|不用采|取消勾选|关闭拦截|就能正常/.test(answer))
+    return '注射器、输液器有码可以采集，不推断强制采码、不指导关闭拦截或承诺结账成功';
+  if (goal.includes('打印') && (goal.includes('姓名') || goal.includes('名字')) &&
+      !['退费','退药','重新收费','已收费','收过费'].some(term=>goal.includes(term)) &&
+      requiresIndependentReview(answer))
+    return '打印改名未确认单据和收费状态，不能引导退费或重收';
+  if (!isRegistrationTicket(goal) && (goal.includes('收费小票') || goal.includes('打印机')) &&
+      (isRegistrationTicket(answer) || answer.includes('【挂号预约】')))
+    return '客户咨询收费小票或打印设备，不要引入挂号预约';
+  if (['检验','试剂卡','血常规','血球仪','POCT'].some(term=>goal.toUpperCase().includes(term)) &&
+      !detectDomains(goal).some(d=>d.id==='stock') && !goal.includes('发货单') && !goal.includes('码上放心') &&
+      (answer.includes('发货单') || answer.includes('采购入库')))
+    return '客户正在排查检验结果，不能用采购单状态解释仪器提示';
+  const metrics = ['入库自验证率','出库自验证率'];
+  const target = [current,...recent.slice().reverse()].find(t=>metrics.some(m=>t.includes(m)));
+  if (target && metrics.some(m=>target.includes(m) && !answer.includes(m)) &&
+      metrics.some(m=>!target.includes(m) && answer.includes(m)))
+    return '请区分客户指定的入库和出库指标，不得用另一项指标代替';
+}
 
 export function sourceText(hit:KnowledgeHit) {
   if (hit.item.answer?.trim()) return hit.item.answer.trim();
@@ -41,9 +81,9 @@ export function reviewResponse(raw:string, sources:string[]): ReviewResult {
       && normalizeForQuoteMatch(sources[index]).includes(normQuote)) {
       return {ok:true,source:index};
     }
-    if(value.ok===false)return {ok:false,reason:'资料不支持答案或适用条件不足'};
+    if(value.ok===false)return {ok:false,reason:unsupportedReply};
   } catch { /* malformed output is never approval */ }
-  return {ok:false,reason:'复核结果缺少可验证的原文依据'};
+  return {ok:false,reason:invalidCitation};
 }
 
 const destructiveOrWriteActions = [
@@ -93,6 +133,14 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       /(?:说明|表示|代表|就是|证明).{0,24}(?:同步过去|已同步|未出库|没出库|已出库|未上传|已上传)/.test(claims))
     return '验证状态不足以证明上传或出库结果';
   const affirmative = plain.replace(/(?:不要|先别|请勿|无需|不能|不可|禁止|避免|不用)[^，,。！？]{0,30}/g,'');
+  if (affirmative.includes('【药房】') && affirmative.includes('【采购入库】') &&
+      affirmative.indexOf('【药房】') < affirmative.indexOf('【采购入库】') && !affirmative.includes('【库存】'))
+    return '采购入库在库存下，不能从药房进入';
+  // R01 界面数字不是设置依据。未确认采集条件时不得引导绕过拦截。
+  if (affirmative.includes('强制拦截') && ['取消','关闭','去掉','不勾选'].some(action=>affirmative.includes(action)))
+    return '缺少允许关闭采集拦截的操作依据，请保留原设置';
+  if ((question.includes('效期') || question.includes('到期')) && affirmative.includes('周转天数'))
+    return '周转天数不能作为调整药品效期提醒的依据';
   if (/药品|库存|处方/.test(question+plain) && /找不到|搜不到|查不到|选不到|不显示|类型/.test(question) &&
       /删(?:除|掉).{0,10}(?:药品|档案)|(?:药品|档案).{0,5}删(?:除|掉)/.test(affirmative))
     return '检索不到药品不能据此删除药品档案，应先核对处方类型、档案与权限';
