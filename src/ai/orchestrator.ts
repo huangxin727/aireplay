@@ -64,6 +64,7 @@ import { HANDOFF_MARKER, sanitizeReplyForQiyu, type ReplyGenerator } from './llm
 import { assessFrustration, type FrustrationAssessment } from './frustration.js';
 import {
   formatIncidentContext,
+  formatIncidentDirectReply,
   matchActiveIncidents,
   type ActiveIncident,
 } from './incidents.js';
@@ -1318,6 +1319,23 @@ export class ReplyOrchestrator {
         },
       });
     };
+    const maybeIncidentDirectReply = (
+      v?: VisionAnalysis,
+    ): Extract<OrchestratorDecision, { action: 'reply' }> | undefined => {
+      if (input.subCall || !currentMatchedIncidents.length) return undefined;
+      const isFollowUp = history.some((m) => m.role === 'assistant');
+      const rawReply = formatIncidentDirectReply(currentMatchedIncidents, { isFollowUp });
+      if (!rawReply) return undefined;
+      const replyText = sanitizeReplyForQiyu(rawReply, { isFollowUp });
+      return {
+        action: 'reply',
+        source: 'kb_faq_direct',
+        replyText,
+        hits: [],
+        workflowIds: ['实时故障公告'],
+        ...(v ? { vision: v } : {}),
+      };
+    };
 
     const recentSentUrls = extractRecentAssistantUrls(messages);
     const isFollowUpTurn = !topicReset && history.some((m) => m.role === 'assistant');
@@ -1622,6 +1640,12 @@ export class ReplyOrchestrator {
     const earlyFrustrationHandoff = maybeFrustrationAutoHandoff();
     if (earlyFrustrationHandoff) {
       return earlyFrustrationHandoff;
+    }
+
+    // 1.75 检查点 A：实时故障/维护公告直出止损（位于临床红线/转人工/高受挫自动转接之后，早于全部硬编码业务早退分支）
+    const earlyIncidentReply = maybeIncidentDirectReply();
+    if (earlyIncidentReply) {
+      return earlyIncidentReply;
     }
 
     // 先识别换题，再逐项累计收料。附件只能证明已上传，不能证明内容完整。
@@ -2229,6 +2253,11 @@ export class ReplyOrchestrator {
       const postVisionFrustrationHandoff = maybeFrustrationAutoHandoff(vision);
       if (postVisionFrustrationHandoff) {
         return postVisionFrustrationHandoff;
+      }
+      // 检查点 B：纯发截图在视觉识别出模块/报错后命中实时故障公告，立即止损不走误判早退分支
+      const postVisionIncidentReply = maybeIncidentDirectReply(vision);
+      if (postVisionIncidentReply) {
+        return postVisionIncidentReply;
       }
       // 同一打印问题中，系统已配对与应用搜索失败可以同时成立。只在两张图有明确证据时接续。
       if (vision.conflict && vision.stepTransition==='next_step' && vision.page==='打印设置' &&

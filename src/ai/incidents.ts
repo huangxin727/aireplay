@@ -105,3 +105,21 @@ export function formatIncidentContext(incidents: readonly ActiveIncident[]): str
   );
   return lines.join('\n');
 }
+
+/**
+ * 将命中的实时故障/维护公告直接组织为对客止损话术（优先于硬编码业务早退分支）。
+ */
+export function formatIncidentDirectReply(
+  incidents: readonly ActiveIncident[],
+  options?: { isFollowUp?: boolean },
+): string {
+  if (!incidents?.length) return '';
+  const lead = options?.isFollowUp
+    ? '老师您好，目前系统这边有最新的维护/异常同步：'
+    : '老师您好，先跟您同步一个当前系统的最新情况：';
+  const body = incidents
+    .slice(0, 2)
+    .map((inc) => `${inc.title.trim()}。${inc.customerGuidance.trim()}`)
+    .join('\n');
+  return `${lead}\n${body}`;
+}

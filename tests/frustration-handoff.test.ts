@@ -13,10 +13,12 @@ import { KnowledgeBaseRetriever } from '../src/kb/retriever.js';
 import { assessFrustration } from '../src/ai/frustration.js';
 import {
   formatIncidentContext,
+  formatIncidentDirectReply,
   isIncidentActive,
   matchActiveIncidents,
   type ActiveIncident,
 } from '../src/ai/incidents.js';
+import { progressSnapshot } from '../src/ai/taskAgent.js';
 import {
   ReplyOrchestrator,
   buildHandoffSummary,
@@ -777,22 +779,43 @@ test('编排器故障公告置顶注入与开关关闭不注入', async () => {
       },
     });
 
-  // 1. 开关开启：未过期公告置顶注入 contextParts 最前方，过期公告不命中
+  // 1a. 主流程开关开启：命中检查点 A 直接返回确定性止损话术，过期公告不命中
   const dOn = await makeBot(true).decide({
     sessionId: 'inc-on',
     uid: 'u-inc',
     userText: '重庆医保结算报错怎么办',
   });
   assert.equal(dOn.action, 'reply');
+  if (dOn.action === 'reply') {
+    assert.equal(dOn.source, 'kb_faq_direct');
+    assert.ok(dOn.workflowIds?.includes('实时故障公告'));
+    assert.match(dOn.replyText, /重庆医保接口维护/);
+    assert.match(dOn.replyText, /暂缓重绑参数/);
+    assert.doesNotMatch(dOn.replyText, /过期口径不应出现/);
+  }
   assert.deepEqual(
     dOn.matchedIncidents?.map((i) => i.id),
+    ['inc-cq-live'],
+  );
+
+  // 1b. 子调用（subCall=true）纵深兜底：未过期公告仍置顶注入 LLM contextParts 最前方
+  capturedContext = '';
+  const dSub = await makeBot(true).decide({
+    sessionId: 'inc-sub',
+    uid: 'u-inc',
+    userText: '重庆医保结算报错怎么办',
+    subCall: true,
+  });
+  assert.equal(dSub.action, 'reply');
+  assert.deepEqual(
+    dSub.matchedIncidents?.map((i) => i.id),
     ['inc-cq-live'],
   );
   assert.ok(capturedContext.startsWith('【实时线上故障/维护公告'), '实时公告必须置顶注入 contextParts');
   assert.ok(capturedContext.includes('暂缓重绑参数'));
   assert.ok(!capturedContext.includes('过期口径不应出现'));
 
-  // 2. 开关关闭：不注入公告也不返回 matchedIncidents
+  // 2. 开关关闭：不直出、不注入公告，也不返回 matchedIncidents
   capturedContext = '';
   const dOff = await makeBot(false).decide({
     sessionId: 'inc-off',
@@ -802,6 +825,134 @@ test('编排器故障公告置顶注入与开关关闭不注入', async () => {
   assert.equal(dOff.action, 'reply');
   assert.equal(dOff.matchedIncidents, undefined);
   assert.ok(!capturedContext.includes('实时线上故障/维护公告'));
+});
+
+test('热修复 1：实时公告优先于业务早退分支（检查点 A & 纯图检查点 B），且不截胡临床用药与转人工红线', async () => {
+  const config = createTestOrchestratorConfig();
+  config.vision.enabled = true;
+  const incident: ActiveIncident = {
+    id: 'inc-trace-maint',
+    title: '追溯码上传平台维护',
+    modules: ['库存管理'],
+    keywords: ['追溯码'],
+    customerGuidance: '平台接口维护中，预计16点恢复，暂勿重复上传',
+    expiresAt: Date.now() + 3_600_000,
+  };
+
+  // formatIncidentDirectReply 首轮与续问口径校验
+  assert.match(formatIncidentDirectReply([incident]), /先跟您同步一个当前系统的最新情况/);
+  assert.match(formatIncidentDirectReply([incident], { isFollowUp: true }), /最新的维护\/异常同步/);
+
+  const kb = new KnowledgeBaseRetriever([
+    {
+      id: 'kb-trace-1',
+      source: '光谱云诊标准常见回复库(图文版).docx > 追溯码',
+      isFaq: false,
+      question: '漏扫追溯码影响扣库存吗',
+      content: '追溯码与库存扣减说明。',
+    },
+  ]);
+
+  const makeBot = () =>
+    new ReplyOrchestrator({
+      config,
+      store: new InMemorySessionStore(),
+      kbRetriever: kb,
+      getActiveIncidents: () => [incident],
+      getFeatureFlags: () => ({ enableIncidentNotice: true, enableFrustrationAutoHandoff: false }),
+      visionAnalyzer: {
+        async analyze() {
+          return {
+            module: '库存管理',
+            page: '库存信息',
+            terminal: '电脑',
+            errorText: '追溯码上传接口超时',
+            issueType: 'system_bug',
+            summary: '库存页面提示追溯码上传接口超时',
+            reason: '接口异常',
+          };
+        },
+      },
+      replyGenerator: {
+        async generateReply() {
+          throw new Error('命中检查点 A/B 实时故障公告直出时不应调用主生成模型');
+        },
+      },
+    });
+
+  // 1. 检查点 A：原本会命中 stockSupport 早退分支的问题，必须先返回实时故障公告止损话术
+  const resStock = await makeBot().decide({
+    sessionId: 'hotfix-inc-stock',
+    uid: 'u-hf1',
+    userText: '漏扫追溯码影响扣库存吗',
+  });
+  assert.equal(resStock.action, 'reply');
+  if (resStock.action === 'reply') {
+    assert.equal(resStock.source, 'kb_faq_direct');
+    assert.ok(resStock.workflowIds?.includes('实时故障公告'));
+    assert.match(resStock.replyText, /平台接口维护中，预计16点恢复，暂勿重复上传/);
+  }
+
+  // 2. 反向红线：临床用药问题仍优先于实时公告触发转人工
+  const resMedical = await makeBot().decide({
+    sessionId: 'hotfix-inc-med',
+    uid: 'u-hf1',
+    userText: '这个药小孩一次吃几片，追溯码扫不上',
+  });
+  assert.equal(resMedical.action, 'handoff', '临床用药红线必须优先于实时故障公告触发转人工');
+
+  // 3. 反向红线：客户明确要求“转人工”仍优先于实时公告触发转人工
+  const resHuman = await makeBot().decide({
+    sessionId: 'hotfix-inc-human',
+    uid: 'u-hf1',
+    userText: '追溯码接口维护不用说了，转人工处理',
+  });
+  assert.equal(resHuman.action, 'handoff', '明确要求转人工必须优先于实时故障公告触发转人工');
+
+  // 4. 检查点 B：纯发截图无文字 -> 视觉识别出模块/报错命中公告 -> 直出公告止损话术
+  const resVision = await makeBot().decide({
+    sessionId: 'hotfix-inc-vision',
+    uid: 'u-hf1',
+    userText: '',
+    images: ['data:image/png;base64,AA=='],
+    expectedImages: 1,
+  });
+  assert.equal(resVision.action, 'reply');
+  if (resVision.action === 'reply') {
+    assert.equal(resVision.source, 'kb_faq_direct');
+    assert.ok(resVision.workflowIds?.includes('实时故障公告'));
+    assert.match(resVision.replyText, /平台接口维护中，预计16点恢复，暂勿重复上传/);
+    assert.equal(resVision.vision?.module, '库存管理');
+  }
+});
+
+test('热修复 2：progressSnapshot 完整透传 P2-3 进度字段并向下兼容旧 blocker', () => {
+  const state: SessionDiagnosisState = {
+    updatedAt: Date.now(),
+    goal: '收费单退费',
+    terminal: '电脑',
+    editButton: '灰色',
+  };
+  const brief = makeBrief({
+    tried: ['刷新页面'],
+    triedFreeform: ['重开同时发药开关'],
+    blocker: '修改按钮灰色',
+    blockerDetail: '退费按钮置灰',
+    rejectedCauses: ['未开启同时发药'],
+  });
+
+  const snap = progressSnapshot(state, brief);
+  assert.deepEqual(snap.tried, ['刷新页面', '重开同时发药开关']);
+  assert.equal(snap.blocker, '修改按钮灰色');
+  assert.equal(snap.blockerDetail, '退费按钮置灰');
+  assert.deepEqual(snap.rejectedCauses, ['未开启同时发药']);
+
+  // 无 P2-3 扩展字段时保持简洁向下兼容
+  const basicSnap = progressSnapshot(state, makeBrief({ tried: ['刷新页面'], blocker: '未解决' }));
+  assert.deepEqual(basicSnap.tried, ['刷新页面']);
+  assert.equal(basicSnap.blocker, '未解决');
+  assert.equal('blockerDetail' in basicSnap, false);
+  assert.equal('rejectedCauses' in basicSnap, false);
 });
 
 // =============================================================================

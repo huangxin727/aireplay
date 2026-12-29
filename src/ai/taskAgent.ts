@@ -1,7 +1,7 @@
 import { cleanBillingProgress } from '../domain/billingProgress.js';
 import { cleanTraceProgress } from '../domain/traceProgress.js';
 import type { SessionDiagnosisState } from '../store/memoryStore.js';
-import { blockers, goalTerms, type TaskBrief } from '../store/taskBrief.js';
+import { allTriedSteps, blockers, goalTerms, type TaskBrief } from '../store/taskBrief.js';
 import type { EvidenceTrace } from './evidenceAgent.js';
 import type { ReplyGenerator, ToolCallingToolSpec } from './llm.js';
 import { hasAskedSlot, hasSlot, slotRules, type SlotKey } from './questionPlanner.js';
@@ -17,10 +17,19 @@ export function progressSnapshot(state: SessionDiagnosisState, progress: TaskBri
     goal: goalTerms(state.goal ?? ''),
     billing: cleanBillingProgress(state.billing),
     trace: cleanTraceProgress(state.trace),
-    terminal: state.terminal, orderStatus: state.orderStatus, billStatus: state.billStatus,
-    preview: state.preview, editButton: state.editButton, docType: state.docType,
-    asked: state.askedSlots, tried: progress.tried, suggestedOnly: progress.suggested,
-    blocker: progress.blocker, noError: progress.noError,
+    terminal: state.terminal,
+    orderStatus: state.orderStatus,
+    billStatus: state.billStatus,
+    preview: state.preview,
+    editButton: state.editButton,
+    docType: state.docType,
+    asked: state.askedSlots,
+    tried: allTriedSteps(progress),
+    suggestedOnly: progress.suggested,
+    blocker: progress.blocker,
+    ...(progress.blockerDetail ? { blockerDetail: progress.blockerDetail } : {}),
+    ...(progress.rejectedCauses?.length ? { rejectedCauses: progress.rejectedCauses } : {}),
+    noError: progress.noError,
   };
 }
 
