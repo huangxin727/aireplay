@@ -18,7 +18,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium, type BrowserContext, type Frame, type Locator, type Page } from 'playwright';
 import { groupMessage } from '../ai/groupMention.js';
-import type { ReplyOrchestrator } from '../ai/orchestrator.js';
+import type { FrustrationAssessment } from '../ai/frustration.js';
+import type { ActiveIncident } from '../ai/incidents.js';
+import {
+  formatCompactHandoffNote,
+  type HandoffTicket,
+  type OrchestratorFeatureFlags,
+  type ReplyOrchestrator,
+} from '../ai/orchestrator.js';
 import { transcribeAudioBuffer, type AsrTranscribeParams } from '../ai/asr.js';
 import type { VisionAnalysis } from '../ai/vision.js';
 import type { AppConfig } from '../config/env.js';
@@ -150,6 +157,76 @@ export interface WorkbenchRpaDeps {
   transcribeAudio?: (params: AsrTranscribeParams) => Promise<string | null>;
 }
 
+/**
+ * 将交接摘要/结构化字段压缩为最多 3 行、适合填入七鱼转接弹窗「转接备注/转接原因」的紧凑备注。
+ * 优先调用编排层导出的 `formatCompactHandoffNote`（内置敏感信息脱敏），无结构化字段时安全压缩 `handoffSummary`。
+ */
+export function buildCompactTransferRemark(input: {
+  ticket?: Partial<HandoffTicket>;
+  handoffSummary?: string;
+  handoffReason?: string;
+  urgency?: 'normal' | 'high' | 'urgent';
+  customerGoal?: string;
+  triedSteps?: string[];
+  currentBlocker?: string;
+  suggestedNextAction?: string;
+}): string {
+  const t = input.ticket;
+  const hasStructured = Boolean(
+    t?.customerGoal ||
+      t?.triedSteps?.length ||
+      t?.currentBlocker ||
+      t?.suggestedNextAction ||
+      t?.category ||
+      input.customerGoal ||
+      input.triedSteps?.length ||
+      input.currentBlocker ||
+      input.suggestedNextAction,
+  );
+  if (hasStructured) {
+    const ticketForNote: HandoffTicket = {
+      category: t?.category,
+      customerQuery: t?.customerQuery || input.customerGoal || input.handoffReason || '待核实',
+      collectedFacts: t?.collectedFacts,
+      imageSummary: t?.imageSummary,
+      reason: t?.reason || input.handoffReason || '待人工跟进',
+      urgency: t?.urgency ?? input.urgency,
+      customerGoal: t?.customerGoal ?? input.customerGoal,
+      triedSteps: t?.triedSteps ?? input.triedSteps,
+      currentBlocker: t?.currentBlocker ?? input.currentBlocker,
+      frustrationSignals: t?.frustrationSignals,
+      suggestedNextAction: t?.suggestedNextAction ?? input.suggestedNextAction,
+    };
+    return formatCompactHandoffNote(ticketForNote).slice(0, 260);
+  }
+  const lines: string[] = [];
+  if (input.handoffSummary?.trim()) {
+    const rawLines = input.handoffSummary
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (rawLines.length <= 3) {
+      lines.push(...rawLines);
+    } else {
+      const line1 = rawLines[0];
+      const middle = rawLines.slice(1, -1).join(' | ');
+      const last = rawLines[rawLines.length - 1];
+      lines.push(line1, middle, last);
+    }
+  } else if (input.handoffReason?.trim()) {
+    return formatCompactHandoffNote({
+      customerQuery: input.handoffReason.trim(),
+      reason: input.handoffReason.trim(),
+      urgency: input.urgency,
+    }).slice(0, 260);
+  }
+  return lines
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .slice(0, 3)
+    .join('\n')
+    .slice(0, 260);
+}
 /** 去除空白与换行符用于比对 AI 自身发出的消息（防止七鱼折叠换行导致误判为真人回复） */
 function normalizeForCompare(text: string): string {
   return text.replace(/\s+/g, '');
@@ -261,6 +338,8 @@ export class QiyuWorkbenchRpa {
   private readonly sidebarAttempts = new Map<string, number>();
   /** 记录已成功转接移出当前工作台的会话 ID（避免转接后残留标题屏蔽该客户后续新会话） */
   private readonly transferredSessionIds = new Set<string>();
+  /** 缓存每个会话最近一次结构化交接单字段，便于后续手动/自动转接弹窗与告警透传 */
+  private readonly lastHandoffTickets = new Map<string, Partial<HandoffTicketInput>>();
   /** 演练模式下暂存每条待确认草稿的上下文元数据，供控制台一键发送后补记多轮上下文 */
   private readonly pendingDraftMeta = new Map<
     string,
@@ -1953,6 +2032,14 @@ export class QiyuWorkbenchRpa {
         handoffTicket:{category:fallback.category,customerQuery:text,reason:fallback.reason},
       };
       if (fallback) return {action:'reply',source:'clarify',replyText:fallback.replyText,hits:[]};
+      const activeIncidents = this.deps.runtime.getActiveIncidents?.();
+      const runtimeFlags = this.deps.runtime.getFeatureFlags?.();
+      const featureFlags: OrchestratorFeatureFlags | undefined = runtimeFlags
+        ? {
+            enableIncidentNotice: runtimeFlags.enableIncidentNotice,
+            enableFrustrationAutoHandoff: runtimeFlags.enableFrustrationAutoHandoff,
+          }
+        : undefined;
       const result=await this.deps.orchestrator.decide({
         sessionId,uid:sessionId,userText:text,speaker:latestSpeaker,
         priorSolution:!turn.speaker && sameSpeaker ? latestMsg.priorSolution : undefined,
@@ -1960,6 +2047,8 @@ export class QiyuWorkbenchRpa {
         expectedImages:visionImages.length+frames.length,
         recordingOnly:frames.length>0 && !rawImageUrls.length,
         deferState:true,
+        ...(activeIncidents ? { activeIncidents } : {}),
+        ...(featureFlags ? { featureFlags } : {}),
       });
       return {...result,mediaText:text};
     }, media, rows.length>1 ? 22 : 120);
@@ -2023,14 +2112,37 @@ export class QiyuWorkbenchRpa {
       silentHandoff?: boolean;
       sendHandoffReply?: boolean;
       muteDurationMs?: number;
+      frustration?: FrustrationAssessment;
+      matchedIncidents?: ActiveIncident[];
       handoffTicket?: {
         category?: string;
         customerQuery?: string;
         collectedFacts?: string[];
         imageSummary?: string;
         reason?: string;
+        urgency?: 'normal' | 'high' | 'urgent';
+        customerGoal?: string;
+        triedSteps?: string[];
+        currentBlocker?: string;
+        frustrationSignals?: string[];
+        suggestedNextAction?: string;
       };
     };
+    if (extDecision.frustration) {
+      const handoffUrgency =
+        extDecision.handoffTicket?.urgency ??
+        (extDecision.frustration.level === 'high' ? 'urgent' : undefined);
+      this.deps.runtime.recordFrustration?.(
+        sessionId,
+        sessionTitle,
+        extDecision.frustration,
+        decision.action === 'handoff' ? handoffUrgency : undefined,
+      );
+    } else if (decision.action === 'handoff' && extDecision.handoffTicket?.urgency) {
+      this.deps.runtime.upsertSession(sessionId, {
+        handoffUrgency: extDecision.handoffTicket.urgency,
+      });
+    }
     if (typeof extDecision.muteDurationMs === 'number' && extDecision.muteDurationMs > 0) {
       const muteReason =
         decision.action === 'handoff' || decision.action === 'silent' ? decision.reason : 'AI静音冷却';
@@ -2117,7 +2229,7 @@ export class QiyuWorkbenchRpa {
         if (diagnosis.workflowId) collectedFacts.push(`流程:${diagnosis.workflowId}`);
         if (diagnosis.errorText) collectedFacts.push(`报错:${diagnosis.errorText}`);
       }
-      this.dispatchHandoffTicket({
+      const ticketPayload: HandoffTicketInput = {
         sessionId,
         visitorName: sessionTitle,
         category: extDecision.handoffTicket?.category || (sameSpeaker ? diagnosis?.module : undefined),
@@ -2126,7 +2238,23 @@ export class QiyuWorkbenchRpa {
         imageSummary: extDecision.handoffTicket?.imageSummary || decision.vision?.summary,
         reason: extDecision.handoffTicket?.reason || decision.reason,
         handoffSummary: decision.handoffSummary,
-      });
+        urgency:
+          extDecision.handoffTicket?.urgency ??
+          (extDecision.frustration?.level === 'high' ? 'urgent' : undefined),
+        customerGoal: extDecision.handoffTicket?.customerGoal,
+        triedSteps: extDecision.handoffTicket?.triedSteps,
+        currentBlocker: extDecision.handoffTicket?.currentBlocker,
+        frustrationSignals:
+          extDecision.handoffTicket?.frustrationSignals ??
+          (extDecision.frustration?.signals?.length ? extDecision.frustration.signals : undefined),
+        suggestedNextAction: extDecision.handoffTicket?.suggestedNextAction,
+      };
+      if (this.lastHandoffTickets.size >= 200) {
+        const oldest = this.lastHandoffTickets.keys().next().value;
+        if (oldest !== undefined) this.lastHandoffTickets.delete(oldest);
+      }
+      this.lastHandoffTickets.set(sessionId, ticketPayload);
+      this.dispatchHandoffTicket(ticketPayload);
 
       await this.tryAutoTransfer(page,frame,sessionId,sessionTitle);
       return true;
@@ -2493,6 +2621,56 @@ export class QiyuWorkbenchRpa {
   }
 
   /**
+   * 探测七鱼转接弹窗内是否存在「转接备注 / 转接原因」textarea 或 input，
+   * 若存在且可编辑则填入 3 行压缩交接摘要；未找到或填入异常时静默兼容原逻辑。
+   */
+  private async fillTransferRemarkIfPresent(
+    modal: Locator,
+    sessionId: string,
+    note: string,
+  ): Promise<boolean> {
+    const cleanNote = note.trim();
+    if (!cleanNote) return false;
+    try {
+      const candidates: Locator[] = [
+        modal
+          .locator(
+            'textarea[placeholder*="备注"], textarea[placeholder*="原因"], textarea[placeholder*="说明"], textarea[placeholder*="留言"], textarea[aria-label*="备注"], textarea[aria-label*="原因"], textarea[name*="remark" i], textarea[name*="reason" i], textarea[name*="note" i]',
+          )
+          .first(),
+        modal.locator('textarea').first(),
+        modal
+          .locator(
+            'input[placeholder*="备注"], input[placeholder*="原因"], input[placeholder*="说明"], input[placeholder*="留言"], input[aria-label*="备注"], input[aria-label*="原因"], input[name*="remark" i], input[name*="reason" i], input[name*="note" i]',
+          )
+          .first(),
+      ];
+
+      for (const candidate of candidates) {
+        if ((await candidate.count().catch(() => 0)) === 0) continue;
+        if (!(await candidate.isVisible().catch(() => false))) continue;
+        const isEditable = await candidate.isEditable().catch(() => true);
+        if (!isEditable) continue;
+        const meta = await candidate
+          .evaluate((el) => {
+            const placeholder = el.getAttribute('placeholder') || '';
+            const aria = el.getAttribute('aria-label') || '';
+            const name = el.getAttribute('name') || '';
+            return `${placeholder} ${aria} ${name}`;
+          })
+          .catch(() => '');
+        if (/搜索|查找|search/i.test(meta)) continue;
+        await candidate.fill(cleanNote, { timeout: 1500 });
+        this.deps.runtime.addLog('info', '已在七鱼转接弹窗自动填入 3 行交接备注', sessionId);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * 自动点击七鱼工作台右上角「会话转接」，选择目标客服组（如 光谱云诊/客服组）并确认转接。
    */
   private async transferSessionToGroup(
@@ -2513,13 +2691,22 @@ export class QiyuWorkbenchRpa {
 
     let submitted = false;
     const detailForTicket = this.deps.runtime.getSessionDetail(sessionId);
+    const cachedTicket = this.lastHandoffTickets.get(sessionId);
     this.dispatchHandoffTicket({
       sessionId,
       visitorName: sessionTitle,
-      customerQuery: detailForTicket?.lastVisitorText || '（见会话记录）',
-      imageSummary: detailForTicket?.diagnosis,
-      reason: detailForTicket?.handoffReason || `转接至客服组「${targetConfig}」`,
-      handoffSummary: detailForTicket?.handoffSummary,
+      category: cachedTicket?.category,
+      customerQuery: cachedTicket?.customerQuery || detailForTicket?.lastVisitorText || '（见会话记录）',
+      collectedFacts: cachedTicket?.collectedFacts,
+      imageSummary: cachedTicket?.imageSummary || detailForTicket?.diagnosis,
+      reason: cachedTicket?.reason || detailForTicket?.handoffReason || `转接至客服组「${targetConfig}」`,
+      handoffSummary: cachedTicket?.handoffSummary || detailForTicket?.handoffSummary,
+      urgency: cachedTicket?.urgency || detailForTicket?.handoffUrgency,
+      customerGoal: cachedTicket?.customerGoal,
+      triedSteps: cachedTicket?.triedSteps,
+      currentBlocker: cachedTicket?.currentBlocker,
+      frustrationSignals: cachedTicket?.frustrationSignals || detailForTicket?.frustrationSignals,
+      suggestedNextAction: cachedTicket?.suggestedNextAction,
     });
     try {
       // 1. 精准定位「会话转接 / 转接」按钮（遍历叶子节点按最小面积优先，避免 has-text 命中外层大 div 容器；不限制顶部/底部高度以兼容顶栏和输入工具栏）
@@ -2698,6 +2885,21 @@ export class QiyuWorkbenchRpa {
         // 关闭弹窗以免遮挡后续操作
         await frame.page().keyboard.press('Escape').catch(() => {});
         return { ok: false, error: `转接弹窗中未找到目标客服组「${targetConfig}」` };
+      }
+
+      // 4.5 探测转接弹窗内是否存在「转接备注 / 转接原因」输入框，若存在则自动填入压缩后的 3 行交接摘要
+      const transferRemark = buildCompactTransferRemark({
+        ticket: cachedTicket,
+        handoffSummary: cachedTicket?.handoffSummary || detailForTicket?.handoffSummary,
+        handoffReason: cachedTicket?.reason || detailForTicket?.handoffReason,
+        urgency: cachedTicket?.urgency || detailForTicket?.handoffUrgency,
+        customerGoal: cachedTicket?.customerGoal,
+        triedSteps: cachedTicket?.triedSteps,
+        currentBlocker: cachedTicket?.currentBlocker,
+        suggestedNextAction: cachedTicket?.suggestedNextAction,
+      });
+      if (transferRemark) {
+        await this.fillTransferRemarkIfPresent(modal, sessionId, transferRemark);
       }
 
       // 5. 点击弹窗内的确认/转接主按钮
@@ -4575,7 +4777,8 @@ export class QiyuWorkbenchRpa {
     try {
       const bytes=await readVideo(frame,url);
       if (!bytes || !valid()) return;
-      const clip=await this.video.extract(bytes,count,!!this.deps.config.asr?.enabled,valid);
+      const enableSceneExtract = this.deps.runtime.getFeatureFlags?.().enableVideoSceneExtract ?? true;
+      const clip=await this.video.extract(bytes,count,!!this.deps.config.asr?.enabled,valid,{ enableSceneExtract });
       const speech=clip.audio && valid() ? await this.transcribeAudio({
         audioBuffer:clip.audio,mimeType:'audio/wav',config:this.deps.config.asr,
       }).catch(()=>null) : null;

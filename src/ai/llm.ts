@@ -301,9 +301,19 @@ export interface RagPromptOptions {
   isFollowUp?: boolean;
   constraints?: string[];
   inlineVerify?: boolean;
+  /** 可选：显式指定是否为故障排障型（未传时自动根据 userText 判定） */
+  isTroubleshooting?: boolean;
 }
 
-/** 构造统一 RAG 系统提示词（注入真实菜单地图、金牌客服范例、三段式精炼结构与多轮称呼衰减） */
+const TROUBLESHOOTING_QUERY_RE =
+  /报错|错误|提示|失败|异常|灰[色显置]|点不了|点不动|按不了|禁用|无响应|没反应|没变化|打不开|登不上|进不去|闪退|卡顿|白屏|还是不行|还是没用|试了还是|照做了还是|仍然不行|依然不行|没解决|未解决|找不到|看不到|不显示|打印不了|打不出来/;
+
+/** 判断客户提问是否属于故障排障型（报错/灰显/无响应/试后未解决） */
+export function isTroubleshootingQuery(userText: string): boolean {
+  return TROUBLESHOOTING_QUERY_RE.test((userText ?? '').trim());
+}
+
+/** 构造统一 RAG 系统提示词（注入真实菜单地图、金牌客服范例、区分知识咨询型与故障排障型、多轮称呼衰减） */
 export function buildRagSystemPrompt(
   baseSystemPrompt: string,
   userText: string,
@@ -312,9 +322,21 @@ export function buildRagSystemPrompt(
 ): string {
   const urgentMood = /急|着急|等着|排队|半天了|快点|赶紧|病人等|患者等|好久|折腾/.test(userText);
   const isFollowUp = Boolean(options?.isFollowUp);
+  const isTroubleshooting = options?.isTroubleshooting ?? isTroubleshootingQuery(userText);
   const greetingRule = isFollowUp
     ? '当前为多轮续问：严禁再以“老师您好”开头，直接自然承接当前卡点（如“明白啦”“对的”“这个的话”），也不要每轮复读“您先试试看，有问题随时找我”。'
     : '当前为首轮对话：可简短亲切称呼（如“老师您好”）；若客户焦急或反复出错，先用半句共情安抚（如“老师别急，我马上帮您看”）。';
+
+  const interactionStrategyRule = isTroubleshooting
+    ? [
+        '2. 故障排障型——单步验证模式（Verification Loop，核心）：当前属于报错/灰显/无响应或试后未解决场景。',
+        '   ① 每次只给信息增益最高的 1 个操作步骤，严禁一次堆砌多个“如果 A…如果 B…”条件分支；',
+        '   ② 本步末尾必须附带「预期可观察结果」（Verification Loop），明确说明操作后界面/按钮/提示应该出现什么变化，以及如果出现不同提示直接反馈什么；',
+        urgentMood
+          ? '   ③ 客户当前处于窗口/患者排队等急躁场景：请先半句共情安抚，并在参考资料允许范围内优先给出不阻断当前接诊/收费/发药流程的应急替代思路，再继续排查根因。'
+          : '   ③ 若客户后续表达急躁或患者排队等待，优先在参考资料允许范围内给出不阻断业务的应急替代思路，再排查根因。',
+      ].join('\n')
+    : '2. 知识咨询型——因果直导与最短路径（核心）：光谱云诊系统运行稳定，业务流程有固定的前后置逻辑关系。① 第 1 句先直接给出明确结论或点破缺失的前置条件 → ② 紧接着直接给出按标准流程解决的 2~3 步最短操作路径（若有最多 2 种常见固定分支，如已发药 vs 未发药，用简明两句话一次讲清，绝不为了少写一步而反问客户让客户先去核对再回来；严禁倾倒冷门分支或无关说明）→ ③ 末尾最多补 1 句关键防坑提醒。常规回复控制在 80~190 字，资料只有一句时直接一句暖心简答。';
 
   const systemParts = [
     baseSystemPrompt,
@@ -338,9 +360,9 @@ export function buildRagSystemPrompt(
       systemParts.push('先回应本轮新增的信息。已问过的问题不要换个说法再问，截图能读到的直接用。客户已经按步骤尝试时，只说下一步，不复述整套流程。确实缺少影响操作的关键信息时，一次只问一项。');
     systemParts.push(
       [
-        '【资深客服三段式回复规范】',
+        '【资深客服分层回复规范】',
         `1. 称呼与语气：${greetingRule}${urgentMood && isFollowUp ? ' 客户当前较着急，先半句安抚再直接给最快办法。' : ''}`,
-        '2. 因果直导与减少反问（核心）：光谱云诊系统运行稳定，业务流程有固定的前后置逻辑关系，客户遇到“点不了/灰显/搜不到/不显示/数量不一致”通常是因为漏了前置操作或开关配置。① 第 1 句先直接给出明确结论或点破缺失的前置条件 → ② 紧接着直接给出按标准流程解决的 2~3 步最短操作路径（若有最多 2 种常见固定分支，如已发药 vs 未发药，用简明两句话一次讲清，绝不为了少写一步而反问客户让客户先去核对再回来；严禁倾倒冷门分支或无关说明）→ ③ 末尾最多补 1 句关键防坑提醒。常规回复控制在 80~190 字，资料只有一句时直接一句暖心简答。',
+        interactionStrategyRule,
         '3. 纯文本与括号规范：严禁使用 Markdown 星号加粗（**文字**）、### 标题或 [文字](链接)；【】或「」仅用于标注参考资料或《真实菜单与端能力地图》中真实存在的菜单、页签或按钮名（不要给普通描述词套括号），严禁提及“资料中提到”“根据参考资料”“AI/机器人/人工客服/转人工”或“联系技术支持”。',
         '4. 事实与同义边界：每一步必须能在下方参考资料正文找到依据，不得凭习惯编造资料外操作或医疗建议；若资料已涵盖同义概念（如输注处方属于处方笺、库存对不上对应盘点核对）请直接清晰解答，确无依据或无法理解意图时只输出 ' +
           HANDOFF_MARKER +
@@ -1069,4 +1091,243 @@ export class AiReplyGenerator implements ReplyGenerator {
       return safeFallback;
     }
   }
+}
+
+/**
+ * Phase 3.1 预留：标准 OpenAI 兼容 tools / tool_calls 多步调用循环封装。
+ * - 默认最大步数 maxSteps = 3（硬上限 5），防止模型陷入死循环；
+ * - 对每次模型请求与每次工具执行均施加独立超时保护；
+ * - 独立纯封装函数，不影响现有 AiReplyGenerator 行为。
+ */
+export interface ToolCallingToolSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  /** 单个工具执行超时毫秒数（受限于 stepTimeoutMs） */
+  timeoutMs?: number;
+  execute: (args: Record<string, unknown>) => Promise<string> | string;
+}
+
+export interface ToolCallingLoopClient {
+  chat: {
+    completions: {
+      create: (
+        body: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+        options?: { timeout?: number; maxRetries?: number; signal?: AbortSignal },
+      ) => Promise<OpenAI.Chat.Completions.ChatCompletion>;
+    };
+  };
+}
+
+export interface ToolCallingLoopInput {
+  client: ToolCallingLoopClient;
+  model: string;
+  messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[];
+  tools: readonly ToolCallingToolSpec[];
+  /** 最大调用步数（默认 3，上限 5） */
+  maxSteps?: number;
+  /** 单步模型调用或工具执行超时毫秒数（默认 8000ms） */
+  stepTimeoutMs?: number;
+  temperature?: number;
+  maxTokens?: number;
+  extraBody?: Record<string, unknown>;
+}
+
+export interface ToolCallTraceEntry {
+  step: number;
+  toolName: string;
+  args: Record<string, unknown>;
+  result?: string;
+  error?: string;
+  timedOut?: boolean;
+  durationMs: number;
+}
+
+export interface ToolCallingLoopResult {
+  content: string;
+  stepsUsed: number;
+  exhaustedMaxSteps: boolean;
+  timedOut?: boolean;
+  toolCalls: ToolCallTraceEntry[];
+}
+
+function raceWithTimeout<T>(promise: Promise<T>, ms: number): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise
+      .then((value) => ({ timedOut: false as const, value }))
+      .finally(() => {
+        if (timer) clearTimeout(timer);
+      }),
+    new Promise<{ timedOut: true }>((resolve) => {
+      timer = setTimeout(() => resolve({ timedOut: true }), ms);
+    }),
+  ]);
+}
+
+function safeParseToolArgs(raw: string | undefined): Record<string, unknown> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function runToolCallingLoop(
+  input: ToolCallingLoopInput,
+): Promise<ToolCallingLoopResult> {
+  const maxSteps = Math.max(1, Math.min(Math.floor(input.maxSteps ?? 3), 5));
+  const stepTimeoutMs = Math.max(20, input.stepTimeoutMs ?? 8000);
+  const toolMap = new Map<string, ToolCallingToolSpec>();
+  for (const tool of input.tools) {
+    if (tool?.name) toolMap.set(tool.name, tool);
+  }
+  const openAiTools: OpenAI.Chat.Completions.ChatCompletionTool[] = [...toolMap.values()].map(
+    (t) => ({
+      type: 'function',
+      function: {
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+      },
+    }),
+  );
+
+  const conversation: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [...input.messages];
+  const toolCalls: ToolCallTraceEntry[] = [];
+  let lastContent = '';
+
+  for (let step = 1; step <= maxSteps; step += 1) {
+    const body: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
+      model: input.model,
+      messages: conversation,
+      ...(openAiTools.length ? { tools: openAiTools, tool_choice: 'auto' } : {}),
+      ...(input.temperature !== undefined ? { temperature: input.temperature } : { temperature: 0.2 }),
+      ...(input.maxTokens !== undefined ? { max_tokens: input.maxTokens } : { max_tokens: 550 }),
+      ...(input.extraBody ?? {}),
+    };
+
+    const llmRace = await raceWithTimeout(
+      Promise.resolve().then(() =>
+        input.client.chat.completions.create(body, { timeout: stepTimeoutMs, maxRetries: 0 }),
+      ),
+      stepTimeoutMs,
+    );
+    if (llmRace.timedOut) {
+      return {
+        content: lastContent,
+        stepsUsed: step,
+        exhaustedMaxSteps: false,
+        timedOut: true,
+        toolCalls,
+      };
+    }
+
+    const message = llmRace.value.choices?.[0]?.message;
+    const textContent = (message?.content ?? '').trim();
+    if (textContent) lastContent = textContent;
+
+    const calls = message?.tool_calls ?? [];
+    if (!calls.length) {
+      return {
+        content: textContent,
+        stepsUsed: step,
+        exhaustedMaxSteps: false,
+        toolCalls,
+      };
+    }
+
+    conversation.push({
+      role: 'assistant',
+      content: message?.content ?? null,
+      tool_calls: calls,
+    });
+
+    for (const call of calls) {
+      const toolName = call.type === 'function' ? call.function.name : '';
+      const rawArgs = call.type === 'function' ? call.function.arguments : undefined;
+      const args = safeParseToolArgs(rawArgs);
+      const spec = toolMap.get(toolName);
+      const startedAt = Date.now();
+
+      if (!spec) {
+        const errorMsg = `未知工具: ${toolName || 'empty'}`;
+        toolCalls.push({
+          step,
+          toolName,
+          args,
+          error: errorMsg,
+          durationMs: Date.now() - startedAt,
+        });
+        conversation.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: JSON.stringify({ ok: false, error: 'unknown_tool' }),
+        });
+        continue;
+      }
+
+      const toolTimeout = Math.max(20, Math.min(spec.timeoutMs ?? stepTimeoutMs, stepTimeoutMs));
+      try {
+        const execRace = await raceWithTimeout(
+          Promise.resolve().then(() => spec.execute(args)),
+          toolTimeout,
+        );
+        if (execRace.timedOut) {
+          toolCalls.push({
+            step,
+            toolName,
+            args,
+            error: '工具执行超时',
+            timedOut: true,
+            durationMs: Date.now() - startedAt,
+          });
+          conversation.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: JSON.stringify({ ok: false, error: 'tool_timeout' }),
+          });
+        } else {
+          const resultStr = String(execRace.value ?? '').slice(0, 2000);
+          toolCalls.push({
+            step,
+            toolName,
+            args,
+            result: resultStr,
+            durationMs: Date.now() - startedAt,
+          });
+          conversation.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: resultStr,
+          });
+        }
+      } catch (err) {
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        toolCalls.push({
+          step,
+          toolName,
+          args,
+          error: errorMsg,
+          durationMs: Date.now() - startedAt,
+        });
+        conversation.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: JSON.stringify({ ok: false, error: 'tool_error' }),
+        });
+      }
+    }
+  }
+
+  return {
+    content: lastContent,
+    stepsUsed: maxSteps,
+    exhaustedMaxSteps: true,
+    toolCalls,
+  };
 }

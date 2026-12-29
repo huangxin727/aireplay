@@ -59,6 +59,12 @@ import {
 import {briefProgress,type TaskBrief} from '../store/taskBrief.js';
 import {askedDetails,briefText,canResume,needsDifferentQuestion,nextProgressQuestion,observeProgress,requestedRepeat,stuckFollowUp,suggestedSteps} from './taskProgress.js';
 import { HANDOFF_MARKER, sanitizeReplyForQiyu, type ReplyGenerator } from './llm.js';
+import { assessFrustration, type FrustrationAssessment } from './frustration.js';
+import {
+  formatIncidentContext,
+  matchActiveIncidents,
+  type ActiveIncident,
+} from './incidents.js';
 import { mentionsRegion, regionApplicable, runReadOnlyLookups, type ReadOnlyLookupTool } from './readOnlyTools.js';
 import { formatImageSummary, type VisionAnalysis, type VisionAnalyzer } from './vision.js';
 import {
@@ -107,6 +113,180 @@ export interface HandoffTicket {
   collectedFacts?: string[];
   imageSummary?: string;
   reason: string;
+  urgency?: 'normal' | 'high' | 'urgent';
+  customerGoal?: string;
+  triedSteps?: string[];
+  currentBlocker?: string;
+  frustrationSignals?: string[];
+  suggestedNextAction?: string;
+}
+
+export interface OrchestratorFeatureFlags {
+  enableIncidentNotice?: boolean;
+  enableFrustrationAutoHandoff?: boolean;
+}
+
+export interface BuildHandoffSummaryExtras {
+  extraGoalContext?: string;
+  extraFactContext?: string;
+}
+
+export interface WarmHandoffNoticeInput {
+  module?: string;
+  category?: string;
+  triedSteps?: string[];
+  currentBlocker?: string;
+  hasImage?: boolean;
+  imageSummary?: string;
+  urgency?: 'normal' | 'high' | 'urgent';
+}
+
+function cleanSingleLine(text: string): string {
+  return text.replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+}
+
+function maskCompactSensitive(text: string): string {
+  return cleanSingleLine(text)
+    .replace(/(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g, '[证件已脱敏]')
+    .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[手机已脱敏]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[邮箱已脱敏]');
+}
+
+function urgencyDisplayLabel(urgency?: HandoffTicket['urgency']): string {
+  if (urgency === 'urgent') return '高焦躁优先';
+  if (urgency === 'high') return '优先处理';
+  return '普通';
+}
+
+function inferSuggestedNextAction(ticket: HandoffTicket): string {
+  if (ticket.suggestedNextAction?.trim()) {
+    return cleanSingleLine(ticket.suggestedNextAction);
+  }
+  const blocker = ticket.currentBlocker ?? '';
+  if (/修改按钮灰色|未找到修改入口/.test(blocker)) {
+    return '核查账号角色配置与原单审核/业务状态，跳过基础核对直接处理';
+  }
+  if (/退费|退药|收费/.test(ticket.category ?? '') || /退费|退药/.test(ticket.reason)) {
+    return '核查原单收费、发药及退费状态，跳过基础核对直接协助处理';
+  }
+  if (ticket.urgency === 'urgent') {
+    return '客户当前较焦急，请先简短安抚并跳过已核对项，结合已核实事实直接处理';
+  }
+  if (ticket.triedSteps?.length) {
+    return '跳过客户已尝试步骤，直接定位当前卡点并协助处理';
+  }
+  return '结合已核实事实与当前卡点直接接手排查，避免二次盘问客户';
+}
+
+/**
+ * 固定 5 行高可读结构化交接摘要（供 /console、告警卡片及工作台坐席 5 秒接手）：
+ * 1. 【紧急度】... | 【模块】...
+ * 2. 【客户诉求】...
+ * 3. 【已核实事实】...
+ * 4. 【已试步骤】...
+ * 5. 【建议接手动作】...
+ */
+export function buildHandoffSummary(
+  ticket: HandoffTicket,
+  extras?: BuildHandoffSummaryExtras,
+): string {
+  const urgencyLabel = urgencyDisplayLabel(ticket.urgency);
+  const moduleLabel = cleanSingleLine(ticket.category || '综合售后') || '综合售后';
+
+  const baseGoal = cleanSingleLine(ticket.customerGoal || ticket.customerQuery || '待核实');
+  const goalParts = [baseGoal];
+  if (extras?.extraGoalContext?.trim()) {
+    goalParts.push(cleanSingleLine(extras.extraGoalContext));
+  }
+  const line2 = `【客户诉求】${goalParts.filter(Boolean).join(' | ')}`;
+
+  const factParts: string[] = [];
+  for (const fact of ticket.collectedFacts ?? []) {
+    const cleaned = cleanSingleLine(fact);
+    if (cleaned) factParts.push(cleaned);
+  }
+  if (ticket.imageSummary?.trim()) {
+    const imgCleaned = cleanSingleLine(ticket.imageSummary);
+    if (imgCleaned && !factParts.some((f) => f.includes(imgCleaned))) {
+      factParts.push(`截图:${imgCleaned}`);
+    }
+  }
+  if (ticket.frustrationSignals?.length) {
+    factParts.push(`受挫信号:${cleanSingleLine(ticket.frustrationSignals.join('、'))}`);
+  }
+  if (extras?.extraFactContext?.trim()) {
+    factParts.push(cleanSingleLine(extras.extraFactContext));
+  }
+  const line3 = `【已核实事实】${factParts.length ? factParts.join('；') : cleanSingleLine(ticket.reason || '暂无已核实字段')}`;
+
+  const tried = (ticket.triedSteps ?? []).map(cleanSingleLine).filter(Boolean);
+  const blocker = ticket.currentBlocker ? cleanSingleLine(ticket.currentBlocker) : '';
+  let triedDesc: string;
+  if (tried.length > 0) {
+    triedDesc = `${tried.join(' → ')}${blocker ? `（仍卡在：${blocker}）` : ''}`;
+  } else if (blocker) {
+    triedDesc = `暂未记录已试步骤（当前卡点：${blocker}）`;
+  } else {
+    triedDesc = '暂无已尝试步骤记录';
+  }
+  const line4 = `【已试步骤】${triedDesc}`;
+
+  const line5 = `【建议接手动作】${inferSuggestedNextAction(ticket)}`;
+
+  return [
+    `【紧急度】${urgencyLabel} | 【模块】${moduleLabel}`,
+    line2,
+    line3,
+    line4,
+    line5,
+  ].join('\n');
+}
+
+/**
+ * 生成对客暖心承接话术（含模块与已尝试步骤，自然不生硬，绝不泄露敏感隐私）。
+ */
+export function buildWarmHandoffNotice(input: WarmHandoffNoticeInput): string {
+  const rawMod = cleanSingleLine(input.module || input.category || '');
+  const safeMod =
+    rawMod &&
+    rawMod !== '未知' &&
+    !/\d{6,}|@/.test(rawMod)
+      ? rawMod.slice(0, 20)
+      : '';
+  const tried = (input.triedSteps ?? [])
+    .map((s) => cleanSingleLine(s))
+    .filter((s) => s.length > 0 && s.length <= 24 && !/\d{6,}/.test(s))
+    .slice(0, 3);
+  const hasImage = Boolean(input.hasImage || input.imageSummary);
+  const topicText = safeMod ? `您这边【${safeMod}】的情况` : '您这边遇到的情况';
+  const triedText = tried.length ? `（已尝试${tried.join('、')}）` : '';
+  const mediaText = hasImage ? '和截图' : '';
+  return `老师别急，${topicText}${triedText}我都记下来了。为了不耽误您时间，我马上把刚才核对的信息${mediaText}一并转给售后同事直接接着帮您处理，您不用再重复说明~`;
+}
+
+/**
+ * 3 行压缩版交接备注（专供七鱼 RPA 转接弹窗「转接备注 / 转接原因」自动填充使用，内置隐私脱敏）。
+ */
+export function formatCompactHandoffNote(ticket: HandoffTicket): string {
+  const urgencyLabel = urgencyDisplayLabel(ticket.urgency);
+  const moduleLabel = maskCompactSensitive(ticket.category || '综合售后').slice(0, 20) || '综合售后';
+  const goal = maskCompactSensitive(ticket.customerGoal || ticket.customerQuery || ticket.reason || '待核实').slice(0, 60);
+  const tried = (ticket.triedSteps ?? []).map(maskCompactSensitive).filter(Boolean).slice(0, 3);
+  const blocker = ticket.currentBlocker ? maskCompactSensitive(ticket.currentBlocker).slice(0, 40) : '';
+  const progressParts = [
+    tried.length ? `已试:${tried.join('→')}` : '',
+    blocker ? `卡点:${blocker}` : '',
+  ].filter(Boolean);
+  const progressText = progressParts.length
+    ? progressParts.join('；')
+    : maskCompactSensitive(ticket.reason || '待坐席核实').slice(0, 70);
+  const nextAction = maskCompactSensitive(inferSuggestedNextAction(ticket)).slice(0, 70);
+
+  return [
+    `【${urgencyLabel}|${moduleLabel}】诉求：${goal}`,
+    `【进度】${progressText}`,
+    `【建议】${nextAction}`,
+  ].join('\n');
 }
 
 export interface CompanionMediaInput {
@@ -365,6 +545,8 @@ export type OrchestratorDecision =
       reason: string;
       resolved?: boolean;
       feedbackKind?: 'explicit_confirmed' | 'thanks' | 'checking';
+      frustration?: FrustrationAssessment;
+      matchedIncidents?: ActiveIncident[];
     }
   | {
       action: 'reply';
@@ -383,6 +565,8 @@ export type OrchestratorDecision =
       source: 'kb_faq_direct' | 'kb_rag_llm' | 'vision_rag_llm' | 'clarify' | 'greeting' | 'llm_general' | 'fallback';
       hits: KnowledgeHit[];
       vision?: VisionAnalysis;
+      frustration?: FrustrationAssessment;
+      matchedIncidents?: ActiveIncident[];
     }
   | {
       action: 'handoff';
@@ -402,6 +586,8 @@ export type OrchestratorDecision =
       handoffTicket?: HandoffTicket;
       hits: KnowledgeHit[];
       vision?: VisionAnalysis;
+      frustration?: FrustrationAssessment;
+      matchedIncidents?: ActiveIncident[];
     };
 
 export const NEW_GROUP_ONBOARDING_REPLY =
@@ -454,6 +640,10 @@ export interface OrchestratorDeps {
   lookupTools?: ReadOnlyLookupTool[];
   /** 可选：自定义前置收料转人工流程列表（未传时自动从 config.kb.dir 加载） */
   collectHandoffFlows?: CollectHandoffFlow[];
+  /** 可选：动态获取当前实时故障/维护公告列表 */
+  getActiveIncidents?: () => ActiveIncident[];
+  /** 可选：动态获取编排器功能开关（默认 enableIncidentNotice=true, enableFrustrationAutoHandoff=false） */
+  getFeatureFlags?: () => OrchestratorFeatureFlags;
 }
 
 const COLLECT_REFUSAL_RE =
@@ -593,6 +783,10 @@ export class ReplyOrchestrator {
     deferState?: boolean;
     /** 内部复合问题拆解子调用标记，避免递归拆分 */
     subCall?: boolean;
+    /** 可选：调用方按轮次注入实时故障公告（优先于 deps.getActiveIncidents） */
+    activeIncidents?: ActiveIncident[];
+    /** 可选：调用方按轮次注入功能开关（与 deps.getFeatureFlags 合并且优先） */
+    featureFlags?: OrchestratorFeatureFlags;
   }): Promise<OrchestratorDecision> {
     const mention = groupMessage(input.userText);
     const reminder = mention.ping && !input.images?.length && !input.expectedImages;
@@ -625,7 +819,16 @@ export class ReplyOrchestrator {
     const resume=!speakerSwitched && canResume(stored,input.userText,Date.now()) && !input.images?.length && !input.expectedImages;
     const brief=!speakerSwitched && !input.subCall && !input.priorSolution?.reopened && !revision && !saved?.pendingTopics?.length &&
       (resume || (saved && !startsNewTask(messages,input.userText))) ? stored : undefined;
-    let decision = await this.decideInternal(input,brief,reminder);
+    const telemetry: {
+      frustration?: FrustrationAssessment;
+      matchedIncidents?: ActiveIncident[];
+    } = {};
+    const attachTelemetry = (d: OrchestratorDecision): OrchestratorDecision => ({
+      ...d,
+      ...(telemetry.frustration ? { frustration: telemetry.frustration } : {}),
+      ...(telemetry.matchedIncidents?.length ? { matchedIncidents: telemetry.matchedIncidents } : {}),
+    });
+    let decision = await this.decideInternal(input,brief,reminder,telemetry);
     // 纯催问没有提供新的配图依据。挂号凭证绝不搭配通用问诊、收费手册图。
     if (decision.action==='reply' && decision.replyImages?.length &&
         (reminder || isRegistrationTicket(input.userText) || isRegistrationTicket(decision.vision?.summary ?? '') ||
@@ -651,21 +854,29 @@ export class ReplyOrchestrator {
         }else{
           const reason='已问过相关信息或客户已尝试该操作，需人工继续核实';
           if(!input.deferState)this.deps.store.setHumanTakeover(input.sessionId,true);
-          return {
+          const ticket: HandoffTicket = {
+            category: state.module || primaryDomainLabel(input.userText),
+            customerQuery: input.userText.replace(/\s+/g,' ').trim().slice(0,300),
+            collectedFacts: [briefText(progress)].filter(Boolean),
+            imageSummary: decision.vision ? formatImageSummary(decision.vision) || undefined : undefined,
+            reason,
+            urgency: telemetry.frustration?.level === 'high' ? 'urgent' : telemetry.frustration?.level === 'medium' ? 'high' : 'normal',
+            customerGoal: taskSummary({...state, terminal: undefined}) || input.userText.replace(/\s+/g,' ').trim().slice(0,120),
+            ...(progress.tried.length ? { triedSteps: [...progress.tried] } : {}),
+            ...(progress.blocker ? { currentBlocker: progress.blocker } : {}),
+            ...(telemetry.frustration?.signals.length ? { frustrationSignals: [...telemetry.frustration.signals] } : {}),
+          };
+          return attachTelemetry({
             action:'handoff',
             reason,
-            handoffSummary:'【转人工原因】'+reason+' 【排查进度】'+briefText(progress),
-            handoffTicket:{
-              category: state.module || primaryDomainLabel(input.userText),
-              customerQuery: input.userText.replace(/\s+/g,' ').trim().slice(0,300),
-              collectedFacts: [briefText(progress)].filter(Boolean),
-              imageSummary: decision.vision ? formatImageSummary(decision.vision) || undefined : undefined,
-              reason,
-            },
+            handoffSummary: buildHandoffSummary(ticket, {
+              extraFactContext: `【转人工原因】${reason} 【排查进度】${briefText(progress)}`,
+            }),
+            handoffTicket: ticket,
             replyText:this.deps.config.session.handoffReplyText,
             hits:decision.hits,
             vision:decision.vision,
-          };
+          });
         }
       }
     }
@@ -675,9 +886,9 @@ export class ReplyOrchestrator {
         replyText:'请保留截图里的隐私遮挡，不用发原图。只需告诉我页面上的状态、报错文字或缺少的行数，单号和个人信息请略去。'};
     }
     if (prevResolved && (decision.action === 'reply' || decision.action === 'handoff')) {
-      return { ...decision, prevResolved: true };
+      return attachTelemetry({ ...decision, prevResolved: true });
     }
-    return decision;
+    return attachTelemetry(decision);
   }
 
   private async decideInternal(input: {
@@ -693,7 +904,12 @@ export class ReplyOrchestrator {
     deferState?: boolean;
     /** 内部复合问题拆解子调用标记，避免递归拆分 */
     subCall?: boolean;
-  },brief?:TaskBrief,reminder=false): Promise<OrchestratorDecision> {
+    activeIncidents?: ActiveIncident[];
+    featureFlags?: OrchestratorFeatureFlags;
+  },brief?:TaskBrief,reminder=false,telemetry?:{
+    frustration?: FrustrationAssessment;
+    matchedIncidents?: ActiveIncident[];
+  }): Promise<OrchestratorDecision> {
     const { config, store, replyGenerator, visionAnalyzer } = this.deps;
     const kbRetriever = this.deps.getKbRetriever ? this.deps.getKbRetriever() : this.deps.kbRetriever;
     const { sessionId, uid, images } = input;
@@ -763,12 +979,70 @@ export class ReplyOrchestrator {
         && (reminder || Object.keys(facts).length>0 || isAnswerContinuation(input.userText, [previous?.content, prevDiagnosis?.goal].join(' ')))
       ));
     let activeDiagnosis = mergeDiagnosis(prevDiagnosis, {...extractDiagnosisPatch(diagText), ...facts});
-    const progressText=()=>briefProgress(observeProgress(brief,activeDiagnosis,diagText,Date.now()));
+    const featureFlags: OrchestratorFeatureFlags = {
+      ...(this.deps.getFeatureFlags?.() ?? {}),
+      ...(input.featureFlags ?? {}),
+    };
+    const incidentNoticeEnabled = featureFlags.enableIncidentNotice !== false;
+    const rawIncidents: ActiveIncident[] = incidentNoticeEnabled
+      ? (input.activeIncidents ?? this.deps.getActiveIncidents?.() ?? [])
+      : [];
+    const currentProgress = () => observeProgress(brief, activeDiagnosis, diagText, Date.now());
+    const progressText=()=>briefProgress(currentProgress());
+    const frustrationHistory: ChatMessage[] = clearHistoryForTopicReset
+      ? []
+      : messages.filter((m, i) => {
+          const owner = m.role === 'user' ? m.speaker : messages[i - 1]?.speaker;
+          return sanitizeSpeaker(owner) === currentSpeaker;
+        });
+    const computeFrustration = (v?: VisionAnalysis): FrustrationAssessment => {
+      const diagForScore = v
+        ? mergeDiagnosis(activeDiagnosis, extractDiagnosisPatch(diagText, v))
+        : activeDiagnosis;
+      const progForScore = observeProgress(brief, diagForScore, diagText, Date.now());
+      return assessFrustration({
+        userText: input.userText,
+        history: frustrationHistory,
+        diagnosis: diagForScore,
+        brief: progForScore,
+        vision: v,
+        clarificationRounds,
+      });
+    };
+    const computeMatchedIncidents = (v?: VisionAnalysis): ActiveIncident[] => {
+      if (!rawIncidents.length) return [];
+      const mod =
+        (v?.module && v.module !== '未知' ? v.module : undefined) ??
+        activeDiagnosis?.module ??
+        primaryDomainLabel(input.userText || userText);
+      const matchText = [
+        input.userText,
+        userText,
+        v?.errorText,
+        v?.popupErrorText,
+        v?.summary,
+      ]
+        .filter(Boolean)
+        .join(' ');
+      return matchActiveIncidents(rawIncidents, { userText: matchText, module: mod });
+    };
+    let currentFrustration: FrustrationAssessment = computeFrustration();
+    let currentMatchedIncidents: ActiveIncident[] = computeMatchedIncidents();
+    const syncTelemetry = () => {
+      if (!telemetry) return;
+      telemetry.frustration = currentFrustration;
+      telemetry.matchedIncidents = currentMatchedIncidents.length ? currentMatchedIncidents : undefined;
+    };
     let matchedWorkflowSpecs: WorkflowProcessSpec[] = [];
     let matchedWorkflowEx: MatchedWorkflowException | undefined;
-    const buildHandoffSummary = (reason: string, matchedHits: KnowledgeHit[] = [], v?: VisionAnalysis): string => {
-      const parts: string[] = [`【转人工原因】${reason}`];
-      if (referencedSteps) parts.push('【前面建议的操作，未确认执行】' + referencedSteps);
+    const buildHandoffSummaryInternal = (
+      ticket: HandoffTicket,
+      reason: string,
+      matchedHits: KnowledgeHit[] = [],
+      v?: VisionAnalysis,
+    ): string => {
+      const factExtras: string[] = [`【转人工原因】${reason}`];
+      if (referencedSteps) factExtras.push('【前面建议的操作，未确认执行】' + referencedSteps);
       const trail = activeDiagnosis?.visualTrail ?? [];
       const lastTrail = trail.at(-1);
       const mod = v?.module && v.module !== '未知' ? v.module : activeDiagnosis?.module ?? lastTrail?.module;
@@ -804,7 +1078,7 @@ export class ReplyOrchestrator {
         v?.visibleActions?.length ? `可见按钮:${v.visibleActions.join('/')}` : '',
         trailSummary && trail.length > 0 ? `截图演进:${trailSummary}` : '',
       ].filter(Boolean);
-      if (diagInfo.length) parts.push(`【已确认信息】${diagInfo.join(' | ')}`);
+      if (diagInfo.length) factExtras.push(`【已确认信息】${diagInfo.join(' | ')}`);
       const handoffSpecs = matchedWorkflowSpecs.length
         ? matchedWorkflowSpecs
         : findWorkflowSpecs(activeDiagnosis?.workflowId ? [activeDiagnosis.workflowId] : [], userText);
@@ -814,32 +1088,37 @@ export class ReplyOrchestrator {
       const handoffEx =
         matchedWorkflowEx ?? matchWorkflowException(handoffSpecs, userText, handoffDiag);
       if (handoffSpecs.length > 0) {
-        parts.push(`【命中流程】${handoffSpecs.map((s) => `${s.workflowId}(${s.module})`).join('、')}`);
+        factExtras.push(`【命中流程】${handoffSpecs.map((s) => `${s.workflowId}(${s.module})`).join('、')}`);
       }
       if (handoffEx) {
-        parts.push(`【异常分支】${handoffEx.label}：${handoffEx.guidance}`);
+        factExtras.push(`【异常分支】${handoffEx.label}：${handoffEx.guidance}`);
       }
       if (matchedHits.length > 0) {
-        parts.push(`【已检参考】${matchedHits.slice(0, 2).map(h => h.item.question || h.item.source).join('；')}`);
+        factExtras.push(`【已检参考】${matchedHits.slice(0, 2).map(h => h.item.question || h.item.source).join('；')}`);
       }
+      const goalExtras: string[] = [];
       if(followUp && !detailReply){
         const first=history.at(-4),prompt=history.at(-3);
         if(first?.role==='user'&&prompt?.role==='assistant'&&Date.now()-first.timestamp<FOLLOW_UP_WINDOW_MS&&
             (secondClarification || linkedPrompts(prompt.content,history.at(-1)!.content))){
-          parts.push('【最初问题】'+first.content.slice(0,120),'【首次追问】'+prompt.content.slice(0,120));
+          goalExtras.push('【最初问题】'+first.content.slice(0,120),'【首次追问】'+prompt.content.slice(0,120));
         }
-        parts.push('【之前的问题】'+followUpBase.slice(0,120),'【已追问】'+history.at(-1)!.content);
+        goalExtras.push('【之前的问题】'+followUpBase.slice(0,120),'【已追问】'+history.at(-1)!.content);
       }
-      if(detailReply)parts.push('【已追问】'+history.at(-1)!.content);
-      if (splitReply?.route) parts.push('【打印诉求】'+splitReply.route.slice(0,100));
+      if(detailReply)goalExtras.push('【已追问】'+history.at(-1)!.content);
+      if (splitReply?.route) goalExtras.push('【打印诉求】'+splitReply.route.slice(0,100));
       const latest = input.userText.replace(/\s+/g, ' ').trim();
       const snippet = detailReply ? userText.trim().slice(-180) :
         latest.length > 180 ? latest.slice(0,80)+'…'+latest.slice(-96) : latest;
-      if (snippet) parts.push(`【客户原话】${snippet}`);
-      return parts.join(' ');
+      if (snippet) goalExtras.push(`【客户原话】${snippet}`);
+      return buildHandoffSummary(ticket, {
+        extraGoalContext: goalExtras.join(' '),
+        extraFactContext: factExtras.join(' '),
+      });
     };
     const buildHandoffTicket = (reason: string, v?: VisionAnalysis): HandoffTicket => {
       const lastTrail = activeDiagnosis?.visualTrail?.at(-1);
+      const prog = currentProgress();
       const mod = v?.module && v.module !== '未知' ? v.module : activeDiagnosis?.module ?? lastTrail?.module;
       const page =
         v?.pageTitle ||
@@ -868,25 +1147,49 @@ export class ReplyOrchestrator {
         errText ? `报错提示: ${errText}` : '',
         disabledCtrls?.length ? `灰置/缺失控件: ${disabledCtrls.join('、')}` : '',
         formAnomaly ? `表单异常: ${formAnomaly}` : '',
-        progressText(),
+        briefProgress(prog),
       ].filter(Boolean);
       const category =
         mod ||
         matchedWorkflowSpecs[0]?.module ||
         primaryDomainLabel(input.userText || userText);
       const customerQuery = (input.userText || userText || '[仅发送了截图]').replace(/\s+/g, ' ').trim().slice(0, 300);
+      const customerGoal =
+        taskSummary({ ...activeDiagnosis, terminal: undefined }) ||
+        activeDiagnosis?.goal ||
+        customerQuery.slice(0, 120);
+      const currentBlocker =
+        prog.blocker ||
+        errText ||
+        (disabledCtrls?.length ? disabledCtrls.join('、') : undefined) ||
+        formAnomaly ||
+        undefined;
+      const urgency: HandoffTicket['urgency'] =
+        currentFrustration.level === 'high'
+          ? 'urgent'
+          : currentFrustration.level === 'medium' ||
+              /系统Bug|服务器|报错|500|崩溃|投诉|退款|扣款|数据异常|重复/.test(reason)
+            ? 'high'
+            : 'normal';
       const imageSummary = v
         ? formatImageSummary(v) || undefined
         : lastTrail
           ? formatVisualEvidenceSummary(lastTrail) || undefined
           : undefined;
-      return {
+      const ticket: HandoffTicket = {
         category,
         customerQuery,
         ...(collectedFacts.length ? { collectedFacts } : {}),
         ...(imageSummary ? { imageSummary } : {}),
         reason,
+        urgency,
+        customerGoal,
+        ...(prog.tried.length ? { triedSteps: [...prog.tried] } : {}),
+        ...(currentBlocker ? { currentBlocker } : {}),
+        ...(currentFrustration.signals.length ? { frustrationSignals: [...currentFrustration.signals] } : {}),
       };
+      ticket.suggestedNextAction = inferSuggestedNextAction(ticket);
+      return ticket;
     };
     const handoff = (
       reason: string,
@@ -903,21 +1206,74 @@ export class ReplyOrchestrator {
       if (!input.deferState) store.setHumanTakeover(sessionId, true);
       const baseTicket = buildHandoffTicket(reason, v);
       const handoffTicket: HandoffTicket = options?.ticketOverride
-        ? { ...baseTicket, ...options.ticketOverride }
+        ? {
+            ...baseTicket,
+            ...options.ticketOverride,
+            ...(options.ticketOverride.customerQuery && !options.ticketOverride.customerGoal
+              ? { customerGoal: options.ticketOverride.customerQuery }
+              : {}),
+          }
         : baseTicket;
+      if (!handoffTicket.suggestedNextAction) {
+        handoffTicket.suggestedNextAction = inferSuggestedNextAction(handoffTicket);
+      }
+      const isCollectMaterialHandoff = Boolean(
+        handoffTicket.collectedFacts?.some((f) => f.startsWith('前置收料流程')),
+      );
       return {
         action: 'handoff',
         reason,
         ...(options?.silentHandoff ? { silentHandoff: true } : {}),
         ...(options?.sendHandoffReply ? { sendHandoffReply: true } : {}),
         ...(options?.muteDurationMs ? { muteDurationMs: options.muteDurationMs } : {}),
-        handoffSummary: handoffTicket.collectedFacts?.some(f=>f.startsWith('前置收料流程')) ?
-          [reason,...handoffTicket.collectedFacts].join(' | ') : buildHandoffSummary(reason, matchedHits, v),
+        handoffSummary: isCollectMaterialHandoff
+          ? buildHandoffSummary(handoffTicket, {
+              extraFactContext: [reason, ...(handoffTicket.collectedFacts ?? [])].join(' | '),
+            })
+          : buildHandoffSummaryInternal(handoffTicket, reason, matchedHits, v),
         handoffTicket,
         replyText: options?.silentHandoff ? '' : (options?.replyText ?? config.session.handoffReplyText),
         hits: matchedHits,
         vision: v,
       };
+    };
+    const maybeFrustrationAutoHandoff = (
+      v?: VisionAnalysis,
+    ): Extract<OrchestratorDecision, { action: 'handoff' }> | undefined => {
+      if (input.subCall || featureFlags.enableFrustrationAutoHandoff !== true) return undefined;
+      if (currentFrustration.level !== 'high') return undefined;
+      const diag = v
+        ? mergeDiagnosis(activeDiagnosis, extractDiagnosisPatch(diagText, v))
+        : activeDiagnosis;
+      const prog = observeProgress(brief, diag, diagText, Date.now());
+      const mod =
+        (v?.module && v.module !== '未知' ? v.module : undefined) ??
+        diag?.module ??
+        primaryDomainLabel(input.userText || userText);
+      const blocker =
+        prog.blocker ||
+        v?.popupErrorText ||
+        v?.errorText ||
+        diag?.errorText ||
+        undefined;
+      const warmNotice = buildWarmHandoffNotice({
+        module: mod,
+        triedSteps: prog.tried,
+        currentBlocker: blocker,
+        hasImage: Boolean(v || images?.length || diag?.visualTrail?.length),
+        urgency: 'urgent',
+      });
+      const reason = `客户隐性受挫度高(${currentFrustration.score}分)：${currentFrustration.signals.join('；')}`;
+      return handoff(reason, [], v, {
+        sendHandoffReply: true,
+        replyText: warmNotice,
+        ticketOverride: {
+          urgency: 'urgent',
+          ...(prog.tried.length ? { triedSteps: [...prog.tried] } : {}),
+          ...(blocker ? { currentBlocker: blocker } : {}),
+          frustrationSignals: [...currentFrustration.signals],
+        },
+      });
     };
 
     const recentSentUrls = extractRecentAssistantUrls(messages);
@@ -973,6 +1329,7 @@ export class ReplyOrchestrator {
     if (store.isHumanTakeover(sessionId)) {
       return { action: 'silent', reason: '会话已由人工接管' };
     }
+    syncTelemetry();
 
     // 0. 客户明确排斥 AI / 要求关闭删除 AI：0 延迟静默转人工并静音冷却 24 小时，绝不发安抚废话
     if (input.userText && detectUserRejectsAi(input.userText)) {
@@ -1191,6 +1548,12 @@ export class ReplyOrchestrator {
         workflowIds: ['新客户开通对接服务'],
         replyText: NEW_GROUP_ONBOARDING_REPLY,
       };
+    }
+
+    // 1.7 高受挫度自动 Warm Handoff（仅当 enableFrustrationAutoHandoff === true 时生效；默认 Shadow Mode 仅打分不拦截）
+    const earlyFrustrationHandoff = maybeFrustrationAutoHandoff();
+    if (earlyFrustrationHandoff) {
+      return earlyFrustrationHandoff;
     }
 
     // 先识别换题，再逐项累计收料。附件只能证明已上传，不能证明内容完整。
@@ -1457,7 +1820,7 @@ export class ReplyOrchestrator {
       recordClarifySlot(result.slot);
       return {action:'reply',source:'clarify',askedSlot:result.slot,replyText:result.question,hits:[],vision:image};
     };
-    if (!hasImages && !input.expectedImages) {
+    if (!hasImages && !input.expectedImages && currentMatchedIncidents.length === 0) {
       if (prevDiagnosis?.askedSlots?.includes('packMismatch') && /^(?:\[?ok\]?|好的?|嗯|知道了)[！!。]*$/i.test(input.userText.trim()))
         return {action:'silent',reason:'客户简短应答，包装单位及原单未确认，等待补充'};
       const step=diagnosticStep();
@@ -1496,7 +1859,7 @@ export class ReplyOrchestrator {
         }
       }
     };
-    if (!hasImages && !input.expectedImages && (!prevDiagnosis?.visualTrail?.length || isStockPrompt(lastStaff?.content) || !!prevDiagnosis.trace ||
+    if (!hasImages && !input.expectedImages && currentMatchedIncidents.length === 0 && (!prevDiagnosis?.visualTrail?.length || isStockPrompt(lastStaff?.content) || !!prevDiagnosis.trace ||
         prevDiagnosis.askedSlots?.some(s=>['deliveryRows','traceCountScope','receiptPosted','receiptLine'].includes(s)) ||
         /出库后.*库存|未绑(?:入|定).*档案/.test(input.userText))) {
       const result=supportDecision(input.userText);
@@ -1641,6 +2004,7 @@ export class ReplyOrchestrator {
         !input.expectedImages &&
         !exhaustedClarifications &&
         !hasReusableVisual &&
+        currentFrustration.level === 'low' &&
         !activeDiagnosis?.askedSlots?.includes('screenshot') &&
         config.vision.enabled &&
         Boolean(visionAnalyzer) &&
@@ -1744,6 +2108,14 @@ export class ReplyOrchestrator {
       } catch (err) {
         // 视觉模型异常时保守转人工，不盲目乱答
         return handoff(`截图视觉分析失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      // 视觉结果返回后立即刷新受挫评分与实时公告匹配（捕获连续 same_page 与截图报错关键词）
+      currentFrustration = computeFrustration(vision);
+      currentMatchedIncidents = computeMatchedIncidents(vision);
+      syncTelemetry();
+      const postVisionFrustrationHandoff = maybeFrustrationAutoHandoff(vision);
+      if (postVisionFrustrationHandoff) {
+        return postVisionFrustrationHandoff;
       }
       // 同一打印问题中，系统已配对与应用搜索失败可以同时成立。只在两张图有明确证据时接续。
       if (vision.conflict && vision.stepTransition==='next_step' && vision.page==='打印设置' &&
@@ -2662,6 +3034,21 @@ export class ReplyOrchestrator {
       );
     }
 
+    if (currentMatchedIncidents.length > 0) {
+      const incidentHits: KnowledgeHit[] = currentMatchedIncidents.map((inc, idx) => ({
+        item: {
+          id: `incident#${inc.id || idx + 1}`,
+          source: `实时故障公告:${inc.title}`,
+          isFaq: false,
+          question: inc.title,
+          content: `${inc.title}\n${inc.customerGuidance}`,
+        },
+        score: 1,
+      }));
+      const seenIncidentIds = new Set(incidentHits.map((h) => h.item.id));
+      hits = [...incidentHits, ...hits.filter((h) => !seenIncidentIds.has(h.item.id))];
+    }
+
     if(localCoverage&&!hits.length)return handoff('地区医保支持范围未核实');
     // 3a. 纯文本高置信度标准 FAQ 直接返回，无需消耗大模型 Token
     const topHit = hits[0];
@@ -2691,6 +3078,7 @@ export class ReplyOrchestrator {
     matchedWorkflowEx = matchWorkflowException(matchedWorkflowSpecs, routingText, activeDiagnosis);
     const reject = (reason:string): Promise<OrchestratorDecision> => askScreenshotOrHandoff('答复复核未通过：'+reason, hits, vision);
     if (
+      currentMatchedIncidents.length === 0 &&
       !fieldGuide && !vision && !hasImages && !complex && !queries.size &&
       topHit && topHit === originalTop && exactQuestion(userText,topHit) && exactAnswers.size===1 &&
       topHit.item.isFaq &&
@@ -2711,6 +3099,7 @@ export class ReplyOrchestrator {
     // 3b. 严格知识库模式下，未检索到高置信资料，或截图定性为 unknown 且未强命中 ->
     // 若尚未发图/未追问且属于可看图排查的系统操作异常，先温和引导发一张完整报错截图；否则直接转接人工，绝不猜测回复
     if (
+      currentMatchedIncidents.length === 0 &&
       config.kb.enabled &&
       config.kb.strictMode &&
       kbRetriever &&
@@ -2725,6 +3114,23 @@ export class ReplyOrchestrator {
 
     // 4. 组装 RAG 上下文 + 截图诊断上下文交由大模型生成分步回复
     const contextParts: string[] = [];
+    // 实时故障/维护公告置顶注入（优先级高于普通 FAQ 与 user_operation 判定）
+    if (currentMatchedIncidents.length > 0) {
+      const incidentCtx = formatIncidentContext(currentMatchedIncidents);
+      if (incidentCtx) contextParts.push(incidentCtx);
+    }
+    // 中度受挫（或 Shadow Mode 高受挫）降粒度共情与单步验证约束
+    if (currentFrustration.level === 'medium' || currentFrustration.level === 'high') {
+      contextParts.push(
+        [
+          `【情绪安抚与单步降粒度约束（受挫评分:${currentFrustration.score}，信号:${currentFrustration.signals.join('、') || '多轮排查受阻'}）】`,
+          '1. 首句必须先简短共情安抚客户（如“老师别急，刚才确实耽误您时间了，我帮您一步步快速处理”）；',
+          '2. 严禁再向客户索要截图或重复询问已经提供过的信息；',
+          '3. 严禁一次抛出多个条件分支（不要“如果A…如果B…”堆砌），本轮只给当前最直接的 1 步操作；',
+          '4. 本步末尾必须写清预期可观察现象（Verification Loop），说明做完后界面应该出现什么结果。',
+        ].join('\n'),
+      );
+    }
     if (prevDiagnosis?.trace && !vision?.conflict && vision?.stepTransition!=='unrelated') {
       contextParts.push(taskSummary({...prevDiagnosis,trace: traceFacts(prevDiagnosis.trace,input.userText)})+
         '。已确认的步骤不要重复指导，未确认的不能当作已执行。客户自述和截图不是后台核实记录。');
@@ -2805,7 +3211,7 @@ export class ReplyOrchestrator {
       lastStaff?.role === 'assistant' &&
       normalizeReplyForRepeatCheck(rawDraft) === normalizeReplyForRepeatCheck(lastStaff.content),
     );
-    const draft = wouldRepeatDraft && config.ai.mode === 'llm' ? undefined : rawDraft;
+    const draft = currentMatchedIncidents.length > 0 || (wouldRepeatDraft && config.ai.mode === 'llm') ? undefined : rawDraft;
     if (wouldRepeatDraft && config.ai.mode === 'llm') {
       contextParts.push(
         '【多轮防复读提示】上一轮已告知客户基础操作路径，本轮客户提出了进一步确认或疑虑，请先直接回应客户的新问题（如“可以的/是的/不需要”），再补充说明关键依据，严禁原样复读上一轮话术。',

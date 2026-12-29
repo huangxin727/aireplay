@@ -31,9 +31,16 @@ export interface HandoffTicketInput {
   imageSummary?: string;
   reason: string;
   handoffSummary?: string;
+  urgency?: 'normal' | 'high' | 'urgent';
+  customerGoal?: string;
+  triedSteps?: string[];
+  currentBlocker?: string;
+  frustrationSignals?: string[];
+  suggestedNextAction?: string;
 }
 
 export const HANDOFF_TICKET_DEDUP_MS = 60_000;
+export const URGENT_HANDOFF_PREFIX = '🔥 [高焦躁优先接手]';
 
 /**
  * 校验告警 Webhook URL，仅允许 https://（本地测试允许 127.0.0.1 / localhost），严防 SSRF。
@@ -96,31 +103,66 @@ function buildWebhookPayload(url: string, event: AlertEvent): Record<string, unk
 
 function privateTicket(ticket:HandoffTicketInput):HandoffTicketInput {
   const clean=(value:string)=>redactSensitiveText(value).replace(/[\r\n<>]/g,' ').slice(0,180);
+  const cleanList=(items?:string[])=>{
+    const cleaned=(items ?? []).map(clean).filter(Boolean).slice(0,6);
+    return cleaned.length>0 ? cleaned : undefined;
+  };
   const material=ticket.collectedFacts?.some(f=>f.startsWith('前置收料流程'));
+  const urgency=ticket.urgency==='urgent' || ticket.urgency==='high' || ticket.urgency==='normal'
+    ? ticket.urgency : undefined;
   return {
     sessionId:/^[a-z0-9_-]{1,64}$/i.test(ticket.sessionId) && !/(?:^|\D)1[3-9]\d{9}(?!\d)/.test(ticket.sessionId)
       ? ticket.sessionId : 'ref-'+createHash('sha256').update(ticket.sessionId).digest('hex').slice(0,12),
-    category:ticket.category && clean(ticket.category),
+    category:ticket.category ? clean(ticket.category) : undefined,
     reason:material ? clean(ticket.reason) : '请在授权工作台查看问题及排查记录',
     customerQuery:'原始对话仅在工作台可见',
     collectedFacts:ticket.collectedFacts?.filter(f=>/^(?:前置收料流程|已提供项|缺少项或待核验|缺少项|终端|模块|流程)[:：]/.test(f)).map(clean),
+    urgency,
+    customerGoal:ticket.customerGoal?.trim() ? clean(ticket.customerGoal) : undefined,
+    triedSteps:cleanList(ticket.triedSteps),
+    currentBlocker:ticket.currentBlocker?.trim() ? clean(ticket.currentBlocker) : undefined,
+    frustrationSignals:cleanList(ticket.frustrationSignals),
+    suggestedNextAction:ticket.suggestedNextAction?.trim() ? clean(ticket.suggestedNextAction) : undefined,
   };
 }
 
 export function formatHandoffTicketMarkdown(ticket: HandoffTicketInput, now = Date.now()): string {
   ticket=privateTicket(ticket);
   const timeStr = new Date(now).toLocaleString('zh-CN', { hour12: false });
+  const titlePrefix = ticket.urgency === 'urgent' ? `${URGENT_HANDOFF_PREFIX} ` : '';
   const lines = [
-    '### 📋 《AI客服预诊断交接单》',
+    `### ${titlePrefix}📋 《AI客服预诊断交接单》`,
     `- **客户/会话**：${ticket.sessionId}`,
   ];
+  if (ticket.urgency) {
+    const urgencyLabel =
+      ticket.urgency === 'urgent' ? '高焦躁优先' : ticket.urgency === 'high' ? '优先' : '常规';
+    lines.push(`- **紧急度**：${urgencyLabel}`);
+  }
   if (ticket.category?.trim()) {
     lines.push(`- **业务分类**：${ticket.category.trim()}`);
+  }
+  if (ticket.customerGoal?.trim()) {
+    lines.push(`- **客户诉求**：${ticket.customerGoal.trim()}`);
   }
   lines.push(`- **转人工原因**：${ticket.reason.trim() || '需人工介入核实'}`);
   const facts = (ticket.collectedFacts ?? []).map((f) => f.trim()).filter(Boolean);
   if (facts.length > 0) {
     lines.push(`- **已收集事实**：${facts.join('；')}`);
+  }
+  const tried = (ticket.triedSteps ?? []).map((s) => s.trim()).filter(Boolean);
+  if (tried.length > 0) {
+    const blockerSuffix = ticket.currentBlocker?.trim() ? `（当前卡点：${ticket.currentBlocker.trim()}）` : '';
+    lines.push(`- **已试步骤**：${tried.join(' → ')}${blockerSuffix}`);
+  } else if (ticket.currentBlocker?.trim()) {
+    lines.push(`- **当前卡点**：${ticket.currentBlocker.trim()}`);
+  }
+  const signals = (ticket.frustrationSignals ?? []).map((s) => s.trim()).filter(Boolean);
+  if (signals.length > 0) {
+    lines.push(`- **受挫信号**：${signals.join('；')}`);
+  }
+  if (ticket.suggestedNextAction?.trim()) {
+    lines.push(`- **建议接手动作**：${ticket.suggestedNextAction.trim()}`);
   }
   lines.push(`- **触发时间**：${timeStr}`);
   return lines.join('\n');
@@ -131,7 +173,12 @@ function buildHandoffTicketPayload(
   ticket: HandoffTicketInput,
   now: number,
 ): Record<string, unknown> {
-  const markdown = formatHandoffTicketMarkdown(ticket, now);
+  const safeTicket = privateTicket(ticket);
+  const markdown = formatHandoffTicketMarkdown(safeTicket, now);
+  const dingTitle =
+    safeTicket.urgency === 'urgent'
+      ? `${URGENT_HANDOFF_PREFIX} AI客服预诊断交接单`
+      : 'AI客服预诊断交接单';
   if (/qyapi\.weixin\.qq\.com/i.test(url)) {
     return {
       msgtype: 'markdown',
@@ -142,7 +189,7 @@ function buildHandoffTicketPayload(
     return {
       msgtype: 'markdown',
       markdown: {
-        title: 'AI客服预诊断交接单',
+        title: dingTitle,
         text: markdown,
       },
     };
@@ -157,7 +204,7 @@ function buildHandoffTicketPayload(
     source: 'guangpu-ai-rpa',
     type: 'handoff_ticket',
     time: now,
-    ticket,
+    ticket: safeTicket,
     markdown,
   };
 }
@@ -297,10 +344,11 @@ export class AlertNotifier {
       return false;
     }
 
+    const titlePrefix = ticket.urgency === 'urgent' ? `${URGENT_HANDOFF_PREFIX} ` : '';
     const event: AlertEvent = {
       code: `handoff_ticket:${sid}`,
       severity: 'info',
-      title: `AI客服预诊断交接单 [${ticket.visitorName?.trim() || sid}]`,
+      title: `${titlePrefix}AI客服预诊断交接单 [${ticket.visitorName?.trim() || sid}]`,
       detail: ticket.reason || '需人工介入',
       context: ticket.handoffSummary || ticket.customerQuery,
       time: now,

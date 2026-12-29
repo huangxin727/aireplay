@@ -172,3 +172,177 @@ export async function loadLocalLookupTools(kbDir: string): Promise<ReadOnlyLooku
   }
   return tools;
 }
+
+/**
+ * Phase 3.2 后台只读诊断探针（审批通过后可直接对接主业务系统只读 API）：
+ * - 严格只读（Read-Only），严禁写副作用；
+ * - 内置隐私脱敏守卫：过滤患者姓名、手机号、身份证号、病历详情等敏感字段；
+ * - 单探针独立超时控制，超时或异常时静默返回 undefined，平滑降级回多轮排查流程。
+ */
+export type BackendProbeId =
+  | 'clinic_config_snapshot'
+  | 'staff_role_permissions'
+  | 'order_status_summary'
+  | 'recent_error_logs';
+
+export interface BackendProbeSpec {
+  id: BackendProbeId;
+  description: string;
+  timeoutMs: number;
+  defaultMatcher: (text: string) => boolean;
+}
+
+export const BACKEND_PROBE_SPECS: Readonly<Record<BackendProbeId, BackendProbeSpec>> = {
+  clinic_config_snapshot: {
+    id: 'clinic_config_snapshot',
+    description: '诊所开关配置快照（同时发药、允许欠费、码上放心自动上传、医保对接地区开关）',
+    timeoutMs: 2000,
+    defaultMatcher: (text: string) =>
+      /同时发药|退费同时退药|欠费|码上放心|自动上传|追溯码|医保.{0,6}(?:对接|开关|地区|开通)|诊所设置/.test(text),
+  },
+  staff_role_permissions: {
+    id: 'staff_role_permissions',
+    description: '当前登录账号角色（管理员/店员）及退费/修改/进价权限',
+    timeoutMs: 1500,
+    defaultMatcher: (text: string) =>
+      /权限|管理员|店员|没有.{0,4}(?:修改|退费|删除)按钮|按钮.{0,4}(?:灰色|置灰|点不了)|看不到进价|进价/.test(text),
+  },
+  order_status_summary: {
+    id: 'order_status_summary',
+    description: '指定处方/收费/入库单实时状态与发药/退费/上传标记',
+    timeoutMs: 2500,
+    defaultMatcher: (text: string) =>
+      /原单|处方单|收费单|入库单|退费|退药|发药|已审核|未发药|已发药|上传状态|上传记录/.test(text),
+  },
+  recent_error_logs: {
+    id: 'recent_error_logs',
+    description: '诊所近 10 分钟接口报错与医保/追溯平台原始返回码',
+    timeoutMs: 2500,
+    defaultMatcher: (text: string) =>
+      /报错|错误码|返回码|异常|失败|超时|50[0234]|接口|医保.{0,6}(?:报错|失败)|上传失败|服务器/.test(text),
+  },
+};
+
+const SENSITIVE_DIAGNOSTIC_KEY_RE =
+  /^(?:patient|patient_?name|patient_?info|real_?name|user_?name|customer_?name|contact_?name|姓名|患者姓名|病人姓名|患者信息|联系人|phone|mobile|tel|telephone|cellphone|手机|手机号|联系电话|电话|id_?card|id_?no|id_?number|identity_?no|cert_?no|身份证|身份证号|证件号|medical_?record|emr|case_?detail|clinical_?note|chief_?complaint|present_?illness|past_?history|diagnosis_?detail|病历|病历详情|主诉|现病史|既往史|诊断详情|家庭住址|address|password|secret|token|cookie)$/i;
+
+function redactDiagnosticString(text: string): string {
+  return text
+    .replace(/(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g, '[已脱敏身份证]')
+    .replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[已脱敏手机号]')
+    .replace(/(?<!\d)0\d{2,3}-?\d{7,8}(?!\d)/g, '[已脱敏电话]')
+    .replace(/((?:患者|病人|客户|联系人)(?:姓名)?\s*[:：=]\s*)[\u4e00-\u9fa5·]{2,6}/g, '$1[已脱敏]')
+    .replace(/((?:病历详情|主诉|现病史|既往史|诊断详情)\s*[:：=]\s*)[^；;。\n\r,}]+/g, '$1[已脱敏]')
+    .replace(/[\r\n]+/g, ' ')
+    .trim();
+}
+
+function stripSensitiveFields(value: unknown, depth = 0): unknown {
+  if (depth > 4 || value === null || value === undefined) return undefined;
+  if (typeof value === 'string') {
+    return redactDiagnosticString(value);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const cleaned = value
+      .slice(0, 20)
+      .map((item) => stripSensitiveFields(item, depth + 1))
+      .filter((item) => item !== undefined && item !== '');
+    return cleaned.length ? cleaned : undefined;
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_DIAGNOSTIC_KEY_RE.test(k.trim())) continue;
+      const cleanedVal = stripSensitiveFields(v, depth + 1);
+      if (cleanedVal !== undefined && cleanedVal !== '') {
+        out[k] = cleanedVal;
+      }
+    }
+    return Object.keys(out).length ? out : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * 脱敏清洗后台只读诊断探针返回数据：
+ * - 递归剔除患者姓名/手机号/身份证号/病历详情等敏感字段；
+ * - 对字符串内容执行手机号、身份证号、姓名及病历文本脱敏；
+ * - 限制输出长度在 600 字符内。
+ */
+export function sanitizeDiagnosticPayload(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'string') {
+    return redactDiagnosticString(raw).slice(0, 600);
+  }
+  const cleaned = stripSensitiveFields(raw);
+  if (cleaned === undefined) return '';
+  if (typeof cleaned === 'string') return cleaned.slice(0, 600);
+  try {
+    return redactDiagnosticString(JSON.stringify(cleaned)).slice(0, 600);
+  } catch {
+    return '';
+  }
+}
+
+export interface BackendProbeResult {
+  title?: string;
+  source?: string;
+  data: unknown;
+}
+
+export interface CreateBackendDiagnosticProbeOptions {
+  id: BackendProbeId;
+  /** 严格只读查询函数；无数据返回 undefined */
+  fetcher: (input: LookupInput) => Promise<BackendProbeResult | undefined>;
+  matches?: (text: string) => boolean;
+  timeoutMs?: number;
+  description?: string;
+}
+
+/**
+ * 创建符合安全与超时规范的后台只读诊断探针（ReadOnlyLookupTool）：
+ * - 超时上限默认按 BACKEND_PROBE_SPECS 约束；
+ * - 返回内容强制经过 sanitizeDiagnosticPayload 脱敏；
+ * - 超时或抛错时静默返回 undefined，不影响主排障链路。
+ */
+export function createBackendDiagnosticProbe(
+  options: CreateBackendDiagnosticProbeOptions,
+): ReadOnlyLookupTool {
+  const spec = BACKEND_PROBE_SPECS[options.id];
+  const effectiveTimeout = Math.max(50, Math.min(options.timeoutMs ?? spec.timeoutMs, 5000));
+  const description = options.description?.trim() || spec.description;
+
+  return {
+    id: spec.id,
+    description,
+    timeoutMs: effectiveTimeout,
+    matches: (text: string) => {
+      try {
+        return options.matches ? options.matches(text) : spec.defaultMatcher(text);
+      } catch {
+        return false;
+      }
+    },
+    async lookup(input: LookupInput): Promise<LookupFact | undefined> {
+      try {
+        const res = await withTimeout(
+          Promise.resolve().then(() => options.fetcher(input)),
+          effectiveTimeout,
+        );
+        if (!res) return undefined;
+        const safeContent = sanitizeDiagnosticPayload(res.data);
+        if (!safeContent) return undefined;
+        return {
+          source: (res.source?.trim() || spec.id).slice(0, 60),
+          title: (res.title?.trim() || description).slice(0, 80),
+          content: safeContent,
+        };
+      } catch {
+        return undefined;
+      }
+    },
+  };
+}

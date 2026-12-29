@@ -1,5 +1,5 @@
 import {taskTtlMs,type SessionDiagnosisState} from '../store/memoryStore.js';
-import {briefProgress,type TaskBrief,type Step,type Blocker} from '../store/taskBrief.js';
+import {blockers,briefProgress,steps,type TaskBrief,type Step,type Blocker} from '../store/taskBrief.js';
 import {correctedOrder, rejectsScreenshot, switchesTask, taskSummary} from './conversation.js';
 import {hasAskedSlot,hasSlot,inferSlotsFromQuestion,planNextQuestion,type SlotKey} from './questionPlanner.js';
 
@@ -132,4 +132,225 @@ export function stuckFollowUp(text:string,brief:TaskBrief){
   if(!brief.blocker || !brief.tried.length || text.length>64 || requestedRepeat.test(text) ||
      /怎么|如何|在哪|为什么|影响|能否|会不会|[？?]|丢失|数据没|不能开机|不通电|坏了|报错|异常|故障|500|其他软件|别的软件/.test(text))return false;
   return failed.test(text)||/没有反应|没反应|还是找不到|仍然找不到|还是打印不了|还是打不出|还是看不到/.test(text);
+}
+
+// ================= Phase 2.3：轻量 LLM 结构化任务进度补丁抽取 =================
+
+export interface TaskProgressPatch {
+  tried?: Step[];
+  blocker?: Blocker;
+}
+
+export type TaskProgressPatchLlmFn = (prompt: {
+  system: string;
+  user: string;
+}) => Promise<string>;
+
+export interface ShouldRunLlmProgressPatchInput {
+  userText: string;
+  prior?: TaskBrief;
+  isFollowUp: boolean;
+  /** 若调用方已知同步正则已命中步骤，可显式传入避免重复匹配 */
+  matchedFixedStep?: boolean;
+}
+
+export interface ExtractTaskProgressPatchOptions {
+  userText: string;
+  prior?: TaskBrief;
+  isFollowUp: boolean;
+  llm: TaskProgressPatchLlmFn;
+  /** 默认 2500ms，超时静默返回 null 不阻塞主流程 */
+  timeoutMs?: number;
+}
+
+const DEFAULT_PATCH_TIMEOUT_MS = 2500;
+const PURE_ACK_OR_RESOLVED_RE = /^(?:好的|好哒|收到|明白|明白了|谢谢|感谢|知道了|行|嗯|哦|好了|可以了|解决了|搞定了|弄好了|打出来了|成功了)[！!。~～\s]*$/;
+const STEP_SET = new Set<string>(steps);
+const BLOCKER_SET = new Set<string>(blockers);
+
+const STEP_SYNONYMS: readonly [Step, RegExp][] = [
+  ['重启软件', /退出来.{0,6}(?:重新进|再进)|关(?:掉|闭).{0,4}(?:重开|重新打开)|重开(?:软件|客户端|系统|程序)/],
+  ['重新登录', /退(?:出|了).{0,6}(?:重新登|再登|账号)|切换账号重登/],
+  ['重启电脑', /重开电脑|电脑关机.{0,4}重启/],
+  ['重启打印机', /打印机.{0,4}(?:断电|重开|关了再开)/],
+  ['刷新页面', /重新加载|刷了一下页面/],
+  ['清理缓存', /清.{0,4}缓存|删.{0,4}缓存/],
+  ['重新绑定', /解绑.{0,6}(?:重绑|再绑)|重新连接绑定|开关.{0,6}(?:关了又开|重开)/],
+];
+
+const BLOCKER_SYNONYMS: readonly [Blocker, RegExp][] = [
+  ['修改按钮灰色', /修改.{0,4}灰|按钮.{0,4}灰|置灰|灰的|不可点/],
+  ['未找到修改入口', /找不到修改|没有修改|看不到修改|未找到修改/],
+  ['未显示打印预览', /没.{0,4}预览|不显示.{0,4}预览|看不到.{0,4}预览/],
+  ['无法打印', /打印不了|打不出|无法打印|不能打印/],
+  ['保存失败', /保存.{0,4}(?:失败|不了|不上)|存不上/],
+  ['上传失败', /上传.{0,4}(?:失败|不了|不上)|传不上/],
+  ['没有反应', /没(?:有)?反应|无响应|点了没动静/],
+  ['有报错提示', /报错|错误提示|弹窗报错|红字提示/],
+  ['担心影响数据', /担心.{0,4}数据|怕影响|不敢点/],
+  ['未解决', /未解决|还是不行|没用|没效果|不行|不管用|不生效|还是这样/],
+];
+
+function normalizeStep(raw: string): Step | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (STEP_SET.has(trimmed)) return trimmed as Step;
+  const fromFixed = actions(trimmed);
+  if (fromFixed.length) return fromFixed[0];
+  for (const [step, re] of STEP_SYNONYMS) {
+    if (re.test(trimmed)) return step;
+  }
+  return undefined;
+}
+
+function normalizeBlocker(raw: string): Blocker | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (BLOCKER_SET.has(trimmed)) return trimmed as Blocker;
+  for (const [blocker, re] of BLOCKER_SYNONYMS) {
+    if (re.test(trimmed)) return blocker;
+  }
+  return undefined;
+}
+
+/**
+ * 判断本轮客户消息是否需要触发轻量 LLM 结构化进度补丁抽取：
+ * 仅在多轮排障续问（isFollowUp && !switchesTask）、且 16 条固定步骤正则未命中时触发，
+ * 确保命中固定正则的常见反馈保持零延迟快通道。
+ */
+export function shouldRunLlmProgressPatch(input: ShouldRunLlmProgressPatchInput): boolean {
+  if (!input.isFollowUp) return false;
+  const text = input.userText.trim();
+  if (text.length < 2 || text.length > 240) return false;
+  if (PURE_ACK_OR_RESOLVED_RE.test(text)) return false;
+  if (switchesTask(text) || correctedOrder(text) || rejectsScreenshot(text)) return false;
+  if (input.matchedFixedStep === true) return false;
+  if (actions(text).length > 0) return false;
+  return true;
+}
+
+/** 构造供轻量 LLM 使用的极简 JSON 补丁抽取提示词。 */
+export function buildTaskProgressPatchPrompt(
+  userText: string,
+  prior?: TaskBrief,
+): { system: string; user: string } {
+  const system = [
+    '你是客服排障进度抽取助手。仅根据客户本轮口语反馈，判断是否隐含“已实际执行过的操作步骤”或“当前卡点”。',
+    `允许的 tried 枚举值（仅限以下词）：${steps.join('、')}`,
+    `允许的 blocker 枚举值（仅限以下词）：${blockers.join('、')}`,
+    '规则：客户只是提问、假设（如“如果重启了呢”）、否定（如“还没试”）时绝不计入 tried。仅输出 JSON：{"tried":[...],"blocker":"..."}，无新增则返回 {}。禁止输出任何隐私信息或解释文字。',
+  ].join('\n');
+  const priorLine = prior
+    ? `已知历史进度：tried=${JSON.stringify(prior.tried)}，suggested=${JSON.stringify(prior.suggested)}，blocker=${prior.blocker ?? '无'}`
+    : '已知历史进度：无';
+  return {
+    system,
+    user: `${priorLine}\n客户本轮消息：${userText.trim().slice(0, 240)}`,
+  };
+}
+
+/** 解析并白名单清洗轻量 LLM 输出的进度 JSON 补丁，拒绝自由文本与隐私泄漏。 */
+export function parseTaskProgressPatch(raw: string): TaskProgressPatch | null {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const start = candidate.indexOf('{');
+  const end = candidate.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+
+  const triedList: Step[] = [];
+  if (Array.isArray(obj.tried)) {
+    for (const item of obj.tried) {
+      if (typeof item !== 'string') continue;
+      const normalized = normalizeStep(item);
+      if (normalized && !triedList.includes(normalized)) {
+        triedList.push(normalized);
+      }
+      if (triedList.length >= 4) break;
+    }
+  }
+
+  const blocker =
+    typeof obj.blocker === 'string' ? normalizeBlocker(obj.blocker) : undefined;
+
+  if (!triedList.length && !blocker) return null;
+  return {
+    ...(triedList.length ? { tried: triedList } : {}),
+    ...(blocker ? { blocker } : {}),
+  };
+}
+
+/** 将清洗后的结构化进度补丁安全合并到 TaskBrief（不可变返回，保留已有更具体的 blocker）。 */
+export function applyTaskProgressPatch(
+  brief: TaskBrief,
+  patch: TaskProgressPatch | null | undefined,
+  now = brief.at,
+): TaskBrief {
+  if (!patch || (!patch.tried?.length && !patch.blocker)) return brief;
+
+  const triedSet = new Set<Step>(brief.tried);
+  for (const step of patch.tried ?? []) {
+    if (STEP_SET.has(step)) triedSet.add(step);
+  }
+  const tried = [...triedSet].slice(-8);
+  const suggested = brief.suggested.filter((s) => !triedSet.has(s));
+
+  let blocker = brief.blocker;
+  if (patch.blocker && BLOCKER_SET.has(patch.blocker)) {
+    blocker = patch.blocker === '未解决' && brief.blocker ? brief.blocker : patch.blocker;
+  }
+
+  return {
+    ...brief,
+    at: Math.max(brief.at, now),
+    tried,
+    suggested,
+    blocker,
+  };
+}
+
+/**
+ * 异步调用轻量 LLM 抽取口语化排障进度补丁：
+ * - 自动门控：仅当 isFollowUp && !switchesTask 且未命中 16 条固定步骤正则时触发；
+ * - 带超时保护与异常静默降级，任何错误均返回 null 不影响主流程。
+ */
+export async function extractTaskProgressPatchWithLlm(
+  options: ExtractTaskProgressPatchOptions,
+): Promise<TaskProgressPatch | null> {
+  if (
+    !shouldRunLlmProgressPatch({
+      userText: options.userText,
+      prior: options.prior,
+      isFollowUp: options.isFollowUp,
+    })
+  ) {
+    return null;
+  }
+
+  const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_PATCH_TIMEOUT_MS);
+  const prompt = buildTaskProgressPatchPrompt(options.userText, options.prior);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const raw = await Promise.race([
+      options.llm(prompt),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Task progress patch timeout')), timeoutMs);
+      }),
+    ]);
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    return parseTaskProgressPatch(raw);
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

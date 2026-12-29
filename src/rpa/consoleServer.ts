@@ -5,7 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { qualityRoutes } from './quality.js';
 import Fastify, { type FastifyInstance } from 'fastify';
-import type { RpaRunMode, RpaRuntimeController } from './runtimeState.js';
+import type { RpaRunMode, RpaRuntimeController, RuntimeFeatureFlags } from './runtimeState.js';
 import type { VncStatus } from './vncManager.js';
 
 const SESSION_COOKIE_NAME = 'gp_console_session';
@@ -559,6 +559,7 @@ export async function startConsoleServer(
       alerts?: {
         webhookUrl?: string;
       };
+      featureFlags?: Partial<RuntimeFeatureFlags>;
       persistEnv?: boolean;
     };
   }>('/api/config', async (req, reply) => {
@@ -571,6 +572,176 @@ export async function startConsoleServer(
       });
     }
   });
+
+  // === 实时故障公告板与功能开关接口 ===
+  const parseIncidentExpiry = (expiresAt: unknown, durationMinutes: unknown): number | undefined => {
+    if (expiresAt !== undefined && expiresAt !== null && expiresAt !== '') {
+      if (typeof expiresAt === 'number' && Number.isFinite(expiresAt) && expiresAt > 0) {
+        return expiresAt;
+      }
+      if (typeof expiresAt === 'string') {
+        const asNum = Number(expiresAt);
+        if (Number.isFinite(asNum) && asNum > 0) return asNum;
+        const parsed = Date.parse(expiresAt);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      return Number.NaN;
+    }
+    if (durationMinutes !== undefined && durationMinutes !== null && durationMinutes !== '') {
+      const mins = Number(durationMinutes);
+      if (Number.isFinite(mins) && mins > 0 && mins <= 60 * 24 * 30) {
+        return Date.now() + Math.round(mins * 60_000);
+      }
+      return Number.NaN;
+    }
+    return undefined;
+  };
+
+  app.get<{ Querystring: { activeOnly?: string; includeExpired?: string } }>(
+    '/api/incidents',
+    async (req) => {
+      const now = Date.now();
+      const activeOnly = req.query?.activeOnly === 'true' || req.query?.includeExpired === 'false';
+      const raw = activeOnly ? runtime.getActiveIncidents(now) : runtime.getAllIncidents();
+      const incidents = raw.map((item) => ({
+        ...item,
+        expired: item.expiresAt <= now,
+      }));
+      return {
+        ok: true,
+        incidents,
+        activeCount: runtime.getActiveIncidents(now).length,
+        featureFlags: runtime.getFeatureFlags(),
+      };
+    },
+  );
+
+  app.post<{
+    Body: {
+      id?: string;
+      title?: string;
+      modules?: string[] | string;
+      keywords?: string[] | string;
+      customerGuidance?: string;
+      expiresAt?: number | string;
+      durationMinutes?: number;
+    };
+  }>('/api/incidents', async (req, reply) => {
+    try {
+      const body = req.body ?? {};
+      const parsedExpiry = parseIncidentExpiry(body.expiresAt, body.durationMinutes);
+      if (parsedExpiry !== undefined && !Number.isFinite(parsedExpiry)) {
+        return reply.code(400).send({ ok: false, error: '公告过期时间格式不正确' });
+      }
+      const expiresAt = parsedExpiry ?? Date.now() + 2 * 60 * 60 * 1000;
+      const incident = runtime.addIncident({
+        id: body.id,
+        title: body.title ?? '',
+        modules: body.modules,
+        keywords: body.keywords,
+        customerGuidance: body.customerGuidance ?? '',
+        expiresAt,
+      });
+      return {
+        ok: true,
+        incident,
+        incidents: runtime.getAllIncidents(),
+      };
+    } catch (err) {
+      return reply.code(400).send({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.put<{
+    Params: { id: string };
+    Body: {
+      title?: string;
+      modules?: string[] | string;
+      keywords?: string[] | string;
+      customerGuidance?: string;
+      expiresAt?: number | string;
+      durationMinutes?: number;
+    };
+  }>('/api/incidents/:id', async (req, reply) => {
+    try {
+      const body = req.body ?? {};
+      const parsedExpiry = parseIncidentExpiry(body.expiresAt, body.durationMinutes);
+      if (parsedExpiry !== undefined && !Number.isFinite(parsedExpiry)) {
+        return reply.code(400).send({ ok: false, error: '公告过期时间格式不正确' });
+      }
+      const updated = runtime.updateIncident(req.params.id, {
+        ...(body.title !== undefined ? { title: body.title } : {}),
+        ...(body.modules !== undefined ? { modules: body.modules } : {}),
+        ...(body.keywords !== undefined ? { keywords: body.keywords } : {}),
+        ...(body.customerGuidance !== undefined ? { customerGuidance: body.customerGuidance } : {}),
+        ...(parsedExpiry !== undefined ? { expiresAt: parsedExpiry } : {}),
+      });
+      if (!updated) {
+        return reply.code(404).send({ ok: false, error: '未找到对应的故障公告' });
+      }
+      return {
+        ok: true,
+        incident: updated,
+        incidents: runtime.getAllIncidents(),
+      };
+    } catch (err) {
+      return reply.code(400).send({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/incidents/:id', async (req, reply) => {
+    const removed = runtime.removeIncident(req.params.id);
+    if (!removed) {
+      return reply.code(404).send({ ok: false, error: '未找到对应的故障公告' });
+    }
+    return {
+      ok: true,
+      id: req.params.id,
+      incidents: runtime.getAllIncidents(),
+    };
+  });
+
+  app.get('/api/feature-flags', async () => ({
+    ok: true,
+    featureFlags: runtime.getFeatureFlags(),
+  }));
+
+  const handleFeatureFlagsUpdate = async (
+    req: { body?: Partial<RuntimeFeatureFlags> },
+    reply: { code: (status: number) => { send: (payload: unknown) => unknown } },
+  ) => {
+    const body = req.body ?? {};
+    const patch: Partial<RuntimeFeatureFlags> = {};
+    if (body.enableIncidentNotice !== undefined) {
+      if (typeof body.enableIncidentNotice !== 'boolean') {
+        return reply.code(400).send({ ok: false, error: 'enableIncidentNotice 必须为布尔值' });
+      }
+      patch.enableIncidentNotice = body.enableIncidentNotice;
+    }
+    if (body.enableFrustrationAutoHandoff !== undefined) {
+      if (typeof body.enableFrustrationAutoHandoff !== 'boolean') {
+        return reply.code(400).send({ ok: false, error: 'enableFrustrationAutoHandoff 必须为布尔值' });
+      }
+      patch.enableFrustrationAutoHandoff = body.enableFrustrationAutoHandoff;
+    }
+    if (body.enableVideoSceneExtract !== undefined) {
+      if (typeof body.enableVideoSceneExtract !== 'boolean') {
+        return reply.code(400).send({ ok: false, error: 'enableVideoSceneExtract 必须为布尔值' });
+      }
+      patch.enableVideoSceneExtract = body.enableVideoSceneExtract;
+    }
+    const featureFlags = runtime.updateFeatureFlags(patch);
+    return { ok: true, featureFlags };
+  };
+
+  app.post<{ Body: Partial<RuntimeFeatureFlags> }>('/api/feature-flags', handleFeatureFlagsUpdate);
+  app.put<{ Body: Partial<RuntimeFeatureFlags> }>('/api/feature-flags', handleFeatureFlagsUpdate);
 
   // === 原有运行时控制接口（保持完全兼容） ===
   app.post('/api/llm/start', async (_req, reply) => {

@@ -23,7 +23,9 @@ import { createEmbeddingProvider } from '../kb/embeddings.js';
 import { loadKnowledgeDirectory } from '../kb/loader.js';
 import { rankCandidates } from '../kb/rerank.js';
 import { KnowledgeBaseRetriever, type KnowledgeHit } from '../kb/retriever.js';
-import { createHash } from 'node:crypto';
+import { isIncidentActive, type ActiveIncident } from '../ai/incidents.js';
+import type { FrustrationAssessment, FrustrationLevel } from '../ai/frustration.js';
+import { createHash, randomBytes } from 'node:crypto';
 import { taskTtlMs, type SessionStore, type SessionDiagnosisState } from '../store/memoryStore.js';
 import {briefText} from '../ai/taskProgress.js';
 import { SqliteSessionArchive, type ArchiveStats, type TransferRecordRow } from '../store/sqliteSessionArchive.js';
@@ -50,6 +52,29 @@ function resolutionTopic(text:string,workflowId?:string,state?:SessionDiagnosisS
 
 export type RpaRunMode = 'auto' | 'dry_run' | 'paused';
 export type AgentOnlineState = 'online' | 'offline' | 'unknown';
+export type HandoffUrgency = 'normal' | 'high' | 'urgent';
+export type { ActiveIncident, FrustrationAssessment, FrustrationLevel };
+
+export interface RuntimeFeatureFlags {
+  enableIncidentNotice: boolean;
+  enableFrustrationAutoHandoff: boolean;
+  enableVideoSceneExtract: boolean;
+}
+
+export const DEFAULT_RUNTIME_FEATURE_FLAGS: RuntimeFeatureFlags = {
+  enableIncidentNotice: true,
+  enableFrustrationAutoHandoff: false,
+  enableVideoSceneExtract: true,
+};
+
+export interface IncidentUpsertInput {
+  id?: string;
+  title: string;
+  modules?: string[] | string;
+  keywords?: string[] | string;
+  customerGuidance: string;
+  expiresAt: number;
+}
 
 export interface ReplyEvidence {
   workflows:string[];sources:string[];expectedImages:number;sentImages:number;
@@ -116,6 +141,10 @@ export interface SessionSummary {
   messages: SessionMessageEntry[];
   adoptedToKb?: boolean;
   adoptedAt?: number;
+  frustrationScore?: number;
+  frustrationLevel?: FrustrationLevel;
+  frustrationSignals?: string[];
+  handoffUrgency?: HandoffUrgency;
 }
 
 export interface ConsoleLogEntry {
@@ -260,6 +289,311 @@ export class RpaRuntimeController {
   private totalReplies = 0;
   private readonly dailyMetrics = new Map<string, DailyQualityBucket>();
   private metricsFlushTimer?: NodeJS.Timeout;
+  private activeIncidents: ActiveIncident[] = [];
+  private featureFlags: RuntimeFeatureFlags = { ...DEFAULT_RUNTIME_FEATURE_FLAGS };
+
+  private parseBooleanFlag(value: unknown, fallback: boolean): boolean {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'string') {
+      const lower = value.trim().toLowerCase();
+      if (lower === 'true' || lower === '1') return true;
+      if (lower === 'false' || lower === '0') return false;
+    }
+    return fallback;
+  }
+
+  private normalizeIncidentTags(raw: unknown): string[] {
+    const items = Array.isArray(raw)
+      ? raw.map((v) => String(v ?? ''))
+      : typeof raw === 'string'
+        ? raw.split(/[,，、;\n]+/)
+        : [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of items) {
+      const clean = item.replace(/[\r\n]/g, ' ').trim().slice(0, 40);
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= 20) break;
+    }
+    return out;
+  }
+
+  private sanitizeIncidentEntry(raw: unknown): ActiveIncident | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 64) : '';
+    const title = typeof obj.title === 'string' ? obj.title.replace(/[\r\n]+/g, ' ').trim().slice(0, 120) : '';
+    const customerGuidance =
+      typeof obj.customerGuidance === 'string' ? obj.customerGuidance.trim().slice(0, 600) : '';
+    const expiresAt = Number(obj.expiresAt);
+    if (!id || !title || !customerGuidance || !Number.isFinite(expiresAt) || expiresAt <= 0) {
+      return null;
+    }
+    return {
+      id,
+      title,
+      modules: this.normalizeIncidentTags(obj.modules),
+      keywords: this.normalizeIncidentTags(obj.keywords),
+      customerGuidance,
+      expiresAt,
+    };
+  }
+
+  private loadRuntimeFeatureConfigFromDisk(): void {
+    const file = (this.config.console.runtimeConfigFile ?? '').trim();
+    if (!file) return;
+    try {
+      const resolved = path.resolve(process.cwd(), file);
+      if (!fsSync.existsSync(resolved)) return;
+      const parsed = JSON.parse(fsSync.readFileSync(resolved, 'utf8')) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object') return;
+      this.featureFlags = {
+        enableIncidentNotice: this.parseBooleanFlag(
+          parsed.enableIncidentNotice,
+          DEFAULT_RUNTIME_FEATURE_FLAGS.enableIncidentNotice,
+        ),
+        enableFrustrationAutoHandoff: this.parseBooleanFlag(
+          parsed.enableFrustrationAutoHandoff,
+          DEFAULT_RUNTIME_FEATURE_FLAGS.enableFrustrationAutoHandoff,
+        ),
+        enableVideoSceneExtract: this.parseBooleanFlag(
+          parsed.enableVideoSceneExtract,
+          DEFAULT_RUNTIME_FEATURE_FLAGS.enableVideoSceneExtract,
+        ),
+      };
+      if (Array.isArray(parsed.activeIncidents)) {
+        const sanitized: ActiveIncident[] = [];
+        const seenIds = new Set<string>();
+        for (const rawItem of parsed.activeIncidents) {
+          const item = this.sanitizeIncidentEntry(rawItem);
+          if (!item || seenIds.has(item.id)) continue;
+          seenIds.add(item.id);
+          sanitized.push(item);
+        }
+        this.activeIncidents = sanitized;
+      }
+    } catch {
+      // 旧配置或损坏配置不阻断启动，保留安全默认值
+    }
+  }
+
+  private persistRuntimeFeatureConfigSync(): boolean {
+    const file = (this.config.console.runtimeConfigFile ?? '').trim();
+    if (!file) return false;
+    try {
+      const resolved = path.resolve(process.cwd(), file);
+      let existing: Record<string, unknown> = {};
+      if (fsSync.existsSync(resolved)) {
+        try {
+          const raw = JSON.parse(fsSync.readFileSync(resolved, 'utf8'));
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            existing = raw as Record<string, unknown>;
+          }
+        } catch {
+          existing = {};
+        }
+      }
+      const merged: Record<string, unknown> = {
+        ...existing,
+        activeIncidents: this.activeIncidents,
+        enableIncidentNotice: this.featureFlags.enableIncidentNotice,
+        enableFrustrationAutoHandoff: this.featureFlags.enableFrustrationAutoHandoff,
+        enableVideoSceneExtract: this.featureFlags.enableVideoSceneExtract,
+      };
+      fsSync.mkdirSync(path.dirname(resolved), { recursive: true });
+      const content = JSON.stringify(merged, null, 2);
+      const tmp = `${resolved}.tmp`;
+      try {
+        fsSync.writeFileSync(tmp, content, 'utf8');
+        fsSync.renameSync(tmp, resolved);
+      } catch {
+        fsSync.writeFileSync(resolved, content, 'utf8');
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  getFeatureFlags(): RuntimeFeatureFlags {
+    return { ...this.featureFlags };
+  }
+
+  updateFeatureFlags(patch: Partial<RuntimeFeatureFlags>): RuntimeFeatureFlags {
+    const next: RuntimeFeatureFlags = { ...this.featureFlags };
+    const changed: string[] = [];
+    if (patch.enableIncidentNotice !== undefined) {
+      const val = Boolean(patch.enableIncidentNotice);
+      if (val !== next.enableIncidentNotice) changed.push(`实时故障公告=${val ? '开' : '关'}`);
+      next.enableIncidentNotice = val;
+    }
+    if (patch.enableFrustrationAutoHandoff !== undefined) {
+      const val = Boolean(patch.enableFrustrationAutoHandoff);
+      if (val !== next.enableFrustrationAutoHandoff) {
+        changed.push(`受挫自动转人工=${val ? '开' : '关(Shadow)'}`);
+      }
+      next.enableFrustrationAutoHandoff = val;
+    }
+    if (patch.enableVideoSceneExtract !== undefined) {
+      const val = Boolean(patch.enableVideoSceneExtract);
+      if (val !== next.enableVideoSceneExtract) changed.push(`录屏场景抽帧=${val ? '开' : '关'}`);
+      next.enableVideoSceneExtract = val;
+    }
+    this.featureFlags = next;
+    const persisted = this.persistRuntimeFeatureConfigSync();
+    if (changed.length > 0) {
+      this.addLog('info', `功能开关已更新：${changed.join('，')}${persisted ? '（已持久化）' : ''}`);
+    }
+    return { ...this.featureFlags };
+  }
+
+  getActiveIncidents(now = Date.now()): ActiveIncident[] {
+    return this.activeIncidents
+      .filter((item) => isIncidentActive(item, now))
+      .map((item) => ({
+        ...item,
+        modules: [...item.modules],
+        keywords: [...item.keywords],
+      }));
+  }
+
+  getAllIncidents(): ActiveIncident[] {
+    const now = Date.now();
+    return [...this.activeIncidents]
+      .sort((a, b) => {
+        const aActive = isIncidentActive(a, now) ? 1 : 0;
+        const bActive = isIncidentActive(b, now) ? 1 : 0;
+        if (aActive !== bActive) return bActive - aActive;
+        return b.expiresAt - a.expiresAt;
+      })
+      .map((item) => ({
+        ...item,
+        modules: [...item.modules],
+        keywords: [...item.keywords],
+      }));
+  }
+
+  addIncident(input: IncidentUpsertInput): ActiveIncident {
+    const title = String(input.title ?? '').replace(/[\r\n]+/g, ' ').trim();
+    if (!title || title.length > 120) {
+      throw new Error('故障公告标题不能为空且不能超过 120 字');
+    }
+    const customerGuidance = String(input.customerGuidance ?? '').trim();
+    if (!customerGuidance || customerGuidance.length > 600) {
+      throw new Error('对客指引内容不能为空且不能超过 600 字');
+    }
+    const expiresAt = Number(input.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt <= 0) {
+      throw new Error('公告过期时间格式不正确');
+    }
+    const rawId = typeof input.id === 'string' ? input.id.trim().slice(0, 64) : '';
+    const id = rawId || `inc-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
+    const entry: ActiveIncident = {
+      id,
+      title,
+      modules: this.normalizeIncidentTags(input.modules),
+      keywords: this.normalizeIncidentTags(input.keywords),
+      customerGuidance,
+      expiresAt,
+    };
+    const idx = this.activeIncidents.findIndex((i) => i.id === id);
+    if (idx >= 0) {
+      this.activeIncidents[idx] = entry;
+    } else {
+      this.activeIncidents.unshift(entry);
+    }
+    this.persistRuntimeFeatureConfigSync();
+    this.addLog('info', `${idx >= 0 ? '已更新' : '已发布'}实时故障公告：[${entry.title}]`);
+    return {
+      ...entry,
+      modules: [...entry.modules],
+      keywords: [...entry.keywords],
+    };
+  }
+
+  updateIncident(
+    id: string,
+    patch: Partial<Omit<IncidentUpsertInput, 'id'>>,
+  ): ActiveIncident | undefined {
+    const targetId = String(id ?? '').trim();
+    const idx = this.activeIncidents.findIndex((i) => i.id === targetId);
+    if (idx < 0) return undefined;
+    const prev = this.activeIncidents[idx];
+    const nextTitle =
+      patch.title !== undefined ? String(patch.title).replace(/[\r\n]+/g, ' ').trim() : prev.title;
+    if (!nextTitle || nextTitle.length > 120) {
+      throw new Error('故障公告标题不能为空且不能超过 120 字');
+    }
+    const nextGuidance =
+      patch.customerGuidance !== undefined
+        ? String(patch.customerGuidance).trim()
+        : prev.customerGuidance;
+    if (!nextGuidance || nextGuidance.length > 600) {
+      throw new Error('对客指引内容不能为空且不能超过 600 字');
+    }
+    const nextExpiresAt =
+      patch.expiresAt !== undefined ? Number(patch.expiresAt) : prev.expiresAt;
+    if (!Number.isFinite(nextExpiresAt) || nextExpiresAt <= 0) {
+      throw new Error('公告过期时间格式不正确');
+    }
+    const updated: ActiveIncident = {
+      id: prev.id,
+      title: nextTitle,
+      modules:
+        patch.modules !== undefined ? this.normalizeIncidentTags(patch.modules) : [...prev.modules],
+      keywords:
+        patch.keywords !== undefined ? this.normalizeIncidentTags(patch.keywords) : [...prev.keywords],
+      customerGuidance: nextGuidance,
+      expiresAt: nextExpiresAt,
+    };
+    this.activeIncidents[idx] = updated;
+    this.persistRuntimeFeatureConfigSync();
+    this.addLog('info', `已更新实时故障公告：[${updated.title}]`);
+    return {
+      ...updated,
+      modules: [...updated.modules],
+      keywords: [...updated.keywords],
+    };
+  }
+
+  removeIncident(id: string): boolean {
+    const targetId = String(id ?? '').trim();
+    const idx = this.activeIncidents.findIndex((i) => i.id === targetId);
+    if (idx < 0) return false;
+    const [removed] = this.activeIncidents.splice(idx, 1);
+    this.persistRuntimeFeatureConfigSync();
+    this.addLog('info', `已下线删除实时故障公告：[${removed.title}]`);
+    return true;
+  }
+
+  recordFrustration(
+    sessionId: string,
+    title: string,
+    assessment: FrustrationAssessment,
+    urgency?: HandoffUrgency,
+  ): void {
+    const patch: Partial<Omit<SessionSummary, 'sessionId'>> = {
+      title,
+      frustrationScore: assessment.score,
+      frustrationLevel: assessment.level,
+      frustrationSignals: [...assessment.signals],
+    };
+    if (urgency) {
+      patch.handoffUrgency = urgency;
+    }
+    this.upsertSession(sessionId, patch);
+    if (assessment.score > 0) {
+      const modeTag = this.featureFlags.enableFrustrationAutoHandoff ? '自动转人工开' : 'Shadow观察';
+      const sigText = assessment.signals.length > 0 ? ` · ${assessment.signals.join('；')}` : '';
+      this.addLog(
+        assessment.level === 'high' ? 'warn' : 'info',
+        `[受挫度/${modeTag}] [${title}] ${assessment.score}分(${assessment.level})${sigText}`,
+        sessionId,
+      );
+    }
+  }
 
   private ensureTodayBucket(now = Date.now()): DailyQualityBucket {
     const key = localDateKey(now);
@@ -519,6 +853,7 @@ export class RpaRuntimeController {
     this.sessionArchive = new SqliteSessionArchive(resolvedDbPath, (msg) => this.addLog('warn', msg));
     this.restoreSessionsFromArchive();
     this.loadMetricsFromDisk();
+    this.loadRuntimeFeatureConfigFromDisk();
   }
 
   private restoreSessionsFromArchive(): void {
@@ -1144,6 +1479,10 @@ export class RpaRuntimeController {
       messages: patch.messages ?? existing?.messages ?? [],
       adoptedToKb: patch.adoptedToKb ?? existing?.adoptedToKb,
       adoptedAt: patch.adoptedAt ?? existing?.adoptedAt,
+      frustrationScore: 'frustrationScore' in patch ? patch.frustrationScore : existing?.frustrationScore,
+      frustrationLevel: 'frustrationLevel' in patch ? patch.frustrationLevel : existing?.frustrationLevel,
+      frustrationSignals: 'frustrationSignals' in patch ? patch.frustrationSignals : existing?.frustrationSignals,
+      handoffUrgency: 'handoffUrgency' in patch ? patch.handoffUrgency : existing?.handoffUrgency,
     };
     if (updated.status !== 'ai') this.responses.cancel(sessionId);
     if (!updated.pendingDraft) this.responses.discardDraft(sessionId);
@@ -1939,6 +2278,8 @@ export class RpaRuntimeController {
         cooldownMs: this.config.console.alertCooldownMs,
         ...this.alertNotifier.getStats(),
       },
+      featureFlags: this.getFeatureFlags(),
+      activeIncidents: this.getAllIncidents(),
     };
   }
 
@@ -1967,6 +2308,7 @@ export class RpaRuntimeController {
     alerts?: {
       webhookUrl?: string;
     };
+    featureFlags?: Partial<RuntimeFeatureFlags>;
     persistEnv?: boolean;
   }): Promise<{
     ok: boolean;
@@ -2098,6 +2440,10 @@ export class RpaRuntimeController {
       envUpdates.ALERT_WEBHOOK_URL = url;
     }
 
+    if (patch.featureFlags) {
+      this.updateFeatureFlags(patch.featureFlags);
+    }
+
     let persisted = false;
     let persistedTarget = '.env';
     if (patch.persistEnv && Object.keys(envUpdates).length > 0) {
@@ -2105,9 +2451,16 @@ export class RpaRuntimeController {
         const cfgPath = path.resolve(process.cwd(), this.config.console.runtimeConfigFile);
         const existingJson = await fs
           .readFile(cfgPath, 'utf8')
-          .then((t) => JSON.parse(t) as Record<string, string>)
-          .catch(() => ({} as Record<string, string>));
-        const merged = { ...existingJson, ...envUpdates };
+          .then((t) => JSON.parse(t) as Record<string, unknown>)
+          .catch(() => ({} as Record<string, unknown>));
+        const merged: Record<string, unknown> = {
+          ...existingJson,
+          ...envUpdates,
+          activeIncidents: this.activeIncidents,
+          enableIncidentNotice: this.featureFlags.enableIncidentNotice,
+          enableFrustrationAutoHandoff: this.featureFlags.enableFrustrationAutoHandoff,
+          enableVideoSceneExtract: this.featureFlags.enableVideoSceneExtract,
+        };
         await fs.mkdir(path.dirname(cfgPath), { recursive: true });
         await fs.writeFile(cfgPath, JSON.stringify(merged, null, 2), 'utf8');
         persisted = true;
@@ -2191,6 +2544,9 @@ export class RpaRuntimeController {
       qiyuSidebarTitles: [...this.qiyuSidebarTitles],
       qiyuSidebarUpdatedAt: this.qiyuSidebarUpdatedAt,
       health: this.getHealthReport(),
+      featureFlags: this.getFeatureFlags(),
+      activeIncidents: this.getAllIncidents(),
+      activeIncidentCount: this.getActiveIncidents().length,
       sessions:sessions.map(s=>this.sessionView(s)),
       logs: this.logs.slice(0, 60),
     };

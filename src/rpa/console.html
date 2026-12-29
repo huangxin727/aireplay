@@ -759,7 +759,114 @@
     }
     .drawer-body { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
     .drawer-foot { padding: 12px 20px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 10px; background: var(--surface-2); }
-    .summary-box { background: var(--warn-soft); border: 1px solid var(--warn-border); border-radius: 9px; padding: 10px 12px; font-size: 12.5px; color: #92400E; white-space: pre-wrap; }
+    .summary-box {
+      background: var(--warn-soft);
+      border: 1px solid var(--warn-border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-size: 12.5px;
+      color: #92400E;
+      white-space: pre-wrap;
+      line-height: 1.65;
+    }
+    .summary-box.urgent {
+      background: var(--danger-soft);
+      border-color: var(--danger-border);
+      color: #991B1B;
+    }
+    .summary-box-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-weight: 700;
+      font-size: 12.5px;
+    }
+    .summary-line { display: block; margin-bottom: 2px; }
+    .summary-key { font-weight: 700; }
+    .frust-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .frust-pill.high { background: var(--danger-soft); color: var(--danger); border: 1px solid var(--danger-border); }
+    .frust-pill.medium { background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-border); }
+    .frust-pill.low { background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1; }
+    .frust-panel {
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      padding: 9px 12px;
+      display: grid;
+      gap: 6px;
+      font-size: 12.5px;
+    }
+    .frust-panel.high { background: var(--danger-soft); border-color: var(--danger-border); }
+    .frust-panel.medium { background: var(--warn-soft); border-color: var(--warn-border); }
+    .frust-signals { display: flex; flex-wrap: wrap; gap: 6px; }
+    .frust-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      background: #fff;
+      border: 1px solid var(--line-strong);
+      color: var(--ink-2);
+    }
+    .flag-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 14px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+    }
+    .flag-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink-2);
+      cursor: pointer;
+    }
+    .flag-item small { font-weight: 400; color: var(--muted); font-size: 11.5px; }
+    .incident-list { display: grid; gap: 10px; }
+    .incident-item {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 12px 14px;
+      background: #fff;
+      display: grid;
+      gap: 6px;
+    }
+    .incident-item.active { border-color: var(--warn-border); background: #FFFDF7; }
+    .incident-item.expired { opacity: 0.72; background: var(--surface-2); }
+    .incident-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .incident-title { font-size: 14px; font-weight: 600; color: var(--ink); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .incident-tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+    .incident-guidance {
+      font-size: 12.5px;
+      color: var(--ink-2);
+      background: #fff;
+      border: 1px solid #EEF2F6;
+      border-radius: 7px;
+      padding: 8px 10px;
+      white-space: pre-wrap;
+      line-height: 1.55;
+    }
+    .incident-meta { font-size: 11.5px; color: var(--muted); }
 
     /* 弹窗与提示 */
     .modal-mask { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45); display: none; align-items: center; justify-content: center; z-index: 90; padding: 16px; }
@@ -1050,6 +1157,45 @@
               <button class="xs" id="btnNextPage" type="button" onclick="changeSessionPage(1)" disabled>&gt;</button>
               <span class="text-link" style="margin-left:10px" onclick="switchView('sessions')">查看全部会话 &gt;</span>
             </div>
+          </div>
+        </section>
+
+        <!-- 实时故障公告板与灰度开关（Phase 1 / 6.2） -->
+        <section class="card" id="incidentSection">
+          <div class="card-head">
+            <div class="card-title-wrap">
+              <h2 class="card-title">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                实时故障公告与能力开关
+              </h2>
+              <p class="card-desc">线上维护或局部故障期间一键发布对客指引（置顶注入 AI 决策），同时提供三项独立能力秒级开关</p>
+            </div>
+            <div class="head-actions">
+              <span id="incidentActiveBadge" class="tag gray">生效中 0 条</span>
+              <button class="primary sm" type="button" onclick="openIncidentModal()">+ 发布故障公告</button>
+            </div>
+          </div>
+
+          <div class="flag-bar" aria-label="能力独立灰度开关">
+            <label class="flag-item" title="开启后，未过期故障公告按模块/关键词置顶注入 AI 回复上下文">
+              <input type="checkbox" id="flagIncidentNotice" checked onchange="toggleFeatureFlag('enableIncidentNotice', this.checked)" />
+              实时故障公告
+              <small id="flagIncidentNoticeHint">已开启</small>
+            </label>
+            <label class="flag-item" title="关闭时为 Shadow Mode（仅打分记日志和展示，不自动拦截转人工）；观察校准后再开启自动转人工">
+              <input type="checkbox" id="flagFrustrationAuto" onchange="toggleFeatureFlag('enableFrustrationAutoHandoff', this.checked)" />
+              受挫自动转人工
+              <small id="flagFrustrationAutoHint">Shadow 观察期</small>
+            </label>
+            <label class="flag-item" title="开启后，录屏使用场景变化检测抓瞬态报错帧；关闭时回退固定时间点抽帧">
+              <input type="checkbox" id="flagVideoScene" checked onchange="toggleFeatureFlag('enableVideoSceneExtract', this.checked)" />
+              录屏场景抽帧
+              <small id="flagVideoSceneHint">已开启</small>
+            </label>
+          </div>
+
+          <div id="incidentList" class="incident-list">
+            <div class="empty-state" style="padding:14px 12px">当前无故障公告；遇到地区医保维护、接口抖动或已知异常时可点击右上角一键发布。</div>
           </div>
         </section>
 
@@ -1719,6 +1865,52 @@
     </div>
   </div>
 
+  <!-- 实时故障公告编辑弹窗 -->
+  <div id="incidentModal" class="modal-mask" onclick="if(event.target===this) closeIncidentModal()">
+    <div class="modal-box" role="dialog" aria-label="发布或编辑实时故障公告">
+      <h3 id="incidentModalTitle">发布实时故障公告</h3>
+      <input type="hidden" id="incEditId" />
+      <div class="form-field">
+        <label for="incTitle">故障/维护标题（最多 120 字）</label>
+        <input id="incTitle" type="text" maxlength="120" placeholder="例如：重庆医保接口维护（14:00–16:00）" />
+      </div>
+      <div class="form-field">
+        <label for="incModules">影响模块（逗号分隔，可点击快捷标签填入）</label>
+        <input id="incModules" type="text" placeholder="例如：医保与追溯码, 收费与药房" />
+        <div class="sample-chips" style="margin:2px 0 0">
+          <button class="chip-btn" type="button" onclick="appendIncidentModule('医保与追溯码')">+ 医保与追溯码</button>
+          <button class="chip-btn" type="button" onclick="appendIncidentModule('收费与药房')">+ 收费与药房</button>
+          <button class="chip-btn" type="button" onclick="appendIncidentModule('库存管理')">+ 库存管理</button>
+          <button class="chip-btn" type="button" onclick="appendIncidentModule('挂号预约')">+ 挂号预约</button>
+          <button class="chip-btn" type="button" onclick="appendIncidentModule('打印设备')">+ 打印设备</button>
+        </div>
+      </div>
+      <div class="form-field">
+        <label for="incKeywords">命中关键词（逗号分隔，留空则按模块匹配）</label>
+        <input id="incKeywords" type="text" placeholder="例如：重庆医保, 医保报错, 502, 医保结算失败" />
+      </div>
+      <div class="form-field">
+        <label for="incGuidance">对客指引话术（置顶注入 AI 上下文，最多 600 字）</label>
+        <textarea id="incGuidance" rows="3" maxlength="600" placeholder="例如：重庆医保接口 14:00–16:00 例行维护，请勿引导客户重绑医保参数，直接安抚告知等待 16:00 恢复后再试。"></textarea>
+      </div>
+      <div class="form-field">
+        <label for="incExpiresAt">过期时间（到期后自动失效不再注入）</label>
+        <div class="sample-chips" style="margin:0 0 4px">
+          <button class="chip-btn" type="button" onclick="setIncidentDuration(30)">30 分钟后</button>
+          <button class="chip-btn" type="button" onclick="setIncidentDuration(60)">1 小时后</button>
+          <button class="chip-btn" type="button" onclick="setIncidentDuration(120)">2 小时后</button>
+          <button class="chip-btn" type="button" onclick="setIncidentDuration(240)">4 小时后</button>
+          <button class="chip-btn" type="button" onclick="setIncidentDuration(720)">12 小时后</button>
+        </div>
+        <input id="incExpiresAt" type="datetime-local" />
+      </div>
+      <div class="modal-actions">
+        <button type="button" onclick="closeIncidentModal()">取消</button>
+        <button id="btnSaveIncident" class="primary" type="button" onclick="saveIncidentModal()">保存发布</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script>
@@ -1797,6 +1989,64 @@
       return `<div class="ai-stage-tag ${meta.cls}" title="${detail}${t}"><strong>${meta.label}</strong>：${detail}</div>`;
     }
 
+    function renderFrustrationBadge(s) {
+      if (!s) return '';
+      const hasScore = typeof s.frustrationScore === 'number' && s.frustrationScore > 0;
+      const isUrgent = s.handoffUrgency === 'urgent';
+      if (!hasScore && !isUrgent) return '';
+      const lvl = s.frustrationLevel || (s.frustrationScore >= 70 ? 'high' : s.frustrationScore >= 40 ? 'medium' : 'low');
+      const labelMap = { high: '高焦躁', medium: '中度受挫', low: '轻度波动' };
+      const sigTitle = Array.isArray(s.frustrationSignals) && s.frustrationSignals.length
+        ? '信号：' + s.frustrationSignals.join('；')
+        : '';
+      const urgentTag = isUrgent ? '<span class="frust-pill high">🔥 优先接手</span> ' : '';
+      const scoreTag = hasScore
+        ? `<span class="frust-pill ${esc(lvl)}" title="${esc(sigTitle)}">${labelMap[lvl] || lvl} · ${Number(s.frustrationScore)}分</span>`
+        : '';
+      return `<div>${urgentTag}${scoreTag}</div>`;
+    }
+
+    function renderFrustrationDetail(s) {
+      if (!s) return '';
+      const hasScore = typeof s.frustrationScore === 'number';
+      const signals = Array.isArray(s.frustrationSignals) ? s.frustrationSignals : [];
+      if (!hasScore && !signals.length && !s.handoffUrgency) return '';
+      const lvl = s.frustrationLevel || (s.frustrationScore >= 70 ? 'high' : s.frustrationScore >= 40 ? 'medium' : 'low');
+      const labelMap = { high: '高焦躁（≥70分）', medium: '中度受挫（40–69分）', low: '平稳/低受挫（0–39分）' };
+      const urgentBadge = s.handoffUrgency === 'urgent'
+        ? '<span class="frust-pill high" style="margin:0">🔥 高焦躁优先接手</span>'
+        : s.handoffUrgency === 'high'
+          ? '<span class="frust-pill medium" style="margin:0">优先处理</span>'
+          : '';
+      const chips = signals.length
+        ? '<div class="frust-signals">' + signals.map(sig => `<span class="frust-chip">${esc(sig)}</span>`).join('') + '</div>'
+        : '<div style="font-size:12px;color:var(--muted)">暂无命中受挫信号</div>';
+      return `<div class="frust-panel ${esc(lvl)}">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <strong>情绪与受挫度观察：${labelMap[lvl] || esc(lvl)}${hasScore ? ' · ' + Number(s.frustrationScore) + ' 分' : ''}</strong>
+          ${urgentBadge}
+        </div>
+        ${chips}
+      </div>`;
+    }
+
+    function renderHandoffSummaryBox(s) {
+      if (!s || !s.handoffSummary) return '';
+      const isUrgent = s.handoffUrgency === 'urgent' || /高焦躁/.test(s.handoffSummary);
+      const lines = String(s.handoffSummary).split(/\r?\n/).filter(l => l.trim().length > 0);
+      const bodyHtml = lines.map(line => {
+        const formatted = esc(line).replace(/【([^】]+)】/g, '<span class="summary-key">【$1】</span>');
+        return `<span class="summary-line">${formatted}</span>`;
+      }).join('');
+      return `<div class="summary-box${isUrgent ? ' urgent' : ''}">
+        <div class="summary-box-head">
+          <span>${isUrgent ? '🔥 高焦躁优先交接摘要' : '📋 结构化交接摘要'}</span>
+          ${s.transferredTo ? '<span style="font-weight:500">目标组：' + esc(s.transferredTo) + '</span>' : ''}
+        </div>
+        <div>${bodyHtml}</div>
+      </div>`;
+    }
+
     function renderStatusBadge(s) {
       let main = '';
       if (s.status === 'transferred') {
@@ -1810,7 +2060,7 @@
       } else {
         main = '<span class="status-pill ai"><span class="sdot"></span>AI 接待中</span>';
       }
-      return main + (s.responseWait ? renderWaitClock(s) : renderAiStageBadge(s));
+      return main + renderFrustrationBadge(s) + (s.responseWait ? renderWaitClock(s) : renderAiStageBadge(s));
     }
 
     function setOverviewSessionTab(tab) {
@@ -2369,7 +2619,9 @@
       document.getElementById('drawerSub').textContent = '会话 ' + s.sessionId + ' · 更新于 ' + new Date(s.updatedAt).toLocaleString();
 
       const parts = [];
-      if (s.handoffSummary) parts.push('<div class="summary-box">' + esc(s.handoffSummary) + '</div>');
+      if (s.handoffSummary) parts.push(renderHandoffSummaryBox(s));
+      const frustHtml = renderFrustrationDetail(s);
+      if (frustHtml) parts.push(frustHtml);
       if (s.taskBrief) parts.push(renderTaskBrief(s));
       if (s.diagnosis) parts.push('<div class="diag-note">' + esc(s.diagnosis) + '</div>');
       if (s.pendingDraft) parts.push(renderDraftCard(s, 'drawer'));
@@ -2976,6 +3228,7 @@
       const ovResEl = document.getElementById('ovResolvedCount');
       if (ovResEl) ovResEl.textContent = resolvedSessions.length;
       document.getElementById('ovAllCount').textContent = allSessions.length;
+      renderIncidentsAndFlags(data);
       updateLiveSidebarBadge(data);
 
       const visibleSessions =
@@ -3040,6 +3293,8 @@
             const isOpen = expandedSessions.has(s.sessionId);
             const ctxHtml = isOpen
               ? `<tr class="ctx-row"><td colspan="5">
+                  ${renderHandoffSummaryBox(s)}
+                  ${renderFrustrationDetail(s)}
                   ${renderTaskBrief(s)}
                   ${customerPhotoNav(msgs)}
                   <div class="ctx-list" data-sid="${esc(s.sessionId)}">${
@@ -3562,6 +3817,221 @@
           </div>
           <div class="kb-hit-body">${esc(h.item.content)}</div>
         </div>`).join('');
+    }
+
+    let latestIncidentsList = [];
+    let lastIncidentRenderKey = '';
+
+    function formatDatetimeLocal(ms) {
+      const d = new Date(ms);
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function setIncidentDuration(minutes) {
+      const el = document.getElementById('incExpiresAt');
+      if (el) el.value = formatDatetimeLocal(Date.now() + minutes * 60 * 1000);
+    }
+
+    function appendIncidentModule(mod) {
+      const el = document.getElementById('incModules');
+      if (!el) return;
+      const parts = el.value.split(/[,，、;\n]+/).map(s => s.trim()).filter(Boolean);
+      if (!parts.includes(mod)) parts.push(mod);
+      el.value = parts.join(', ');
+    }
+
+    function openIncidentModal(editId) {
+      const modal = document.getElementById('incidentModal');
+      const titleEl = document.getElementById('incidentModalTitle');
+      const idEl = document.getElementById('incEditId');
+      const fTitle = document.getElementById('incTitle');
+      const fMod = document.getElementById('incModules');
+      const fKw = document.getElementById('incKeywords');
+      const fGuide = document.getElementById('incGuidance');
+      const fExp = document.getElementById('incExpiresAt');
+      const existing = editId ? latestIncidentsList.find(i => i.id === editId) : null;
+      if (existing) {
+        titleEl.textContent = '编辑实时故障公告';
+        idEl.value = existing.id;
+        fTitle.value = existing.title || '';
+        fMod.value = (existing.modules || []).join(', ');
+        fKw.value = (existing.keywords || []).join(', ');
+        fGuide.value = existing.customerGuidance || '';
+        fExp.value = formatDatetimeLocal(existing.expiresAt > Date.now() ? existing.expiresAt : Date.now() + 2 * 3600 * 1000);
+      } else {
+        titleEl.textContent = '发布实时故障公告';
+        idEl.value = '';
+        fTitle.value = '';
+        fMod.value = '';
+        fKw.value = '';
+        fGuide.value = '';
+        setIncidentDuration(120);
+      }
+      modal.classList.add('open');
+    }
+
+    function closeIncidentModal() {
+      document.getElementById('incidentModal')?.classList.remove('open');
+    }
+
+    async function saveIncidentModal() {
+      const btn = document.getElementById('btnSaveIncident');
+      const editId = (document.getElementById('incEditId')?.value || '').trim();
+      const title = (document.getElementById('incTitle')?.value || '').trim();
+      const modules = (document.getElementById('incModules')?.value || '').trim();
+      const keywords = (document.getElementById('incKeywords')?.value || '').trim();
+      const customerGuidance = (document.getElementById('incGuidance')?.value || '').trim();
+      const expStr = (document.getElementById('incExpiresAt')?.value || '').trim();
+      if (!title) { showToast('请填写故障/维护标题', true); return; }
+      if (!customerGuidance) { showToast('请填写对客指引话术', true); return; }
+      const expiresAt = expStr ? Date.parse(expStr) : Date.now() + 2 * 3600 * 1000;
+      if (!Number.isFinite(expiresAt) || expiresAt <= 0) {
+        showToast('请选择有效的过期时间', true);
+        return;
+      }
+      if (btn) { btn.disabled = true; btn.textContent = '保存中...'; }
+      try {
+        const url = editId ? '/api/incidents/' + encodeURIComponent(editId) : '/api/incidents';
+        const method = editId ? 'PUT' : 'POST';
+        const res = await fetch(url, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title, modules, keywords, customerGuidance, expiresAt }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '保存故障公告失败', true);
+          return;
+        }
+        closeIncidentModal();
+        showToast(editId ? '故障公告已更新' : '故障公告已发布生效');
+        lastIncidentRenderKey = '';
+        await refresh();
+      } catch {
+        showToast('保存故障公告请求失败', true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '保存发布'; }
+      }
+    }
+
+    async function deleteIncident(id) {
+      if (!id) return;
+      try {
+        const res = await fetch('/api/incidents/' + encodeURIComponent(id), { method: 'DELETE' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '下线删除失败', true);
+          return;
+        }
+        showToast('故障公告已下线删除');
+        lastIncidentRenderKey = '';
+        await refresh();
+      } catch {
+        showToast('下线删除请求失败', true);
+      }
+    }
+
+    async function toggleFeatureFlag(key, value) {
+      try {
+        const res = await fetch('/api/feature-flags', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ [key]: Boolean(value) }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '切换开关失败', true);
+          await refresh();
+          return;
+        }
+        const labels = {
+          enableIncidentNotice: '实时故障公告',
+          enableFrustrationAutoHandoff: '受挫自动转人工',
+          enableVideoSceneExtract: '录屏场景抽帧',
+        };
+        showToast(`${labels[key] || key}已${value ? '开启' : '关闭'}`);
+        lastIncidentRenderKey = '';
+        await refresh();
+      } catch {
+        showToast('切换开关请求失败', true);
+      }
+    }
+
+    function renderIncidentsAndFlags(statusData) {
+      const flags = statusData.featureFlags || {
+        enableIncidentNotice: true,
+        enableFrustrationAutoHandoff: false,
+        enableVideoSceneExtract: true,
+      };
+      const incidents = Array.isArray(statusData.activeIncidents) ? statusData.activeIncidents : [];
+      latestIncidentsList = incidents;
+
+      const fInc = document.getElementById('flagIncidentNotice');
+      const fFru = document.getElementById('flagFrustrationAuto');
+      const fVid = document.getElementById('flagVideoScene');
+      if (fInc) fInc.checked = Boolean(flags.enableIncidentNotice);
+      if (fFru) fFru.checked = Boolean(flags.enableFrustrationAutoHandoff);
+      if (fVid) fVid.checked = Boolean(flags.enableVideoSceneExtract);
+
+      const hInc = document.getElementById('flagIncidentNoticeHint');
+      const hFru = document.getElementById('flagFrustrationAutoHint');
+      const hVid = document.getElementById('flagVideoSceneHint');
+      if (hInc) hInc.textContent = flags.enableIncidentNotice ? '已开启' : '已关闭';
+      if (hFru) hFru.textContent = flags.enableFrustrationAutoHandoff ? '自动转人工已开' : 'Shadow 观察期';
+      if (hVid) hVid.textContent = flags.enableVideoSceneExtract ? '场景变化抽帧' : '固定时间点回退';
+
+      const now = Date.now();
+      const activeCount = incidents.filter(i => Number(i.expiresAt) > now).length;
+      const badge = document.getElementById('incidentActiveBadge');
+      if (badge) {
+        badge.className = activeCount > 0 && flags.enableIncidentNotice ? 'tag warn' : 'tag gray';
+        badge.textContent = !flags.enableIncidentNotice
+          ? '公告注入已关闭'
+          : activeCount > 0
+            ? `生效中 ${activeCount} 条`
+            : '生效中 0 条';
+      }
+
+      const renderKey = JSON.stringify({
+        flags,
+        incidents: incidents.map(i => ({ ...i, expired: Number(i.expiresAt) <= now })),
+      });
+      if (renderKey === lastIncidentRenderKey) return;
+      lastIncidentRenderKey = renderKey;
+
+      const listEl = document.getElementById('incidentList');
+      if (!listEl) return;
+      if (!incidents.length) {
+        listEl.innerHTML = '<div class="empty-state" style="padding:14px 12px">当前无故障公告；遇到地区医保维护、接口抖动或已知异常时可点击右上角一键发布。</div>';
+        return;
+      }
+      listEl.innerHTML = incidents.map(inc => {
+        const expMs = Number(inc.expiresAt) || 0;
+        const expired = expMs <= now;
+        const remainMin = Math.max(0, Math.ceil((expMs - now) / 60000));
+        const remainText = remainMin >= 60
+          ? `${Math.floor(remainMin / 60)}小时${remainMin % 60 ? (remainMin % 60) + '分' : ''}`
+          : `${remainMin}分钟`;
+        const statusTag = expired
+          ? '<span class="tag gray">已过期</span>'
+          : `<span class="tag warn">生效中 · 剩 ${remainText}</span>`;
+        const modTags = (inc.modules || []).map(m => `<span class="tag">${esc(m)}</span>`).join('');
+        const kwTags = (inc.keywords || []).map(k => `<span class="tag gray">#${esc(k)}</span>`).join('');
+        const expTimeStr = expMs ? new Date(expMs).toLocaleString('zh-CN', { hour12: false }) : '—';
+        return `<div class="incident-item ${expired ? 'expired' : 'active'}">
+          <div class="incident-head">
+            <div class="incident-title">${statusTag}<span>${esc(inc.title)}</span></div>
+            <div class="op-btns">
+              <button class="xs" type="button" onclick="openIncidentModal('${esc(inc.id)}')">编辑</button>
+              <button class="danger xs" type="button" onclick="deleteIncident('${esc(inc.id)}')">下线删除</button>
+            </div>
+          </div>
+          ${(modTags || kwTags) ? `<div class="incident-tags">${modTags}${kwTags}</div>` : ''}
+          <div class="incident-guidance">${esc(inc.customerGuidance)}</div>
+          <div class="incident-meta">ID: ${esc(inc.id)} · 过期时间: ${esc(expTimeStr)}</div>
+        </div>`;
+      }).join('');
     }
 
     let liveScreenAutoRefresh = true;
