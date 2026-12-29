@@ -1,4 +1,5 @@
 import type { AppConfig } from '../config/env.js';
+import { confirmedGuidance } from './confirmedGuidance.js';
 import { deliveryRules, registrationTicket } from '../domain/confirmedRules.js';
 import {
   confirmedStockQuestion,
@@ -802,6 +803,24 @@ function bindingGuide(ctx: DomainSharedContext, vision?: VisionAnalysis): Orches
   }
 }
 
+// 文字和图片共用同一组确认条件。只继承当前排障任务，草稿不提前写入进度。
+function runConfirmedGuidance(ctx: DomainSharedContext, vision?: VisionAnalysis): OrchestratorDecision | undefined {
+  if (!ctx.config.kb.enabled || ctx.pendingList.length || ctx.revision || ctx.reminder ||
+      ctx.getActiveCollectFlowPresent() || ctx.getCurrentMatchedIncidents().length) return;
+  const sameTask = !ctx.topicReset && !ctx.speakerSwitched && !ctx.resumed && !ctx.subCall;
+  const step = confirmedGuidance({
+    text:ctx.inputUserText, image:vision,
+    state:sameTask ? ctx.prevDiagnosis : undefined,
+    previous:sameTask ? ctx.previous?.content : undefined,
+  });
+  if (!step) return;
+  if ('reason' in step) return ctx.handoff(step.reason, [], vision, {replyText:step.notice});
+  if (step.slot) ctx.recordClarifySlot(step.slot);
+  else if (!ctx.deferState) ctx.store.resetClarificationCount?.(ctx.sessionId);
+  return {action:'reply', source:step.slot ? 'clarify' : 'kb_faq_direct', replyText:step.text,
+    askedSlot:step.slot, workflowIds:[step.id], hits:[], vision};
+}
+
 function isTraceDeletion(inputUserText: string, previousContent?: string, screen = ''): boolean {
   return (
     /删(?:除|掉|单|了|吗)|清空|重建单/.test(inputUserText) &&
@@ -935,7 +954,7 @@ export async function runPreVisionDomainFastPaths(
     ) {
       return { decision: { action: 'silent', reason: '客户简短应答，包装单位及原单未确认，等待补充' } };
     }
-    const step = runDiagnosticStep(ctx);
+    const step = runConfirmedGuidance(ctx) ?? runDiagnosticStep(ctx);
     if (step) return { decision: step };
   }
   if (
@@ -1239,6 +1258,10 @@ export async function runPostVisionDomainFastPaths(
       return { decision: clarify.clarifyImage(visual.question, undefined, vision), vision, visual };
     }
 
+    if (!params.checkingEdit && !visual.conflict) {
+      const confirmed = runConfirmedGuidance(ctx, vision);
+      if (confirmed) return {decision:confirmed, vision, visual};
+    }
     if (
       images.length === 1 &&
       !params.checkingEdit &&

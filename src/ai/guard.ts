@@ -1,4 +1,5 @@
 import { isSoftwarePrescription } from './clinicIntent.js';
+import { separatePrescriptions } from './confirmedGuidance.js';
 
 export interface GuardResult {
   shouldHandoff: boolean;
@@ -37,6 +38,7 @@ const UI_USAGE_DISPLAY_ONLY_RE =
 function isSoftwarePrescriptionOrUsageUi(compact: string): boolean {
   if (UI_USAGE_DISPLAY_ONLY_RE.test(compact)) return true;
   if (CLINICAL_RISK_RE.test(compact)) return false;
+  if (separatePrescriptions(compact)) return true;
   if (/挂单/.test(compact) && /处方/.test(compact) &&
       /(?:添加|增加|加)(?:药品?|项目)(?:和项目|和药品)?(?:吗|呢|么|嘛|啊|怎么办|怎么操作)?[？?。！!]*$/.test(compact) &&
       !/什么药|哪种药|哪些药|哪几种|适合|用药|建议|症状|治疗|诊断|一起|剂量|用量|禁忌/.test(compact)) return true;

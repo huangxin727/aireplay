@@ -103,7 +103,7 @@ const SAFE_ASKED_SLOTS = new Set<string>([
   'refundReceipt', 'refundLines', 'refundZero', 'billRetry', 'retryButton', 'staffPrint',
   'importKind', 'inventoryPhoto', 'verifySelection', 'verifyRecord', 'duplicateInventory', 'duplicateReason',
   'inventoryRange', 'inventorySheet', 'dispenseLock',
-  'deliveryQuantity', 'receiptField', 'stockCountOrAlert', 'voiceUploadPage', 'voiceDeviceTask', 'voiceDeviceTemplate',
+  'deliveryQuantity', 'receiptField', 'traceDeletePage', 'stockCountOrAlert', 'voiceUploadPage', 'voiceDeviceTask', 'voiceDeviceTemplate',
   'packMismatch', 'packPage', 'packPurchase', 'packSale',
   'traceDispense', 'traceSyncCheck', 'syncWait', 'syncResult', 'traceIdentifier',
   'refundMode', 'resumeDispensing',

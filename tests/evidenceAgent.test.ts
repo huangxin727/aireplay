@@ -23,6 +23,15 @@ const ask = (callEvidenceTools:ReplyGenerator['callEvidenceTools']) => findEvide
   generator:{callEvidenceTools,async generateReply(){return '';}}, kb, question:'之前用的那些药在哪儿看',history:[],minScore:0.1,
 });
 
+test('R21 至 R27 条件性规则可通过工具查阅，不能把规则当本单状态直接发给客户', async()=>{
+  // R25 是固定人工分流，不由模型决定。
+  for (const id of ['R21','R22','R23','R24','R26','R27']) {
+    const hits=await ask(invoke({tool_calls:[call('read_reference',{id})]},{content:JSON.stringify({ids:[id]})}));
+    assert.equal(hits[0]?.item.id,'rule:'+id);
+    assert.equal(referenceDraft(hits,hits[0]),undefined);
+  }
+});
+
 test('R01 工具能依据首次空结果换词检索，最终只引用本轮实际查到的条目', async()=>{
   const hits = await ask(invoke(
     {tool_calls:[call('search_knowledge',{query:'xyzABC'})]},

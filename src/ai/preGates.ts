@@ -1,4 +1,6 @@
 import type { AppConfig } from '../config/env.js';
+import { renewalRequest } from './confirmedGuidance.js';
+import { serviceRules } from '../domain/confirmedRules.js';
 import { billingFacts } from '../domain/billingProgress.js';
 import { traceFacts } from '../domain/traceProgress.js';
 import { expiryField } from '../domain/workflows.js';
@@ -584,6 +586,11 @@ export async function runPreGates(input: PreGatesInput): Promise<PreGatesResult>
     return { decision: earlyIncidentReply, confirmedRemoval };
   }
 
+  // R25 由售后核实服务期限，避免把有效期拆成库存问题。
+  if (renewalRequest(ctx.inputUserText)) {
+    const {reason,notice}=serviceRules.R25;
+    return {decision:handoff(reason,[],undefined,{replyText:notice}),confirmedRemoval};
+  }
   // 前置收料转人工流程
   if (!subCall && collectFlows.length) {
     const switched = activeCollectFlow && isUnrelatedTopicDuringCollect(ctx.inputUserText, activeCollectFlow, collectFlows);

@@ -1,7 +1,7 @@
 import type { BillingProgress } from './billingProgress.js';
 import {
   canCollectAtPharmacy, heldOrderRules, identifierRule, labTemplate, packCorrection, pendingStock,
-  pharmacyCollection, regulatorSetting, resumeDispensing, saleUpload, stockOnly, uploadSetting, zeroItemRefund,
+  pharmacyCollection, regulatorSetting, resumeDispensing, saleUpload, serviceRules, stockOnly, uploadSetting, zeroItemRefund,
 } from './confirmedRules.js';
 
 // 数据源只负责读取事实。未识别的条件保留为 unknown，不能用关键词填补单据状态。
@@ -99,6 +99,12 @@ export function repriceAction(
 
 // 工具只提供规则适用边界和操作依据，不提供单据状态。需按条件决策的条目不允许直接作为答复。
 export const procedures = {
+  R21: ['问诊中口服药与针剂分开开方和打印，不涉及临床用药', serviceRules.R21.start + serviceRules.R21.print],
+  R22: ['药品用完后想删除追溯码记录', '先从当前图文定位页面，未知时只问页面名称。未确认该页面删除条件时不指导删除。'],
+  R23: ['手机零售现金收费输入实收金额变零', serviceRules.R23.start + '不能根据金额为零断言缺少商品或零售价。'],
+  R24: ['手机零售扫码选药、采集和上传', serviceRules.R24.mobile],
+  R26: ['药师帮入库缺少批号、生产日期、有效期', serviceRules.R26.fields + '不用于药品匹配、数量或追溯码问题。'],
+  R27: ['实物少于系统数量，盘点与报损如何选择', serviceRules.R27.loss + serviceRules.R27.expired],
   R03: ['待发药品勾选不了或显示禁止符号', '仅适用于待发药品勾选框。库存不足或没有该药时按实际到货补足再回药房原单发药，无需退费。已有货先核对规格、厂家和可售数量，不重复入库。已发药不要再发。'],
   R05: ['已发药退费按钮不可用，区分单独退药与同步退药', '按钮灰色不能证明已发药。已发药且分开退时先在【药房】按实际退回数量退药，再回【收费】退费。未发药、已退药或已同步的不重复退药。只看见选项名不表示已开启。'],
   R06: ['优惠误改实收导致部分收费', '仅明确部分收费并希望改价且流水清楚时适用。应收实收差额不能证明仍待收。' + partialSteps],
