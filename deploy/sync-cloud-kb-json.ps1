@@ -15,11 +15,12 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $ArchivePath = Join-Path $env:TEMP "crm-kb-json-sync-$Stamp.tar.gz"
 
-# 严格白名单：仅同步 5 份纯 JSON 知识资产，及可选的常用语 Excel + 已复核图解指南（.png / .approved.json）
+# 严格白名单：仅同步 6 份纯 JSON 知识资产，及可选的常用语 Excel + 已复核图解指南（.png / .approved.json）
 # 绝不触碰 .reviewed-cases / .console-rules / 人工现场补充知识库.xlsx / data
 $TargetFiles = @(
   "knowledge/.manual-image-guides.json",
   "knowledge/.approved-playbooks.json",
+  "knowledge/.code-facts.approved.json",
   "knowledge/.lookup-tables.json",
   "knowledge/.collect-handoff-flows.json",
   "knowledge/.similar-questions.json"
@@ -102,7 +103,7 @@ fi
 tar -xzf kb-json-sync.tar.gz
 rm -f kb-json-sync.tar.gz
 echo "已更新云端知识资产："
-ls -lh knowledge/.manual-image-guides.json knowledge/.approved-playbooks.json knowledge/.lookup-tables.json knowledge/.collect-handoff-flows.json knowledge/.similar-questions.json "knowledge/七鱼官方常用语知识库.xlsx" 2>/dev/null || true
+ls -lh knowledge/.manual-image-guides.json knowledge/.approved-playbooks.json knowledge/.code-facts.approved.json knowledge/.lookup-tables.json knowledge/.collect-handoff-flows.json knowledge/.similar-questions.json "knowledge/七鱼官方常用语知识库.xlsx" 2>/dev/null || true
 ls -lh knowledge/.field-guides/*.png knowledge/.field-guides/*.approved.json 2>/dev/null || true
 
 # === 3. 可选：安全增量更新 .env.cloud 中的非敏感模型与检索项（严禁覆盖 Key/密码/Webhook） ===
