@@ -275,8 +275,13 @@ test('收费进度过滤假设、否定、换单及筛选项，金额与额外�
  assert.deepEqual(billingFacts(old,'已收费还没发药')?.state,{...old,medicine:'pending'});
  assert.deepEqual(cleanBillingProgress({...old,amount:500,medicine:'无效'} as unknown as BillingProgress),old);
  assert.equal(cleanBillingProgress({task:'other'} as unknown as BillingProgress),undefined);
+});
+
+test('R05 已执行的项目退费时可指引撤销，支付异常仍拦截',()=>{
  const x=billingStep('项目已执行了怎么退费');
- assert.ok(x && 'reason' in x && /保留原执行记录/.test(x.notice));
+ assert.ok(x && 'text' in x && /执行详情.*已执行记录.*撤销/.test(x.text));
+ const y=billingStep('项目已执行，退费失败');
+ assert.ok(y && 'reason' in y);
 });
 
 test('R05 灰色退费按钮不证明已发药，分步退药确认后不再循环询问',()=>{

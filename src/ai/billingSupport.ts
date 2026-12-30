@@ -6,6 +6,7 @@ import { workflowHit } from '../domain/workflows.js';
 import type { KnowledgeBaseRetriever } from '../kb/retriever.js';
 import type { SessionDiagnosisState } from '../store/memoryStore.js';
 import type { VisionAnalysis } from './vision.js';
+import { confirmedRefund } from './confirmedOperations.js';
 
 export const billingFlow = '收费单排障';
 const faq = '七鱼官方常用语知识库.xlsx[七鱼官方常用语]';
@@ -739,11 +740,15 @@ export function billingStep(text: string, session?: SessionDiagnosisState, v?: V
   }
   if (/退了[。！!]*$/.test(t) && !/(药|费|钱)退了/.test(t))
     return guide('您说退了，是药房已退药、收费单已退费，还是两项都完成了？先别重复提交。', 'refund');
-  if (executed)
+  if (executed) {
+    const confirmed = confirmedRefund({ text: t, state: session, image: v });
+    if (confirmed && 'text' in confirmed)
+      return { ...guide(confirmed.text, 'executed', 'refund'), confirmedRule: confirmed.text };
     return stop(
       '项目已执行，需核实实际执行情况及可退范围',
       '这项已执行，不能直接退费。请先保留原执行记录，不要自行撤销已实际完成的项目。我请同事核对该项目的可退范围。',
     );
+  }
   if (payment === 'refunded') {
     if (/点不了|灰色|没有按钮|找不到|没反应/.test(t) || medicine === 'issued')
       return stop('原单已退费，但重收入口或退药状态仍需核实');

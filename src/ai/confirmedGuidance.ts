@@ -4,6 +4,7 @@ import { missedCode, soldMedicine, traceCode } from '../domain/traceability.js';
 import type { SessionDiagnosisState } from '../store/memoryStore.js';
 import type { VisionAnalysis } from './vision.js';
 import { episodeGuidance } from './episodeGuidance.js';
+import { confirmedOperations, insuranceReturn, matching } from './confirmedOperations.js';
 
 type Rule = keyof typeof serviceRules;
 export type Advice = { id: Rule; text: string; slot?: 'traceDeletePage' | 'actionGoal' | 'labLocation' | 'billRows' } | { id: Rule; reason: string; notice: string };
@@ -444,12 +445,22 @@ function lookupGuide(t:string, previous:string, state?:SessionDiagnosisState, im
 }
 
 export function confirmedGuidance({ text, previous = '', state, image }: Turn): Advice | undefined {
-  if (image?.conflict || image?.stepTransition === 'unrelated' || image?.issueType === 'system_bug') return;
+  if (image?.conflict || image?.stepTransition === 'unrelated') return;
   const t = text.trim().toLowerCase().replace(/\s+/g, '');
+  const turn = {text:t, previous, state:state?.fromStaff ? undefined : state, image};
+  const insurance = insuranceReturn(turn);
+  if (insurance) return insurance;
+  if (image?.issueType === 'system_bug') return;
   if (matches(t, '权限不足', '扣款', '不到账', '投诉', '退款', '转人工', '密码', '验证码', '帮我操作')) return;
   const remove = deletion(t, previous, state, image);
   if (remove) return remove;
-  if (image?.hasErrorPopup || image?.popupErrorText || image?.errorText) return;
+  if (image?.hasErrorPopup || image?.popupErrorText || image?.errorText) {
+    const errors = [image.popupErrorText, image.errorText].filter(Boolean);
+    if (errors.length && errors.every(error => error?.trim() === '未对码')) return matching(turn);
+    return;
+  }
+  const operation = confirmedOperations(turn);
+  if (operation) return operation;
   if (t.includes('追溯码') && t.includes('上传') && t.includes('库存') && /扣|减少/.test(t) &&
       !/入库|退货|退药|退费|失败|漏扫|漏采|没扣|不扣|不减|没有减少|重复|冲销|报损|领用/.test(t) &&
       (!image || !/采购|入库/.test([image.pageTitle,image.page,image.state].join(' '))))
@@ -471,5 +482,5 @@ export function confirmedGuidance({ text, previous = '', state, image }: Turn): 
     return answer('R21', serviceRules.R21.start + (printTogether ? serviceRules.R21.print : ''));
   }
   return retail(t, previous, state, image) ?? stock(t, state, image) ??
-    episodeGuidance({text:t, previous, state:state?.fromStaff ? undefined : state, image});
+    episodeGuidance(turn);
 }

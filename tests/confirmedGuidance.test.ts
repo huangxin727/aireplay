@@ -443,3 +443,119 @@ test('R08 追问扣库存和上传同时说明两套前提，不假定诊所已�
   assert.match(d.replyText!,/发药出库.*单独录入追溯码不会扣库存.*绑定.*开启.*已收费且已采码.*关闭.*上传记录/);
   assert.notEqual(confirmedGuidance({text:'发药后库存没扣，追溯码上传失败'})?.id,'R08');
 });
+
+test('R05 零售单项目已退，药品另行核对，补图时不重复原步骤', async () => {
+  const ask=conversation();
+  const bill=screen({module:'收费与药房',page:'零售收费',terminal:'电脑',state:'整单已收；项目行已退费；药品行未见退费标记'});
+  const d=await ask('药品开错人了怎么退费',bill);
+  assert.match(d.replyText!,/项目已经退费.*已实际退回.*药房.*退药.*收费/);
+  const second=await ask('',{...bill,disabledOrMissingControls:['退费灰色'],state:bill.state+'，整单议价'});
+  assert.match(second.replyText!,/默认关闭.*管理.*收费设置.*保存.*退费/);
+  assert.notEqual(d.replyText,second.replyText);
+  const third=await ask('我是直接在收费栏里开的药收的费',bill);
+  assert.match(third.replyText!,/零售单.*只勾选可退的药品/);
+  const sync=await conversation()('退费同时退药在哪里设置');
+  assert.match(sync.replyText!,/默认关闭.*管理.*收费设置/);
+  const returned=await conversation()('怎么退费',{...bill,state:bill.state+'；已退药'});
+  assert.match(returned.replyText!,/不用另办退药/);
+  const active=await conversation()('怎么退费',{...bill,state:bill.state+'；退费同时退药：已勾选'});
+  assert.match(active.replyText!,/不用另办退药/);
+  for (const state of ['项目行已退费，药品行已退费','整单已退费','项目行已退费；药品行未见退费标记；退费中'])
+    assert.notEqual(confirmedGuidance({text:'怎么退费',image:{...bill,state}})?.id,'R05');
+});
+
+test('R05 仅退费退药或修改处方涉及已执行项目时说明撤销入口', async()=>{
+  for(const t of ['输液已执行怎么退费','已执行了要修改处方','已执行了怎么退药']){
+    const d=await conversation()(t);
+    assert.match(d.replyText!,/【执行】.*执行详情.*鼠标.*已执行记录.*撤销/);
+  }
+  for(const text of ['执行记录在哪里','输液未执行怎么退费','没有可退费的项目','已撤销执行怎么退费','已执行项目退费失败','输液器怎么退费','输液已执行，不退费了']){
+    assert.notEqual(confirmedGuidance({text})?.id,'R05');
+  }
+});
+
+test('R38 最近效期按批次修改，失败后定位卡点，不套预警周期、停用或最小包装限制', async()=>{
+  const ask=conversation();
+  const d=await ask('怎么把他的那个最近有效期改了',screen({terminal:'手机',pageTitle:'库存列表',state:'两款已停用，显示最近有效期'}));
+  assert.match(d.replyText!,/所有批次.*采购入库.*批次.*三端同步/);
+  assert.doesNotMatch(d.replyText!,/先启用|只能电脑|预警周期/);
+  assert.match((await ask('不了，改不了')).replyText!,/找不到.*入库单.*打开/);
+  assert.match((await ask('打开入库单还是改不了')).replyText!,/提示文字/);
+  assert.equal(confirmedGuidance({text:'最近有效期预警提前三个月怎么设置'})?.id,'R32');
+  assert.notEqual(confirmedGuidance({text:'有出库记录，最小包装单位改不了'})?.id,'R38');
+});
+
+test('R39 手机可选已有项目，新增走电脑，续问不让客户在手机找管理',async()=>{
+  const ask=conversation();
+  assert.match((await ask('老师好，我做针灸。针灸项目收费怎么能加上呢？')).replyText!,/电脑.*管理.*诊疗项目/);
+  const d=await ask('先点那一项',screen({terminal:'手机',pageTitle:'首页',module:'未知',state:'收费、快速收费'}));
+  assert.match(d.replyText!,/手机首页.*收费.*快速收费.*搜索/);
+  assert.match((await ask('你帮我添加下行吗？')).replyText!,/不能代.*电脑.*诊疗项目/);
+  assert.match((await conversation()('手机怎么新增项目')).replyText!,/手机端暂时不能新增/);
+  assert.notEqual(confirmedGuidance({text:'手机挂单如何加收费项目'})?.id,'R39');
+});
+
+test('R40 退费后医保进销存上传失败直接转接，不能当作仅追溯码上传失败',async()=>{
+  const img=screen({module:'医保与追溯码',pageTitle:'医保进销存上传',state:'商品销售退货，上传失败，查看日志'});
+  const d=await conversation()('都是退费后就变成这样的 退费单',img);
+  assert.equal(d.action,'handoff');
+  assert.match(d.reason!,/医保进销存/);
+  assert.doesNotMatch(d.replyText!,/点击.*上传|请重试/);
+  assert.equal((await conversation()('没有开通医保，退费后医保进销存上传失败')).action,'handoff');
+  assert.notEqual(confirmedGuidance({text:'退费后码上放心上传失败'})?.id,'R40');
+});
+
+test('R41 采码页未对码分医保状态，未录入与库存上传不混淆',async()=>{
+  const ask=conversation();
+  const img=screen({module:'医保与追溯码',pageTitle:'追溯码采集',state:'未对码，未录入'});
+  const d=await ask('今天新录的这个药怎么显示未对码',img);
+  assert.match(d.replyText!,/没用云诊刷医保.*忽略.*库存信息.*右下角.*对码/);
+  assert.doesNotMatch(d.replyText!,/前7位|药房|上传成功/);
+  assert.match((await ask('我们没有开通医保')).replyText!,/忽略/);
+  assert.match((await conversation()('已开通医保，追溯码采集显示未对码怎么办')).replyText!,/库存信息.*右下角/);
+  const popup=await conversation()('不在云诊刷医保，这个怎么处理',{...img,state:'',popupErrorText:'未对码',hasErrorPopup:true});
+  assert.match(popup.replyText!,/忽略/);
+  assert.doesNotMatch(popup.replyText!,/库存信息/);
+  assert.notEqual(confirmedGuidance({text:'这个未对码',image:{...img,popupErrorText:'未对码',errorText:'上传失败'}})?.id,'R41');
+  for(const text of ['未对码','采码时未录入','追溯码采集上传失败','医保对码失败'])
+    assert.notEqual(confirmedGuidance({text})?.id,'R41');
+});
+
+test('R41 采码截图隔一轮追问进货原因，不重复对码路径',async()=>{
+  const ask=conversation();
+  const img=screen({module:'医保与追溯码',pageTitle:'追溯码采集',state:'未对码，未录入'});
+  await ask('今天新录的这个药怎么显示未对码',img);
+  assert.match((await ask('录入系统的追溯码可以扣除库存直接上传到码上放心平台吗?')).replyText!,/发药出库/);
+  const next=await ask('这个是不是之前进货没有追溯码录入的原因?',img);
+  assert.match(next.replyText!,/不能据此判断进货/);
+  assert.doesNotMatch(next.replyText!,/库存信息/);
+});
+
+test('R42 零售来货价不走扫码出库，问诊同样支持悬停，权限不能绕过',async()=>{
+  const ask=conversation();
+  assert.match((await ask('在零售收费版面中，扫上追溯码后要怎样显示此药的来货价？')).replyText!,/鼠标.*进价.*管理员/);
+  assert.match((await ask('还是看不到')).replyText!,/进价查看权限/);
+  assert.match((await conversation()('问诊的时候进价在哪里看')).replyText!,/鼠标/);
+  for(const text of ['手机零售在哪里看进价','采购进价输错了','如何在问诊隐藏进价'])
+    assert.notEqual(confirmedGuidance({text})?.id,'R42');
+});
+
+test('R43 共用热敏打印机逐台验证系统打印，保留平板适配限制',async()=>{
+  const ask=conversation();
+  assert.match((await ask('你好,想用软件打印收费小票,怎么配热敏打印机')).replyText!,/测试页/);
+  const d=await ask('没呢，我是多个电脑，想连接一个热敏打印机');
+  assert.match(d.replyText!,/每台电脑.*系统.*打印/);
+  assert.match((await ask('打印机有什么要求？我还没买呢')).replyText!,/商家.*共用/);
+  const tablet=conversation(['咱家的系统有没有使用平板电脑连接打印处方的','平板打印分系统。']);
+  assert.match((await tablet('有的话推荐一款可以用的打印机')).replyText!,/安卓.*iPad 不支持.*鸿蒙/);
+  assert.match((await tablet('这个打印机是只能用电脑吗？我想用平板')).replyText!,/平板可以直接连.*不必再配电脑/);
+  assert.notEqual(confirmedGuidance({text:'挂号小票打印机如何设置'})?.id,'R43');
+});
+
+test('R01 药店版追问进价后只表达理解时静默，带新问题仍继续答', async()=>{
+  const ask=conversation();
+  await ask('零售收费如何显示来货价？');
+  assert.match((await ask('药店版本的就可以的？不知道来货价，老是要重新查')).replyText!,/零售收费.*不用退出/);
+  assert.equal((await ask('好的,这样也行。学到[握手]')).action,'silent');
+  assert.match((await ask('学到了，还有个问题，手机怎么新增诊疗项目？')).replyText!,/电脑.*诊疗项目/);
+});

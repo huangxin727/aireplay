@@ -43,5 +43,8 @@ export function classifyResolutionFeedback(text: string): ResolutionFeedbackKind
     return 'explicit_confirmed';
   }
   if (ACK_THANKS_RE.test(cleaned)) return 'ack_thanks';
+  // 仅完整的理解反馈可静默，保留“学到了，还有个问题”等新诉求。
+  const acknowledgment = cleaned.replace(/\[握手\]|\[抱拳\]|🤝|[，,。！!\s]/gu, '');
+  if (/^(?:好的?)?(?:这样也行)?学到了?$/.test(acknowledgment)) return 'ack_thanks';
   return 'neutral';
 }

@@ -99,10 +99,17 @@ function status(text: string) {
   return { facts, conflict };
 }
 
+// R05 只说明项目和药品标记不同，不据此认定药品已发或可退。
+export function separateRefundRows(detail: string) {
+  const projectReturned = /项目(?:行)?[：: ]*(?:标记|显示)?已退费/.test(detail);
+  const otherMedicine = /药品?行[：: ]*(?:未见|无|没有|未标|未退)|药品?还?没退|剩下的药/.test(detail);
+  return projectReturned && otherMedicine && !/筛选|不同单|另一单|药品?行[：: ]*已退费/.test(detail);
+}
+
 // 明细行的退费状态不能当作整张收费单的状态。
 export function mixedRefund(detail: string) {
   return (
-    /部分退费|部分已退|退了部分/.test(detail) ||
+    /部分退费|部分已退|退了部分/.test(detail) || separateRefundRows(detail) ||
     (/已退费|退费了|退费成功/.test(detail) && /未退费|没退|退不|不能退|无法退/.test(detail))
   );
 }

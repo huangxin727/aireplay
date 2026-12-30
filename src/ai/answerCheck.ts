@@ -39,9 +39,11 @@ export function customerGoalConflict(current: string, recent: readonly string[],
   if (goal.includes('货位') && /药品名称|药品名|药名/.test(answer) &&
       /(?:货位|存放位置).{0,18}(?:填|写|加|放|录).{0,8}(?:药品名|药名)|(?:药品名|药名).{0,10}(?:填|写|加|放|录).{0,8}货位/.test(answer))
     return '不能建议把货位写入药品名称，货位管理入口需核实';
-  if (current.includes('未对码') && !/医保|标识码|前七位|前7位/.test(current) &&
-      /医保对码|医保编码|前7位|前七位|标识码/.test(answer))
-    return '仅凭未对码不能判断是医保编码还是药品标识码，不能要求修改档案';
+  if (current.includes('未对码') && !/标识码|前七位|前7位/.test(current)) {
+    if (/前7位|前七位|标识码/.test(answer)) return '未对码不是修改追溯码前缀的依据';
+    if (!/医保|追溯码采集|采集追溯码|采码弹窗/.test(current) && /医保对码|医保编码/.test(answer))
+      return '未定位未对码所在页面，不能直接指导修改医保编码';
+  }
   if (/【药房】(?:菜单)?(?:[，,、→\s-]|进入|左侧|点击|打开|选择|找到|的)*【库存信息】/.test(answer))
     return '库存信息属于库存模块，不要从药房进入库存信息';
   if (goal.includes('标识码') && /序列号|系列号/.test(goal) &&
