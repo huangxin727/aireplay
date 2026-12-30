@@ -1,6 +1,7 @@
 import { serviceRules } from '../domain/confirmedRules.js';
 import { mentions } from '../domain/supportPolicy.js';
 import type { Advice, Turn } from './confirmedGuidance.js';
+import { registrationComparison } from './visionChecklists.js';
 
 const { R35,R44,R45,R46,R47,R48,R49,R50,R51,R52 } = serviceRules;
 const has = mentions;
@@ -53,6 +54,14 @@ export function deviceFault({text:t,image:v,state}:Turn):Advice | undefined {
 
 export function scopedOperation({text:t,previous='',image:v,state}:Turn):Advice | undefined {
   const follow = state?.workflowId;
+  // 只补充了画面来源或操作进度，还没有给出需要修改的项目。
+  if (!v && (state?.page === '打印设置' || state?.lastReply?.includes('打印设置')) &&
+      ['设置打印了','打印设置了','已经设置打印了','打印设置好了'].includes(t) &&
+      !state?.askedSlots?.includes('displayTarget') && !has(previous,['后记','签名','纸张','打印不全']))
+    return {id:'R01',slot:'displayTarget',text:'设置后打印出来，具体是哪一项没显示，还是排版不对？'};
+  if (!v && state?.visualTrail?.length && !previous.trim() && !state.askedSlots?.includes('actionGoal') &&
+      /^(?:这|那)(?:个|张)?是[a-z0-9]{2,16}(?:系统)?的收费(?:页面|界面|单)?[。.]?$/i.test(t))
+    return {id:'R01',slot:'actionGoal',text:'明白，这张图是收费页面。您想在云诊里完成什么操作？'};
   if (!v && has(t,['桌面','快捷方式']) && has(t,['网址','网页','码上放心','网站']) &&
       !has(t,['手机','平板','绑定','接入','上传','安装','报错','打不开','登录不了','远程','密码','验证码','链接失效','删除','取消','收藏夹','edge','火狐','微信'])) {
     return {id:'R01',text:state?.lastReply===webShortcut ?
@@ -120,8 +129,7 @@ export function scopedOperation({text:t,previous='',image:v,state}:Turn):Advice 
     return {id:'R01',slot:'accessGoal',text:'您说的接入，是想让客服进群处理耗材问题，还是要连接设备？'};
   if (has(t,['群主','进群','拉群']) && has(t+previous,['账号','接入','耗材']) && !has(t,['管理权限','变更','修改']))
     return {id:'R01',reason:'群内接入或账号身份需要人工协调',notice:'我帮您转人工核对群内的接入情况。请不要在群里发账号密码。'};
-  if (v && (v.module==='挂号预约' || has(v.pageTitle??'',['挂号预约','挂号列表'])) && has(t,['以前是','之前是','原来是']) &&
-      !state?.askedSlots?.includes('registrationGoal') && t.length<=12)
+  if (v && registrationComparison(t,v) && !state?.askedSlots?.includes('registrationGoal'))
     return {id:'R01',slot:'registrationGoal',text:'图里是挂号预约页面。您想改这次挂号的医生，还是以后默认显示的人员？不用发姓名。'};
   if (has(t,['结算','收款']) && has(t,['换成','改成','更换','改为']) && !has(t,['支付方式','付款方式','结算方式']))
     return {id:'R01',reason:'结算对象变更需授权核实',notice:'以后结算的变更需要核实具体对象和权限，我帮您转人工核对，请不要在群里发账号。'};

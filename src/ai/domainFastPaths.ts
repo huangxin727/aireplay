@@ -1,4 +1,4 @@
-import { paymentBoundary } from './turnBoundary.js';
+import { openingQuestion, paymentBoundary } from './turnBoundary.js';
 import type { AppConfig } from '../config/env.js';
 import { confirmedGuidance } from './confirmedGuidance.js';
 import { deliveryRules, registrationTicket } from '../domain/confirmedRules.js';
@@ -965,6 +965,14 @@ export async function runPreVisionDomainFastPaths(
     return { decision: handoff(integrityRisk.reason, [], undefined, { replyText: integrityRisk.notice }) };
   }
   if (!hasImages && !expectedImages && currentMatchedIncidents.length === 0) {
+    if (!pendingList.length && !ctx.getActiveCollectFlowPresent() && !subCall && !revision && !reminder &&
+        !previous && !lastStaff && !prevDiagnosis && !resumed && !ctx.history.length) {
+      const question = openingQuestion(ctx.inputUserText);
+      if (question) {
+        recordClarifySlot('openingGoal');
+        return {decision:{action:'reply', source:'clarify', askedSlot:'openingGoal', replyText:question, hits:[]}};
+      }
+    }
     // R01 打印结果上的姓名并不能确定单据类型，更不能推断已收费。
     const printName = (text:string) => text.includes('打印') && (text.includes('名字') || text.includes('姓名')) &&
       (text.includes('改') || text.includes('更正'));

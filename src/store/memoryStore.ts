@@ -79,6 +79,7 @@ const SAFE_ASKED_SLOTS = new Set<string>([
   'page',
   'docType',
   'actionGoal',
+  'openingGoal', 'supplyGoal', 'purchaseGoal', 'registrationGoal', 'accessGoal',
   'operationImpact',
   'deliveryRows',
   'unidentifiedStock',

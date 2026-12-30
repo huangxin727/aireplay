@@ -9,7 +9,7 @@ import { confirmedOperations, insuranceReturn, matching } from './confirmedOpera
 
 type Rule = keyof typeof serviceRules;
 type Clarification = 'traceDeletePage' | 'actionGoal' | 'labLocation' | 'billRows' | 'templateKind' |
-  'supplyGoal' | 'purchaseGoal' | 'registrationGoal' | 'accessGoal';
+  'supplyGoal' | 'purchaseGoal' | 'registrationGoal' | 'accessGoal' | 'displayTarget';
 export type Advice = { id: Rule | 'R01'; text: string; slot?: Clarification } | { id: Rule | 'R01'; reason: string; notice: string };
 const answer = (id: Rule, text: string): Advice => ({ id, text });
 const matches = (text: string, ...terms: string[]) => mentions(text, terms);
@@ -229,7 +229,24 @@ function retail(t: string, previous: string, state?: SessionDiagnosisState, imag
     return answer('R24', serviceRules.R24.upload);
 }
 
-function stock(t: string, state?: SessionDiagnosisState, image?: VisionAnalysis) {
+// R27 要同时有账面余量和实物已空两条事实。不能把“没有权限/没有记录”当成实物为零。
+function emptyPhysicalStock({text, previous = '', state, image}: Turn) {
+  const context = [previous, text, image?.state, image?.formAnomaly].join(' ');
+  if (state?.billing || state?.trace || image?.bill || (image && image.page !== '库存信息') ||
+      matches(context, '追溯','发药','销售','已售','收费','出库','入库','过期','报损','录错','盘点过','已盘点',
+        '批次','丢失','被盗','锁定','可售','禁售','多录','退货','领用','不确定','好像','可能','如果','假如',
+        '不是','另一个','另一种','换了药')) return false;
+  const balance = /(?:显示|系统|账上|电脑|软件|上面)(?:上|里|还|显示|仍|是){0,4}(?:有库存(?!记录|权限|信息|明细)|库存还有|有余量)/;
+  const clauses = text.split(/[，,。!！、;；]/);
+  const empty = clauses.some(part =>
+    /(?:实物|实际|实货|店里|仓库|其实)(?:上|是|早|就|已经|已|都|一盒|一点){0,6}(?:没有|没了|为零|用完)(?:药|货|库存)?(?:的|了){0,3}$/.test(part));
+  if (!empty) return false;
+  // 不用上一轮的数量覆盖本轮对系统库存的更正。
+  return balance.test(text) || (!matches(text, '系统','账上','显示','电脑','软件') && balance.test(previous));
+}
+
+function stock(turn: Turn) {
+  const {text:t, state, image} = turn;
   const fields = [image?.pageTitle, image?.state, image?.formAnomaly, image?.focus, image?.summary].join(' ');
   const importing = matches(t, '药师帮') || (image?.page === '采购入库' && fields.includes('药师帮'));
   const supplierField = matches(t + fields, '生产日期', '批号', '有效期', '效期', '有效日期');
@@ -315,6 +332,8 @@ function stock(t: string, state?: SessionDiagnosisState, image?: VisionAnalysis)
   if (prior && matches(t, '报损', '再盘点', '两个都')) return answer('R27', serviceRules.R27.once);
   if (prior && state.lastReply === serviceRules.R27.expired) return;
   if (prior && matches(t, '填多少', '数量', '实盘数', '原来那个')) return answer('R27', serviceRules.R27.count);
+  if (emptyPhysicalStock(turn))
+    return answer('R27', '先不用删药品。' + serviceRules.R27.loss);
   const shortage = matches(
     t,
     '实货少',
@@ -340,6 +359,12 @@ function expiryWarning(t: string, state?: SessionDiagnosisState): Advice | undef
     return answer('R32', R32.period);
 }
 
+// R34 采集页行内校验有时会被看图模型放进 errorText。只接受完整的已知提示，不能吞掉其他错误。
+function scanQuantityNotice(value: string) {
+  const line = value.normalize('NFKC').replace(/[\s,。:！!]/g, '');
+  return /^(?:当前商品)?应采数量和已采数量不相等(?:请核对)?(?:应采[\d.支盒袋瓶个套件毫升ml]+已采[\d.支盒袋瓶个套件毫升ml]+)?$/i.test(line);
+}
+
 // R34 设备端未知时只给条件指引，不把再次描述卡点当成已重启。
 function consumableScan(t: string, state?: SessionDiagnosisState, image?: VisionAnalysis): Advice | undefined {
   const { R34 } = serviceRules;
@@ -347,7 +372,13 @@ function consumableScan(t: string, state?: SessionDiagnosisState, image?: Vision
   const item = matches(t, '注射器', '输液器') && matches(t, '追溯码', '采码') ||
     (image?.pageTitle?.includes('追溯码采集') && matches(image.state??'', '注射器', '输液器'));
   if (!item && !follow) return;
-  if (matches(t, '支付成功', '收费成功', '重复收费', '已收费', '退款', '入库', '退药', '退费', '上传', '医保', '解绑', '删除', '改价')) return;
+  const facts = [t, image?.state, image?.formAnomaly, image?.summary].join(' ');
+  if (image?.bill || matches(facts, '支付成功','收费成功','重复收费','已收费','扣款','退款','入库','退药','退费',
+      '上传','医保','未对码','解绑','删除','改价','权限不足')) return;
+  if (image) {
+    const capture = image.pageTitle ? image.pageTitle.includes('追溯码采集') : image.module === '医保与追溯码';
+    if (!capture || image.hasErrorPopup || image.popupErrorText || image.terminal === '电脑') return;
+  }
   const blocked = matches(t, '没反应', '无响应', '点不动', '点不了', '不行', '卡住', '没用', '没解决', '还是一样');
   const mobile = matches(t, '手机', 'app') || image?.terminal === '手机';
   const checkRestart = '手机 App 重启后还是点不动吗？';
@@ -359,7 +390,9 @@ function consumableScan(t: string, state?: SessionDiagnosisState, image?: Vision
     return { id: 'R34', reason: '手机端耗材采码重启后仍无响应', notice: R34.transfer };
   if (blocked && (mobile || (follow && t.includes('确定') && image?.terminal !== '电脑' && !t.includes('电脑')))) {
     if (follow && state.lastReply?.includes('重启')) return answer('R34', checkRestart);
-    return answer('R34', (item ? R34.scan : '') + (mobile ? '' : '如果是') + R34.restart);
+    const discrepancy = image && [image.errorText, image.formAnomaly, image.state].some(s => s && scanQuantityNotice(s));
+    return answer('R34', (discrepancy ? '图里应采和已采数量不一致，请先核对包装上的追溯码。' :
+      item && !follow ? R34.scan : '') + (mobile ? '' : '如果是') + R34.restart);
   }
   if (item && !blocked) return answer('R34', R34.scan);
 }
@@ -455,13 +488,12 @@ export function confirmedGuidance({ text, previous = '', state, image }: Turn): 
   const insurance = insuranceReturn(turn) ?? confirmedEscalation(turn);
   if (insurance) return insurance;
   if (matches(t, '权限不足', '扣款', '不到账', '投诉', '退款', '转人工', '密码', '验证码', '帮我操作')) return;
-  // “点确定没响应”可能被视觉归为系统异常。只沿用当前耗材采码流程，不能跳过弹窗报错。
-  const scanStatus = image?.errorText?.trim();
-  if (turn.state?.workflowId === 'R34' && image?.pageTitle?.includes('追溯码采集') &&
-      (!scanStatus || ['未录入','未采集','追溯码未录入'].includes(scanStatus)) &&
-      !image.popupErrorText && !image.hasErrorPopup && t.includes('确定') && matches(t,'没反应','无响应','点不了'))
-    return consumableScan(t,turn.state,image);
   if (image?.issueType === 'system_bug') return;
+  const scanStatus = image?.errorText?.trim();
+  if (scanStatus && image?.pageTitle?.includes('追溯码采集') && image.terminal === '手机' &&
+      (['未录入','未采集','追溯码未录入'].includes(scanStatus) || scanQuantityNotice(scanStatus)) &&
+      t.includes('确定') && matches(t,'没反应','无响应','点不了','点不动'))
+    return consumableScan(t,turn.state,image);
   const remove = deletion(t, previous, state, image);
   if (remove) return remove;
   const fault = deviceFault(turn);
@@ -493,6 +525,6 @@ export function confirmedGuidance({ text, previous = '', state, image }: Turn): 
   if (separatePrescriptions(t)) {
     return answer('R21', serviceRules.R21.start + (printTogether ? serviceRules.R21.print : ''));
   }
-  return retail(t, previous, state, image) ?? stock(t, state, image) ??
+  return retail(t, previous, state, image) ?? stock(turn) ??
     episodeGuidance(turn);
 }

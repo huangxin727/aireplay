@@ -32,6 +32,29 @@ test('R21 至 R27 条件性规则可通过工具查阅，不能把规则当本�
   }
 });
 
+test('R01 医保网络咨询不能要求发密钥，允许提醒保护凭据',()=>{
+  for (const text of ['把医保对接文档和密钥信息发给我们','请提供医保秘钥','把密钥发到群里'])
+    assert.match(checkAnswer(text,[],[],'怎么接医保专线')??'',/敏感信息/);
+  for (const text of ['请不要发送医保密钥。','密钥不用发给我。','请在本机填写密钥。'])
+    assert.doesNotMatch(checkAnswer(text,[],[])??'',/敏感信息/);
+});
+
+test('R01 查证选工具时带目录，最终选择只保留规则、当前问题和实查结果',async()=>{
+  const messages=[{role:'system' as const,content:'不得猜测'},{role:'user' as const,content:'库存差异'}];
+  const bodies:string[]=[];
+  await runToolCallingLoop({model:'test',messages,toolCatalog:'R27 盘点目录',maxSteps:2,
+    tools:[{name:'read_reference',description:'读',parameters:{},execute:()=> '实际清点数量'}],
+    finalize:{instruction:'选择依据'},client:{chat:{completions:{async create(body){
+      bodies.push(JSON.stringify(body.messages));
+      return {choices:[{message:bodies.length===1 ?
+        {tool_calls:[call('read_reference',{id:'R27'})]}:{content:'{"ids":["R27"]}'}}]} as never;
+    }}}}});
+  assert.equal(messages[0].content,'不得猜测');
+  assert.match(bodies[0],/盘点目录/);
+  assert.doesNotMatch(bodies[1],/盘点目录/);
+  assert.match(bodies[1],/不得猜测.*库存差异.*read_reference.*实际清点数量.*选择依据/);
+});
+
 test('R01 工具能依据首次空结果换词检索，最终只引用本轮实际查到的条目', async()=>{
   const hits = await ask(invoke(
     {tool_calls:[call('search_knowledge',{query:'xyzABC'})]},

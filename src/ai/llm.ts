@@ -343,6 +343,7 @@ export function buildRagSystemPrompt(
     CLINIC_SYSTEM_MENU_MAP,
     GOLDEN_STYLE_EXAMPLES,
     '以客户本轮的操作目标为准，区分补充、纠正和独立新问题。独立新问题不要附带上轮的菜单、视频或步骤。客户未说明要修改数据时不提供写操作。客户说没有耗材、没有记录或看不到字段，不能由此断定分类错误或引导重新建档。图片中的姓名不复述。金额差异未核实订单和扣款前禁止指示改实收、补交或再次付款。',
+    '只咨询医保专线时区分网络配置和软件对接。已经告知联系安装人员后，追问怎么接时优先根据资料说明双网连通的核验方法。不得索取密钥、密码、验证码或让客户在群里发送这些信息。',
   ];
 
   if (knowledgeContext) {
@@ -474,7 +475,7 @@ export interface MultiQuestionPolishInput {
 }
 
 export interface ReplyGenerator {
-  callEvidenceTools?(input: Pick<ToolCallingLoopInput, 'messages' | 'tools'>): Promise<ToolCallingLoopResult | undefined>;
+  callEvidenceTools?(input: EvidenceToolInput): Promise<ToolCallingLoopResult | undefined>;
   verifyReply?(input: ReviewInput): Promise<ReviewResult>;
   generateReply(input: ReplyGeneratorInput): Promise<string>;
   /** 可选：单次结构化生成答复并附带原文引证，减少一次串行复核调用 */
@@ -761,7 +762,7 @@ export class AiReplyGenerator implements ReplyGenerator {
     return reviewResponse(result.choices[0]?.message?.content??'',input.sources);
   }
 
-  async callEvidenceTools(input: Pick<ToolCallingLoopInput, 'messages' | 'tools'>) {
+  async callEvidenceTools(input: EvidenceToolInput) {
     if (!this.openai) return;
     const model = this.routerModelName;
     const feedback = input.tools.length === 1 && input.tools[0].name === 'inspect_progress';
@@ -1132,11 +1133,15 @@ export interface ToolCallingLoopClient {
   };
 }
 
+type EvidenceToolInput = Pick<ToolCallingLoopInput, 'messages' | 'tools' | 'toolCatalog'>;
+
 export interface ToolCallingLoopInput {
   client: ToolCallingLoopClient;
   model: string;
   messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[];
   tools: readonly ToolCallingToolSpec[];
+  /** 目录仅用于选工具。最后一轮仍保留规则、客户问题、原始工具调用和实际取回的正文。 */
+  toolCatalog?: string;
   /** 最大调用步数（默认 3，上限 5） */
   maxSteps?: number;
   maxCalls?: number;
@@ -1229,9 +1234,14 @@ export async function runToolCallingLoop(
       toolCalls.some(c=>c.toolName==='read_reference' && !c.error && c.result?.includes('"text":'));
     const finalize = input.finalize && step>1 && (ready || step===maxSteps || toolCalls.length>=maxCalls ||
       toolCalls.some(call=>call.toolName===input.finalize?.after && !call.error));
+    const messages = [...conversation];
+    if (finalize) messages.push({role:'user',content:input.finalize!.instruction});
+    else if (input.toolCatalog && messages[0]?.role === 'system' && typeof messages[0].content === 'string') {
+      messages[0] = {...messages[0], content: messages[0].content + '\n' + input.toolCatalog};
+    }
     const body: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
       model: input.model,
-      messages: finalize ? [...conversation,{role:'user',content:input.finalize!.instruction}] : [...conversation],
+      messages,
       ...(!finalize && openAiTools.length ? { tools: openAiTools, tool_choice: 'auto' } : {}),
       ...(input.temperature !== undefined ? { temperature: input.temperature } : { temperature: 0.2 }),
       ...(input.maxTokens !== undefined ? { max_tokens: input.maxTokens } : { max_tokens: 550 }),

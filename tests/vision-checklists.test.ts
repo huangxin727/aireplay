@@ -302,6 +302,44 @@ test('R28 自验证率两项均明确时不重复看图，缺字段、报错或�
   }
 });
 
+test('R01 指认旧挂号页时只定位，隐藏医生名，具体操作和异常保留精读',async()=>{
+  let calls=0;
+  const analyzer=new OpenAiVisionAnalyzer(makeVisionConfig(),async()=>{
+    calls++;
+    return JSON.stringify({module:'挂号预约',pageTitle:'挂号列表',state:'已选医生：测试医生，候诊',issueType:'user_operation'});
+  });
+  const v=await analyzer.analyze({images:[DUMMY_IMG],userText:'以前是这个'});
+  assert.equal(calls,1);
+  assert.doesNotMatch(v.state!,/测试医生/);
+  assert.match(v.state!,/已选医生.*候诊/);
+  assert.equal(shouldRunStage2Vision(v,undefined,'以前是这个，怎么换人'),true);
+  assert.equal(shouldRunStage2Vision({...v,errorText:'失败'},undefined,'以前是这个'),true);
+});
+
+test('R01 只有真实药品行编码未匹配时省略采购单复读，空表提示和其他异常仍要精读',()=>{
+  const v: VisionAnalysis={module:'库存管理',page:'采购入库',state:'药品行编码未匹配',
+    issueType:'user_operation',summary:'药品未匹配',errorText:'',reason:''};
+  assert.equal(shouldRunStage2Vision(v),false);
+  assert.equal(shouldRunStage2Vision(v,undefined,'这笔已经入过库了'),true);
+  for(const extra of [{state:'未匹配'},{summary:'暂无数据'},{errorText:'更换药品'},{formAnomaly:'批号必填'},
+       {state:'药品行编码未匹配，未提交'},{conflict:true},{focus:'数量'}])
+    assert.equal(shouldRunStage2Vision({...v,...extra}),true);
+});
+
+test('R01 R41 明确的打印设置页和未对码提示单次识别，异常保留复核',async()=>{
+  const stages:number[]=[];
+  const page:VisionAnalysis={module:'收费与药房',page:'打印设置',issueType:'unknown',summary:'',reason:'',errorText:''};
+  const analyzer=new OpenAiVisionAnalyzer(makeVisionConfig(),async({stage})=>{
+    stages.push(stage);
+    return JSON.stringify(page);
+  });
+  await analyzer.analyze({images:[DUMMY_IMG]});
+  assert.deepEqual(stages,[1]);
+  assert.equal(predictVisionModule('今天新录的药怎么显示未对码？'),'医保与追溯码');
+  for (const extra of [{conflict:true},{errorText:'加载失败'},{formAnomaly:'缺少打印机'},{disabledOrMissingControls:['保存']}])
+    assert.equal(shouldRunStage2Vision({...page,...extra}),true);
+});
+
 test('R34 同任务的采码流程提示只用于选择精读清单，不填充截图状态',async()=>{
   let calls=0;
   const analyzer=new OpenAiVisionAnalyzer(makeVisionConfig(),async()=>{

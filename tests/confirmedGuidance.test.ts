@@ -8,6 +8,7 @@ import { confirmedGuidance, renewalRequest } from '../src/ai/confirmedGuidance.j
 import { ReplyOrchestrator } from '../src/ai/orchestrator.js';
 import { stockScreenGuide } from '../src/ai/stockScreenGuide.js';
 import type { VisionAnalysis } from '../src/ai/vision.js';
+import { openingQuestion } from '../src/ai/turnBoundary.js';
 import { loadConfig } from '../src/config/env.js';
 import { KnowledgeBaseRetriever } from '../src/kb/retriever.js';
 import { InMemorySessionStore } from '../src/store/memoryStore.js';
@@ -21,7 +22,7 @@ const screen = (fields: Partial<VisionAnalysis>): VisionAnalysis => ({
   ...fields,
 });
 
-function conversation(previous?: [string, string]) {
+function conversation(previous?: [string, string], observeVision?: (text?:string) => void) {
   const config = loadConfig();
   Object.assign(config.kb, { enabled: true, dir: '' });
   config.vision.enabled = true;
@@ -37,7 +38,8 @@ function conversation(previous?: [string, string]) {
       },
     },
     visionAnalyzer: {
-      async analyze() {
+      async analyze(input) {
+        observeVision?.(input.userText);
         assert.ok(snapshot);
         return snapshot;
       },
@@ -64,6 +66,80 @@ function conversation(previous?: [string, string]) {
     return d;
   };
 }
+
+test('R01 首句只给称呼或问进度时不猜订单，挂号补图接续，结算变更才交人工', async () => {
+  for (const text of ['张小明吧','陈伟','[姓名]吧','完事了？','处理好了吗']) {
+    const ask=conversation();
+    const d=await ask(text);
+    assert.equal(d.source,'clarify',text);
+    assert.doesNotMatch(d.replyText!,/订单|单号|截图|张小明|陈伟|已处理|转人工/);
+    assert.match((await ask('库存资料里没有货位这一栏')).replyText!,/库存信息/);
+  }
+  let visualText:string|undefined;
+  const ask=conversation(undefined,text=>{visualText=text});
+  await ask('张小明吧');
+  const d=await ask('以前是这个',screen({module:'挂号预约',pageTitle:'挂号预约列表',state:'已选医生'}));
+  assert.equal(visualText,'以前是这个');
+  assert.match(d.replyText!,/挂号/);
+  assert.equal((await ask('这个不退了，以后结算的话改成这个')).action,'handoff');
+  for (const t of ['退费吧','转人工吧','重复扣款','付款吧','处理好了','挂号','打印吧','投诉'])
+    assert.equal(openingQuestion(t),undefined,t);
+});
+
+test('R27 实物已空系统还有库存，接续盘点，不追问页面或删除记录', async () => {
+  const ask = conversation(['然后有一些药，我怎么可以删了它','您是在问诊还是库存里？']);
+  const d = await ask('上面显示有库存,不能删除\n其实是早已经没有的了');
+  assert.match(d.replyText!,/库存.*盘点.*实际/);
+  assert.doesNotMatch(d.replyText!,/哪个|截图|填0|清零|删除档案/);
+  assert.match((await ask('填多少')).replyText!,/实际.*差额/);
+  const previous='系统还有库存，删不了';
+  assert.equal(confirmedGuidance({text:'实物没了',previous})?.id,'R27');
+  assert.equal(confirmedGuidance({text:'实物没有了，系统里还显示有库存，删不掉'})?.id,'R27');
+  for (const text of ['其实是没有权限','实物没有少','其实没有记录','实际没有库存吗','这批已报损，实物没了',
+    '实际没有库存，系统也没了','采购入库录错了，实物没了','还没发药，实物没有了','过期了，实物没有了','可能实物没了'])
+    assert.notEqual(confirmedGuidance({text,previous})?.id,'R27',text);
+  assert.notEqual(confirmedGuidance({text:'实物没有了',previous:'销售单出库失败，系统还有库存'})?.id,'R27');
+});
+
+test('R01 R29 开场介绍同事不臆测患者业务，补充工作范围后只问进出方向',async()=>{
+  const ask=conversation();
+  const intro=await ask('我们有个同事，有的不懂，他想问问');
+  assert.equal(intro.askedSlot,'openingGoal');
+  assert.match((await ask('药，主要是她负责进出的')).replyText!,/入库存.*出库/);
+  assert.match((await ask('他想手机拍照入库')).replyText!,/库存.*拍单入库/);
+});
+
+test('R34 行内应采差异不再触发额外生成，区分真实报错、扣款与重启失败', async () => {
+  const v=screen({terminal:'手机',module:'医保与追溯码',pageTitle:'追溯码采集',
+    errorText:'当前商品应采数量和已采数量不相等请核对 应采：3支0ml 已采：0支0ml',state:'未录入'});
+  const ask=conversation();
+  await ask('注射器和输液器也要追溯码吗，录不进去就结不了账');
+  const text='点击确定不行，直接点了没反应\n点了没反应';
+  const d=await ask(text,v);
+  assert.equal(d.source,'kb_faq_direct');
+  assert.match(d.replyText!,/应采.*已采.*重启.*别重复收费/);
+  assert.doesNotMatch(d.replyText!,/强制|关闭|必须|取消/);
+  assert.equal((await ask('重启了还是不行')).action,'handoff');
+  for (const image of [{...v,errorText:v.errorText+'，上传失败'},{...v,popupErrorText:'支付失败'},
+      {...v,hasErrorPopup:true},{...v,state:'已收费'},{...v,terminal:'电脑' as const},{...v,conflict:true},
+      {...v,issueType:'system_bug' as const},{...v,pageTitle:'其他页面',errorText:''}])
+    assert.notEqual(confirmedGuidance({text,image,state:{updatedAt:1,workflowId:'R34'}})?.id,'R34');
+});
+
+test('R01 只说明设置了打印或说明收费截图来源，不补充无关操作和配图',async()=>{
+  const ask=conversation();
+  await ask('',screen({page:'打印设置',module:'收费与药房'}));
+  const d=await ask('设置打印了');
+  assert.match(d.replyText!,/哪一项/);
+  assert.doesNotMatch(d.replyText!,/签名|保存|审核/);
+  assert.equal((await ask('保存了，打印完没有后记')).action,'handoff');
+  const bill=conversation();
+  await bill('',screen({page:'问诊',pageTitle:'门诊详情',module:'问诊',issueType:'need_more_info'}));
+  const follow=await bill('这个是ABC 的收费');
+  assert.match(follow.replyText!,/什么操作/);
+  assert.equal(follow.replyImages?.length??0,0);
+  assert.equal((await bill('把之前的结算数据导入过来')).action,'handoff');
+});
 
 test('R21 软件操作分方开具，追问才展开打印设置，临床用药仍拦截', async () => {
   const ask = conversation();

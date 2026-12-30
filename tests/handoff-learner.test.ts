@@ -376,8 +376,15 @@ test('RpaRuntimeController 自动捕获转人工客服回复，支持审核入�
   await runtime.reloadKnowledgeBase();
 
   const app = Fastify();
+  const runtimes = [runtime];
   t.after(async () => {
     await app.close();
+    // 取消延迟落盘定时器，避免清理临时目录时重新创建 state/metrics-daily.json。
+    for (const instance of runtimes) {
+      instance.flushMetricsNow();
+      await instance.flushResolutionStats();
+      instance.closeArchive();
+    }
     await fs.rm(dir, { recursive: true, force: true });
   });
   app.register(qualityRoutes, { runtime });
@@ -512,6 +519,7 @@ test('RpaRuntimeController 自动捕获转人工客服回复，支持审核入�
 
   // 9. 重启新 RpaRuntimeController 实例，状态完整恢复
   const runtime2 = new RpaRuntimeController(cfg, new InMemorySessionStore());
+  runtimes.push(runtime2);
   assert.equal(runtime2.getSnapshot().handoffLearningPendingCount, 1);
   assert.equal(runtime2.listHandoffLearnings('approved').length, 1);
   assert.equal(runtime2.listHandoffLearnings('dismissed').length, 1);

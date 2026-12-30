@@ -903,7 +903,9 @@ export function commitExchangeToStore(params: {
   const { store, sessionId, assistantText, screenshotUrls, hadImage, vision, meta } = params;
   const now = Date.now();
   const mention = groupMessage(params.userText);
-  const userText = mention.ping && !hadImage ? groupReminder : mention.text;
+  // 无业务目标的开场不写入排障事实，避免把姓名又拼到下一轮截图请求里。原会话由七鱼独立保存。
+  const userText = meta?.askedSlot === 'openingGoal' && !hadImage ? '' :
+    mention.ping && !hadImage ? groupReminder : mention.text;
   if (meta?.clarification && assistantText === waitingReply && isWaitingPing(userText)) return;
   const messages = store.getHistory(sessionId);
   const before = store.getDiagnosisState?.(sessionId);

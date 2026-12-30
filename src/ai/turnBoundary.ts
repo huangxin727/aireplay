@@ -1,5 +1,23 @@
 import { mentions } from '../domain/supportPolicy.js';
+import { detectDomains } from './multiQuestion.js';
 import type { VisionAnalysis } from './vision.js';
+
+// R01 只用于无上下文的开场。短句不足以确定客户身份、订单或操作目标。
+export function openingQuestion(text: string): string | undefined {
+  const t = text.normalize('NFKC').trim().replace(/[?。!]+$/, '');
+  if (/^(?:现在|已经)?(?:完事|办完|弄完|处理完|处理好|办好|搞定|解决)(?:了没|了吗|了么|没|没有|了)$/.test(t) &&
+      /[?？没吗么]/.test(text))
+    return '您想问哪件事的进度？简单说一下要办的事就可以。';
+  if (detectDomains(t).length || mentions(t, paymentWords) ||
+      mentions(t, ['人工','客服','投诉','退款','退钱','转账','远程','删除','报错','失败'])) return;
+  if (t.length <= 40 && /[他她]想问问$/.test(t) && mentions(t,['不懂','不熟悉','不太会']))
+    return '可以的，想问的是哪一项操作？';
+  const fragment = t.replace(/吧$/, '');
+  if (['[姓名]', '[已遮盖]', '[已脱敏]'].includes(fragment) ||
+      (/^\p{Script=Han}{2,3}$/u.test(fragment) &&
+        '王李张刘陈杨黄赵吴周徐孙马朱胡郭何林罗高郑梁谢宋唐许韩冯邓曹彭曾肖田董潘袁蔡蒋余于杜叶程魏苏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤'.includes(fragment[0])))
+    return '您想在系统里做什么操作？说一下要办的事就行，不用发个人信息。';
+}
 
 // 已知业务边界只决定该停下、换题还是问一个定位问题，不从数字猜单据状态。
 const paymentWords = ['支付','付款','扣款','扣钱','实扣','付了','扣了','收了两次','多扣','多付'];

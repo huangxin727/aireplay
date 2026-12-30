@@ -7,6 +7,7 @@ import {
   buildLegacyVisionSystemPrompt,
   buildVisionSystemPrompt,
   predictVisionModule,
+  registrationComparison,
   type ComplexVisionModule,
 } from './visionChecklists.js';
 
@@ -199,7 +200,7 @@ export const LEGACY_VISION_SYSTEM_PROMPT = buildLegacyVisionSystemPrompt(VISION_
 /** Stage 1 轻定位 Prompt（不含跨模块特例，聚焦快速识别 module/pageTitle/terminal/hasErrorPopup/issueType） */
 export function buildStage1Prompt(): string {
   return buildVisionSystemPrompt(VISION_JSON_SCHEMA_PROMPT) +
-    '\n若图中有明确的当前页、选中项、报错、可见操作和状态，一次读全。码上放心区分入库与出库自验证率，库存悬浮框区分禁售和锁定，打印设置保留当前勾选项。无关行请忽略。';
+    '\n若图中有明确的当前页、选中项、报错、可见操作和状态，一次读全。码上放心区分入库与出库自验证率，库存悬浮框区分禁售和锁定，打印设置保留当前勾选项。采购入库仅在真实药品明细行的编码显示未匹配时，state 写“药品行编码未匹配”，空表上方说明不算。有其他异常仍须分别记录。无关行请忽略。';
 }
 
 /** Stage 2 按模块精读 Prompt（附带 Stage 1 定位锚点与命中模块专属检查清单） */
@@ -258,6 +259,7 @@ function resolveComplexModuleFromStage1(stage1: VisionAnalysis): ComplexVisionMo
 export function shouldRunStage2Vision(
   stage1: VisionAnalysis,
   checklist?: VisualChecklist,
+  userText = '',
 ): boolean {
   const effectiveChecklist =
     checklist ??
@@ -268,10 +270,20 @@ export function shouldRunStage2Vision(
   if (!effectiveChecklist) return false;
   if (!COMPLEX_VISION_MODULES.has(effectiveChecklist.module)) return false;
   if (stage1.issueType === 'need_more_info') return false;
-  // 纯查询或空白草稿已定位才可省去二次精读，写操作和异常仍走原清单。
-  if (['user_operation','unknown'].includes(stage1.issueType) && !stage1.conflict && !stage1.hasErrorPopup &&
-      !stage1.errorText && !stage1.popupErrorText && !stage1.formAnomaly && !stage1.disabledOrMissingControls?.length &&
-      stage1.stepTransition !== 'unrelated' && stage1.state && stage1.pageTitle) {
+  // 设置页不需要精读收费单。画面有报错、冲突、异常字段或交易明细时仍保留复核。
+  const noAlert = ['user_operation','unknown'].includes(stage1.issueType) && !stage1.conflict && !stage1.hasErrorPopup &&
+      !stage1.errorText && !stage1.popupErrorText && !stage1.disabledOrMissingControls?.length &&
+      stage1.stepTransition !== 'unrelated';
+  const clearScreen = noAlert && !stage1.formAnomaly;
+  // 只给明确存在的药品行指路。其他字段、提交状态或异常必须继续精读。
+  if (noAlert && !userText.trim() && !stage1.bill && !stage1.stepTransition && !stage1.focus &&
+      stage1.issueType === 'user_operation' && stage1.module === '库存管理' && stage1.page === '采购入库' &&
+      stage1.state === '药品行编码未匹配' &&
+      (!stage1.formAnomaly || ['编码未匹配','药品编码未匹配','药品行编码未匹配'].includes(stage1.formAnomaly)) &&
+      !/暂无数据|为空|必填|报错|医保|提示语|提交|已入库/.test(stage1.summary)) return false;
+  if (clearScreen && stage1.page === '打印设置' && !stage1.bill && effectiveChecklist.module === '收费与药房') return false;
+  if (clearScreen && !stage1.bill && registrationComparison(userText,stage1)) return false;
+  if (clearScreen && stage1.state && stage1.pageTitle) {
     // 已经定位到空白草稿时，是否看得见左侧列表只影响指路用语，不需要再上传一次。
     if (stage1.issueType === 'user_operation' && stage1.bill?.payment === '草稿' &&
         stage1.bill.empty && !stage1.bill.rows.length &&
@@ -498,7 +510,7 @@ export class OpenAiVisionAnalyzer implements VisionAnalyzer {
         const matchedComplex = resolveComplexModuleFromStage1(result);
         const checklist = matchedComplex ? MODULE_VISUAL_CHECKLISTS[matchedComplex] : undefined;
         const remaining = baseTimeout - (Date.now() - started);
-        if (checklist && remaining > 0 && shouldRunStage2Vision(result, checklist)) {
+        if (checklist && remaining > 0 && shouldRunStage2Vision(result, checklist, input.userText)) {
           const stage2Content: OpenAI.Chat.Completions.ChatCompletionContentPart[] = [
             {
               type: 'text',
@@ -545,7 +557,7 @@ export function sanitizeVisionText(raw: string, max = 160): string {
       /https?:\/\/\S+|[\w.+-]+@[\w.-]+|(?<!\d)1[3-9]\d{9}(?!\d)|(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dxX](?!\d)|(?<!\d)[1-9]\d{5}\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}(?!\d)|(?<!\d)0\d{2,3}-\d{7,8}(?!\d)/gi,
       '[已遮盖]',
     )
-    .replace(/((?:患者|病人|就诊人|患者姓名|姓名)\s*[:：]\s*)[\u4e00-\u9fa5·]{2,6}/g, '$1[已遮盖]')
+    .replace(/((?:患者|病人|就诊人|患者姓名|姓名|医生姓名|已选医生)\s*[:：]\s*)[\u4e00-\u9fa5·]{2,6}/g, '$1[已遮盖]')
     .trim()
     .slice(0, max);
 }
