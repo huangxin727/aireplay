@@ -24,6 +24,7 @@ const paymentWords = ['支付','付款','扣款','扣钱','实扣','付了','扣
 const mismatchWords = ['对不上','不一样','不一致','金额不对','钱不对','价格不对','多扣','多付','重复扣','扣了两次','收了两次','多收了'];
 const amountQuery = '金额对不上，先别改实收或再次付款。请问是在诊所给患者收费，还是购买软件或设备时看到的？';
 const pendingQuery = '请先别重复付款。您看到的是付款前的金额，还是已经扣款的账单？';
+const pushedQuery = '先别重复收款。请核对患者手机上的支付结果或【收费看板】的流水，这笔是否已经扣款？不用发付款信息。';
 export function disputedPayment(text: string) {
   const t = text.normalize('NFKC').replace(/\s/g,'');
   if (!mentions(t, paymentWords)) return false;
@@ -37,6 +38,20 @@ export function paymentBoundary(text:string, lastReply?:string, image?:VisionAna
   const visible = image && !image.conflict && image.stepTransition!=='unrelated'
     ? [image.state,image.popupErrorText,image.errorText,image.formAnomaly].join(' ') : '';
   const current = [text,visible].join(' ');
+  // R06 已推单只能说明操作受阻，不能据此判断钱已到账。只接续刚才的核款问题。
+  const pushed = /已推单[，,、。\s]*不可操作|正在处理中的拉卡拉交易流水/.test(current);
+  const paidOnBill = image?.bill?.payment === '已收' || image?.bill?.payment === '部分收费';
+  const samePayment = lastReply === pushedQuery && !image?.conflict && image?.stepTransition !== 'unrelated' &&
+    !/另一|别的单|换单|其他患者|新问题/.test(text);
+  const pushedFollow = samePayment &&
+    (/扣款|已扣|扣了|付了|已付|付过|支付成功|不知道|不确定|查不到|没到账|处理中|取消不了|无法取消|^(?:是的?|有|没办法确认)[。！!]*$/.test(current.trim()) ||
+      paidOnBill);
+  if (pushed || pushedFollow) {
+    if (samePayment || paidOnBill || image?.conflict ||
+        /已经?扣|扣了|扣款成功|支付成功|付过|付了|已经?付|已经?支付|不确定|不知道|查不到|无法取消|取消不了|没到账|重复扣|多扣|异常/.test(current))
+      return {reason:'推单或渠道交易受阻，需核实原单及扣款流水',notice:'请先别再次收款，保留原单和支付记录，我请售后核对这笔交易。'};
+    return {question:pushedQuery};
+  }
   const follow = (lastReply === amountQuery || lastReply === pendingQuery) &&
     (mentions(text,[...paymentWords,'已扣','扣过','付过','已付','收费','软件','设备','患者','不知道','不确定','没付']) || (!text && !!image));
   if (!follow && !disputedPayment(text) && !disputedPayment(visible)) return;

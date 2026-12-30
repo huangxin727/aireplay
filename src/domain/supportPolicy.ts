@@ -87,6 +87,10 @@ export const partialSteps =
   '部分收费后不能直接整单议价。\n① 在【收费】选原单，点【全部收费】，只收剩余待收金额，已收的不要再收。\n② 收齐后办理原单退费退药。已发药且分开退时，先到【药房】退药，再回【收费】退费。未发药或已退药的只退费。\n③ ' +
   finishPrice;
 
+export const discountDebtSteps =
+  '原单已显示欠费，先不用议价。核对收款记录无误后，在【收费】选【欠费】里的原单，点【还款】，只收剩余欠款，已收部分不要再收。\n' +
+  '收齐后办理原单退费退药。已发药且分开退时先到【药房】退药，再回【收费】退费。未发药或已退药的只退费。\n' + finishPrice;
+
 
 export function repriceAction(
   {payment,medicine,simultaneous}:Pick<BillingProgress,'payment'|'medicine'|'simultaneous'>,
@@ -145,7 +149,8 @@ export const procedures = {
   R41: ['追溯码采集弹窗的未对码，不适用于未录入或上传失败', serviceRules.R41.both + serviceRules.R41.source],
   R42: ['问诊和零售收费中查看来货价、进价，不能代改权限', serviceRules.R42.hover],
   R43: ['打印机选购、平板兼容和多台电脑共用，不承诺型号', serviceRules.R43.tablet + serviceRules.R43.system + serviceRules.R43.share],
-  R06: ['优惠误改实收导致部分收费', '仅明确部分收费并希望改价且流水清楚时适用。应收实收差额不能证明仍待收。' + partialSteps],
+  R06: ['优惠误改实收导致部分收费或明确欠费', '只在希望改价且流水清楚时适用。应收实收差额不能证明仍待收。' + partialSteps + '\n' + discountDebtSteps],
+  'R07-split': ['拆零销售跨盒采码', '按每个实际药盒追溯码的可用量分别采集，合计等于本次实际销售量。不用其他药盒代扫。'],
   'R07-stage': ['销售漏扫想补采，区分待发和已出库', '只知已收费，先查本单是否发药。' + pharmacyCollection + '已收费且已发药出库才办理原单退费退药，再点【重新收费】，采集原药盒追溯码，完成收费发药出库。不用其他药盒代扫。'],
   R10: ['药房已退药但未退费，想恢复发药', '仅客户明确改变主意且未退费、未重新发药时适用。已退费、退费中或状态冲突时不要再次发药。' + resumeDispensing],
   R20: ['供应商发货单导入数量不对', '仅限发货单导入，先区分与实际数量还是进货数量不符。发货单数量由供应商维护，入库后在【库存】→【盘点】按实际数量调整，不重复入库。'],

@@ -6,8 +6,9 @@ import type { VisionAnalysis } from './vision.js';
 import { episodeGuidance } from './episodeGuidance.js';
 import { confirmedEscalation, deviceFault, scopedOperation } from './serviceScope.js';
 import { confirmedOperations, insuranceReturn, matching } from './confirmedOperations.js';
+import { stockOrderGuidance } from './stockOrderGuidance.js';
 
-type Rule = keyof typeof serviceRules;
+type Rule = keyof typeof serviceRules | 'R07';
 type Clarification = 'traceDeletePage' | 'actionGoal' | 'labLocation' | 'billRows' | 'templateKind' |
   'supplyGoal' | 'purchaseGoal' | 'registrationGoal' | 'accessGoal' | 'displayTarget';
 export type Advice = { id: Rule | 'R01'; text: string; slot?: Clarification } | { id: Rule | 'R01'; reason: string; notice: string };
@@ -467,8 +468,15 @@ function lookupGuide(t:string, previous:string, state?:SessionDiagnosisState, im
   const {R28,R29}=serviceRules;
   const screen=[image?.pageTitle,image?.state,image?.focus,image?.summary].join(' ');
   const metric=(s:string)=>matches(s,'自验证率','出入库验证率','出库验证率','入库验证率');
+  if (/扫?追溯码率|追溯码扫码率/.test(t) && /查|看|哪里|哪儿/.test(t))
+    return answer('R28','如果您指的是入库、出库自验证率，云诊里看不到，请到【码上放心】查看。您要查的是这个比例还是某笔单的采集记录？');
+  if (metric(t) && /同时发药/.test(t) && /出库|扣库存/.test(t) && !/没扣|没出库|未出库|库存不足/.test(t))
+    return answer('R28','选择【同时发药】后，完成收费且发药出库成功，才按实际数量扣库存。可到【药房】看原单发药状态，已发的不用再发。' + R28.where);
   const follow=state?.workflowId==='R28' && !state.fromStaff;
   const rateOnScreen=!!image && metric(screen) && (image.page==='码上放心' || screen.includes('码上放心') || follow || previous.includes('出入库率'));
+  if (image && metric(image.state ?? '') && /入库(?:自)?验证率/.test(t) && !/出库(?:自)?验证率/.test(t) &&
+      /以前|之前|历史|怎么验证|导入/.test(t))
+    return answer('R28','您要查的是入库自验证率。'+R28.detail+'先对照原入库单，不要按比例重复导入以前的单据。');
   // 自验证率续问的第一张图常停在上下游出入库单列表，“未验证”可能只是筛选条件。
   if (follow && !t && image && (image.page==='码上放心' || screen.includes('码上放心'))) {
     if (rateOnScreen || screen.includes('药品品种数据概况')) {
@@ -501,8 +509,11 @@ function lookupGuide(t:string, previous:string, state?:SessionDiagnosisState, im
   const mobile = matches(t,'手机','app') || image?.terminal==='手机' ||
     (!image && !matches(t,'电脑','平板','网页') && state?.terminal==='手机');
   if (mobile && !matches(t,'电脑','平板','网页','视频','教程','未匹配','不对','不会识别','已入库','拍过','已拍','拍不了','识别不了','入库不了','入库后') &&
-      (!image || image.terminal!=='电脑') && matches(t,'拍单入库','拍照入库'))
-    return answer('R29',R29.mobile);
+      (!image || image.terminal!=='电脑')) {
+    if (matches(t,'拍单入库','拍照入库')) return answer('R29',R29.mobile);
+    if (/入库/.test(t) && /一(?:个|张)单.{0,5}(?:全部|一起)|整单录入/.test(t) && !/退货|追溯|药师帮|码上放心|订单导入/.test(t))
+      return answer('R29',R29.mobile+'有纸质进货单可以先拍整张，逐行核对匹配的药品、批号和数量，确认这笔货没入过再提交。');
+  }
   if (!image && t.includes('负责') && t.includes('药') && matches(t,'进出','出入库') &&
       !state?.askedSlots?.includes('actionGoal') && !matches(t,'权限','账号','统计','查询','记录','设置'))
     return {id:'R29',text:R29.action,slot:'actionGoal'};
@@ -516,6 +527,8 @@ export function confirmedGuidance({ text, previous = '', state, image }: Turn): 
   if (insurance) return insurance;
   if (matches(t, '权限不足', '扣款', '不到账', '投诉', '退款', '转人工', '密码', '验证码', '帮我操作')) return;
   if (image?.issueType === 'system_bug') return;
+  const stockOrder = stockOrderGuidance(turn);
+  if (stockOrder) return stockOrder;
   const scanStatus = image?.errorText?.trim();
   if (scanStatus && image?.pageTitle?.includes('追溯码采集') && image.terminal === '手机' &&
       (['未录入','未采集','追溯码未录入'].includes(scanStatus) || scanQuantityNotice(scanStatus)) &&

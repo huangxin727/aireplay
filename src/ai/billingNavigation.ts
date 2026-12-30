@@ -40,7 +40,8 @@ function dispense(t: string, last: string, v: VisionAnalysis | undefined, previo
     return guide('发药退费判断', noRefundForStock, 'replenish', 'manual', 'split');
   if (stockFollow && /^(?:我|现在|已经|已)*(?:补好了|补完了|入库了|补足了|补足库存了)[。！!]*$/.test(t))
     return guide('发药原单核对', '回【药房】打开原单，勾选这款待发的药品，核对数量后发药。已发过的不要再选。', 'manual', 'split');
-  if ((stockFollow || blocked) && /明明有|(?<!没)有库存|库存里有|库存够|已经入库|已入库|入过库|(?:补好?|补完|入库|入过)了.*(?:还|仍)|库存已经补了/.test(t))
+  // R03 已有库存时先核对档案和可售量，勾选框置灰不代表需要再次入库。
+  if ((stockFollow || blocked) && /明明有|(?<!没)有库存|库存里有|(?:可售(?:库存|数量)?|库存)(?:已经|也|是|都|很)*(?:充足|足够|够用|够了|够的|够(?!不够))|已经入库|已入库|入过库|(?:补好?|补完|入库|入过)了.*(?:还|仍)|库存已经补了/.test(info))
     return guide(
       '发药库存核对',
       '先别重复入库。到【库存】→【库存信息】搜药名，核对规格和生产厂家是否与处方一致，再看这行的可售库存够不够。',

@@ -23,7 +23,6 @@ const TARGET_JAVA_REPOS: readonly { dirName: string; gitlabPath: string }[] = [
   { dirName: 'cms-diag-server', gitlabPath: 'cms/java/cms-diag-server' },
   { dirName: 'cms-mi-server', gitlabPath: 'cms/java/cms-mi-server' },
   { dirName: 'cms-clinic-web-java', gitlabPath: 'cms/java/cms-clinic-web' },
-  { dirName: 'cms-clinic-web', gitlabPath: 'cms/java/cms-clinic-web' },
   { dirName: 'cms-clinic-app', gitlabPath: 'cms/java/cms-clinic-app' },
 ];
 
@@ -86,7 +85,9 @@ export function extractJavaExceptionsFromSource(
   javaSource: string,
   meta: { repo: string; file: string; commit?: string },
 ): RawJavaExceptionHit[] {
-  const lines = javaSource.split(/\r?\n/);
+  // 保留行号和引号中的 URL。注释中的旧报错不进入候选资料。
+  const lines = javaSource.replace(/"(?:\\.|[^"\\\r\n])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g,
+    part => part.startsWith('"') ? part : part.replace(/[^\r\n]/g,' ')).split(/\r?\n/);
   const hits: RawJavaExceptionHit[] = [];
   const exceptionLineRe = /(?:new\s+BusinessException|AssertUtils\.must)\s*\((.+)\)/;
 
@@ -146,13 +147,10 @@ export async function runJavaScan(reposDir: string, outCandidatesFile: string): 
   const confirmedRulesDoc = await fs.readFile(path.resolve('docs/光谱云诊客服业务规则.md'), 'utf8').catch(() => '');
   const byPrompt = new Map<string, CodeFactRecord>();
 
-  const scannedGitlabPaths = new Set<string>();
   for (const { dirName, gitlabPath } of TARGET_JAVA_REPOS) {
-    if (scannedGitlabPaths.has(gitlabPath)) continue;
     const repoDir = path.join(reposDir, dirName);
     const stat = await fs.stat(repoDir).catch(() => undefined);
     if (!stat?.isDirectory()) continue;
-    scannedGitlabPaths.add(gitlabPath);
     const commit = tryGetGitHead(repoDir);
     const files = await walkJavaFiles(repoDir);
 
@@ -167,12 +165,13 @@ export async function runJavaScan(reposDir: string, outCandidatesFile: string): 
       });
 
       for (const hit of hits) {
-        if (byPrompt.has(hit.cleanedPrompt)) continue;
-        const hash = crypto.createHash('sha1').update(`${hit.inferredModule}:${hit.cleanedPrompt}`).digest('hex').slice(0, 10);
+        // 同一句报错在入库、调价和盘点中有不同触发条件，保留每一个来源。
+        const key = JSON.stringify([hit.repo,hit.file,hit.line,hit.cleanedPrompt]);
+        const hash = crypto.createHash('sha1').update(key).digest('hex').slice(0, 10);
         const alreadyMentioned = confirmedRulesDoc.includes(hit.cleanedPrompt.slice(0, 8));
         const highRisk = /退费|退款|删除|盘点|医保|拉卡拉|支付|扣款/.test(hit.cleanedPrompt);
 
-        byPrompt.set(hit.cleanedPrompt, {
+        byPrompt.set(key, {
           id: `code:err:${hash}`,
           category: 'error_prompt',
           module: hit.inferredModule,
@@ -214,10 +213,10 @@ async function cli() {
     },
   });
   const reposDir = path.resolve(values['repos-dir'] || process.env.CMS_REPOS_DIR || 'D:/cms-repos-readonly');
-  const outFile = path.resolve(values.out || 'drafts/code-facts/candidates.json');
+  const outFile = path.resolve(values.out || `drafts/code-facts/scans/java-${Date.now()}.json`);
   const cards = await runJavaScan(reposDir, outFile);
   console.log(`[codekb:scan-java] 扫描目录: ${reposDir}`);
-  console.log(`[codekb:scan-java] 提取去重候选报错事实卡 ${cards.length} 张 -> ${outFile}`);
+  console.log(`[codekb:scan-java] 按来源提取候选报错 ${cards.length} 条 -> ${outFile}`);
 }
 
 if (import.meta.url === `file:///${process.argv[1]?.replace(/\\/g, '/')}`) {

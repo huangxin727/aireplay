@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,9 +15,53 @@ import {
   validateMenuPathInAnswer,
 } from '../src/domain/generatedMenuTree.js';
 import { loadApprovedCodeFacts, validateCodeFactCard } from '../src/kb/codeFacts.js';
-import { extractJavaExceptionsFromSource } from '../scripts/code-kb/scan-java.js';
-import { extractWebFactsFromSource } from '../scripts/code-kb/scan-web.js';
-import { exportCodeFactsReviewExcel, importCodeFactsReviewExcel } from '../scripts/code-kb/review-workflow.js';
+import { extractJavaExceptionsFromSource, runJavaScan } from '../scripts/code-kb/scan-java.js';
+import { extractWebFactsFromSource, runWebScan } from '../scripts/code-kb/scan-web.js';
+import { auditReleaseSources, exportCodeFactsReviewExcel, importCodeFactsReviewExcel } from '../scripts/code-kb/review-workflow.js';
+
+test('源码核验区分同名仓、仅快照、路径失效、真实变更和空扫描目录', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(),'crm-source-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const repo = path.join(root,'cms-clinic-web');
+  const file = 'apps/cms-clinic-web/src/stock.tsx';
+  await fs.mkdir(path.dirname(path.join(repo,file)),{recursive:true});
+  const git = (...args:string[])=>execFileSync('git',args,{cwd:repo,encoding:'utf8'}).trim();
+  git('init','-q');
+  const save = async (label:string)=>{
+    await fs.writeFile(path.join(repo,file),"const rule = {message:'"+label+"'};");
+    git('add',file);
+    git('-c','user.name=Test','-c','user.email=test@example.invalid','-c','commit.gpgsign=false','commit','-qm','sample');
+    return git('rev-parse','HEAD');
+  };
+  const first=await save('请核对待发药数量');
+  const second=await save('请核对可售库存数量');
+  const scan=await runWebScan(root,path.join(root,'scan.json'));
+  assert.deepEqual(scan.coverage.map(p=>[p.files,p.facts]),[[1,1],[0,0],[0,0]]);
+  const card=(commit:string, filePath=file, repo='cms/web/cms-clinic-web')=>({
+    id:'test', title:'来源测试',sourceTrace:{repo,file:filePath,commit},
+  });
+  const approved=path.join(root,'approved.json');
+  await fs.mkdir(path.join(root,'cms-clinic-web-java'));
+  await fs.writeFile(approved,JSON.stringify([card(first),card(second),card(second,'missing.tsx'),
+    card(second,file,'cms/java/cms-clinic-web'),card('')]));
+  const rows=await auditReleaseSources(root,approved);
+  assert.deepEqual(rows.map(row=>row.status),['changed','unchanged','unverified','unverified','unverified']);
+  await assert.rejects(auditReleaseSources(root,path.join(root,'missing.json')));
+});
+
+test('入库和盘点的同文报错保留独立来源，注释中的旧校验不参与提取',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'crm-java-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const dir=path.join(root,'cms-asset-server');
+  await fs.mkdir(dir);
+  const sample='throw new BusinessException("以下药品资料已被删除，请调整");';
+  for(const name of ['Purchase.java','Stocktaking.java'])
+    await fs.writeFile(path.join(dir,name),'// '+sample+'\n/* '+sample+' */\n'+sample);
+  const rows=await runJavaScan(root,path.join(root,'raw.json'));
+  assert.equal(rows.length,2);
+  assert.equal(new Set(rows.map(x=>x.id)).size,2);
+  assert.ok(rows.every(x=>x.sourceTrace?.line===3 && !x.approved));
+});
 
 test('三端菜单真值树与 CLINIC_SYSTEM_MENU_MAP 完整对齐真实前端源码', () => {
   assert.equal(PC_FIRST_LEVEL_MENUS.length, 18, 'PC 一级菜单应为 18 项（含检查）');

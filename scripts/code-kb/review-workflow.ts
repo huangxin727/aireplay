@@ -168,60 +168,71 @@ export async function importCodeFactsReviewExcel(
   return { approvedCount: approved.length, rejected };
 }
 
-export interface StaleCodeFactReportItem {
+export interface CodeFactReportItem {
   id: string;
   title: string;
   alignedRuleId?: string;
   repo: string;
   file: string;
   recordedCommit: string;
+  status: 'changed' | 'unchanged' | 'unverified';
+  problem?: string;
 }
 
 /**
  * 发版 Git Diff 巡检：检查已上线代码事实卡关联的底层源码文件是否在新版本发生改动，
  * 自动列出需复核的客服规则与事实卡清单。
  */
-export async function checkReleaseCodeDrift(
+export async function auditReleaseSources(
   reposDir: string,
   approvedJsonPath: string,
-): Promise<StaleCodeFactReportItem[]> {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(await fs.readFile(approvedJsonPath, 'utf8'));
-  } catch {
-    return [];
-  }
+): Promise<CodeFactReportItem[]> {
+  const raw: unknown = JSON.parse(await fs.readFile(approvedJsonPath, 'utf8'));
   const cards: CodeFactRecord[] = Array.isArray(raw)
     ? (raw as CodeFactRecord[])
     : ((raw as { facts?: CodeFactRecord[] })?.facts ?? []);
 
-  const stale: StaleCodeFactReportItem[] = [];
+  const results: CodeFactReportItem[] = [];
   for (const card of cards) {
     const trace = card.sourceTrace;
-    if (!trace?.repo || !trace.file || !trace.commit) continue;
-    const repoSlug = trace.repo.split('/').pop()!;
+    const item: CodeFactReportItem = {
+      id:card.id, title:card.title, alignedRuleId:card.alignedRuleId,
+      repo:trace?.repo ?? '', file:trace?.file ?? '', recordedCommit:trace?.commit ?? '',
+      status:'unverified',
+    };
+    results.push(item);
+    if (!trace?.repo || !/^cms\/(?:web|java)\/[\w-]+$/.test(trace.repo) ||
+        !trace.file || /(^|\/)\.\.?(\/|$)|^\/|[:\\]/.test(trace.file) ||
+        !/^[a-f0-9]{7,40}$/i.test(item.recordedCommit)) {
+      item.problem='来源路径或提交号缺失、格式不正确';
+      continue;
+    }
+    // 两个同名项目分别对应 Java 接口层与电脑端，不能在另一个仓库里比较。
+    const repoSlug = trace.repo === 'cms/java/cms-clinic-web' ? 'cms-clinic-web-java' : path.basename(trace.repo);
     const localRepo = path.join(reposDir, repoSlug);
+    if (!await fs.stat(path.join(localRepo,'.git')).catch(()=>undefined)) {
+      item.problem='本地缺仓或缺少 Git 历史';
+      continue;
+    }
+    const git = (...args:string[]) => execFileSync('git', args, {
+      cwd: localRepo, encoding: 'utf8', stdio: ['ignore','pipe','ignore'],
+    }).trim();
     try {
-      const changed = execFileSync(
-        'git',
-        ['diff', '--name-only', `${trace.commit}..HEAD`, '--', trace.file],
-        { cwd: localRepo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
-      ).trim();
-      if (changed) {
-        stale.push({
-          id: card.id,
-          title: card.title,
-          alignedRuleId: card.alignedRuleId,
-          repo: trace.repo,
-          file: trace.file,
-          recordedCommit: trace.commit,
-        });
-      }
+      // 不存在的路径同样会得到空 diff。先检查记录版本确有该文件，再比较提交。
+      if (git('cat-file','-t',item.recordedCommit + ':' + trace.file) !== 'blob')
+        throw new Error('not a file');
+      item.status = git('diff','--name-only',item.recordedCommit + '..HEAD','--',':(literal)' + trace.file)
+        ? 'changed' : 'unchanged';
     } catch {
-      // 本地未克隆对应仓或 commit 不在当前浅克隆历史时跳过
+      item.problem='请核对基线提交、文件相对路径和 Git 历史';
     }
   }
-  return stale;
+  return results;
+}
+
+export type StaleCodeFactReportItem = CodeFactReportItem;
+export async function checkReleaseCodeDrift(reposDir:string, approvedJsonPath:string) {
+  return (await auditReleaseSources(reposDir,approvedJsonPath)).filter(item=>item.status==='changed');
 }
 
 async function cli() {
@@ -255,15 +266,13 @@ async function cli() {
   } else if (subcmd === 'diff') {
     const reposDir = path.resolve(values['repos-dir'] || process.env.CMS_REPOS_DIR || 'D:/cms-repos-readonly');
     const inFile = path.resolve(values.in || DEFAULT_APPROVED_JSON);
-    const stale = await checkReleaseCodeDrift(reposDir, inFile);
-    if (stale.length === 0) {
-      console.log('[codekb:diff] 未检测到关联源码变更，当前已上线代码事实卡均为最新。');
-    } else {
-      console.warn(`[codekb:diff] 检测到 ${stale.length} 张已上线卡片关联的业务源码发生了发版变更，请复核：`);
-      for (const item of stale) {
-        const ruleTag = item.alignedRuleId ? ` [关联规则 ${item.alignedRuleId}]` : '';
-        console.warn(`  - ${item.id}${ruleTag} ${item.title} (${item.repo} -> ${item.file} @ ${item.recordedCommit})`);
-      }
+    const rows = await auditReleaseSources(reposDir, inFile);
+    const count = (status: CodeFactReportItem['status']) => rows.filter(row=>row.status===status).length;
+    if (!rows.length) console.warn('[codekb:diff] 没有可核验的代码事实卡。');
+    else console.log('[codekb:diff] 未变更',count('unchanged'),'已变更',count('changed'),'无法核验',count('unverified'));
+    for (const item of rows) {
+      if (item.status==='unchanged') continue;
+      console.warn('  -',item.id,item.repo,item.file,item.problem ?? '来源已变更，请复核');
     }
   } else {
     throw new Error(`未知子命令: ${subcmd}（支持 export | import | diff）`);

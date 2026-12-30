@@ -422,6 +422,27 @@ test('R03 发药列表不等于某款药已发，禁止符号不触发退费或�
   assert.equal(billingNavigation('需要退费吗',current('挂单修改')),undefined);
 });
 
+test('R02 口述在库和可售差额，只问没排除的待办，零锁定不解锁',()=>{
+  const first=operationGuidance('库存信息里在库20，可售19，锁定1，没有待收费')!;
+  assert.match(first.text,/药房.*待发药/);
+  assert.doesNotMatch(first.text,/待收费|【解锁】/);
+  assert.match(operationGuidance('也没有待发药',current(first.id))!.text,/有锁定数量.*【解锁】/);
+  assert.doesNotMatch(operationGuidance('在库20盒，可售19盒，锁定0')!.text,/【解锁】/);
+  assert.equal(operationGuidance('在库20盒，可售20盒'),undefined);
+  assert.equal(operationGuidance('在库20盒，可售19支'),undefined);
+});
+
+test('R03 已说明库存充足或截图显示可售足够时，先核对档案不重复采购',()=>{
+  for(const result of [
+    billingNavigation('药房待发药的药品勾选不了，库存充足'),
+    billingNavigation('无法勾选',undefined,{...bill,page:'药房',state:'待发药，可售库存足够'}),
+  ]) {
+    assert.ok(result && 'text' in result);
+    assert.match(result.text,/别重复入库.*规格.*厂家.*可售/);
+    assert.doesNotMatch(result.text,/采购入库/);
+  }
+});
+
 test('R03 发药缺货看勾选框和提示，补库存后回到原单，已有库存不重复入库',()=>{
   const image={...bill,page:'药房' as const,state:'待发药',disabledOrMissingControls:['药品勾选框置灰']};
   for(const [text,v] of [['',image],['发药时无法勾选',undefined],['这药没有库存怎么发药',undefined],

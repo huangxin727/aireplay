@@ -1,4 +1,4 @@
-import { mentions, partialSteps, repriceAction, refundAction, resumeTerms } from '../domain/supportPolicy.js';
+import { discountDebtSteps, mentions, partialSteps, repriceAction, refundAction, resumeTerms } from '../domain/supportPolicy.js';
 import { billingFacts, mixedRefund } from '../domain/billingProgress.js';
 import { resumeDispensing, zeroItemRefund } from '../domain/confirmedRules.js';
 import { refundImpact } from '../domain/traceProgress.js';
@@ -229,6 +229,13 @@ export function billingRecovery(text: string, session?: SessionDiagnosisState, v
   const seen = (name: string) => session?.askedSlots?.includes(name);
   const screenError = v?.popupErrorText || v?.errorText || '';
   const ask = (slot: string, text: string, ...sources: Chapter[]) => ({ ...guide(text, ...sources), slot });
+  if (/退费撤回|撤回退费|撤销退费/.test(t))
+    return stop('需核对退费进度，不能再次发起退费','先别再点退费。请保留原单和退费记录，我请售后核对这笔退费的进度和能否撤回。');
+  if (/实收/.test(t) && /仍.{0,4}未收费|还.{0,4}未收费/.test(t))
+    return stop('实收与收费状态待核实','先别再点收费。请保留原单和支付记录，我请同事核对这笔是否已经收款。');
+  if (!screenError && /重新收费/.test(t) && /没找到|没有|找不到|没弹|未弹/.test(t) &&
+      /未退费项目|部分退费|已退[￥¥]?\d|已退费标签/.test(t + (v?.state ?? '')))
+    return ask('billRetry','先别再退或另开单。请在【收费】选中原单，核对需要改的项目哪些已退费、哪些还没退，药品是否未发或已退回。都符合仍看不到【重新收费】，请保留原单交售后核实。','refund','retry');
   if (seen('refundMode') && !screenError && !v) {
     if (/^(?:显示|写的是|是)?(?:退费)?同时退药[。！!]*$/.test(t))
       return guide(
@@ -350,10 +357,18 @@ export function billingRecovery(text: string, session?: SessionDiagnosisState, v
   const detail = t + ' ' + screen;
   const resume = seen('resumeDispensing') && session?.lastReply === conditionalResume &&
     (/^(?:没有|没|已|未|已经|还没|还没有)退费了?[。！!]*$/.test(t) || (!t && /已退费|未退费/.test(screen)));
-  if (resume || mentions(t, resumeTerms)) {
+  const checkingReturn = seen('returnStatus') && session?.lastReply?.includes('点过退药还要核对结果') &&
+    /已退药|退药成功|已退费|退费中/.test(t) && !/怎么退费|我要退费/.test(t);
+  if (resume || checkingReturn || mentions(t, resumeTerms)) {
     const facts = billingFacts(session?.billing ?? { task: 'refund' }, t, screen);
     const returned = facts?.state.medicine === 'returned' ||
       /退了药|药房里?退的.{0,6}药|已(?:经)?退药|退药成功|退过药|药房退药了/.test(detail);
+    if (!returned && !resume && /(?:点|按|摁)(?:击)?了.{0,3}退药/.test(t)) {
+      if (screenError || /已退费|退费中|已发药|已出库|已交付|已重新发|部分|失败/.test(detail + (v?.state ?? '')))
+        return stop('退药后重发需核实原单进度');
+      return ask('returnStatus','先别再退费或发药。点过退药还要核对结果，请看【药房】原单是否已退药，以及【收费】原单是否已退费。','refund','manual');
+    }
+    if (checkingReturn && !returned) return stop('退药恢复条件未确认，需核实原单记录');
     if (returned || resume) {
       if (!facts || facts.conflict || screenError ||
           /部分|已(?:经)?发药|已(?:经)?重新发|已出库|已交付|退费中|退费成功|已(?:经)?退费|退完费|退了费|(?<!没|没有|未)退费了|未退药|没(?:有)?退药|没退成功|欠费|筛选|列表|不确定|如果|权限|失败|未选中|另一单|不同单/.test(detail) ||
@@ -402,6 +417,9 @@ export function billingRecovery(text: string, session?: SessionDiagnosisState, v
       return ask('refundZero', zeroItemRefund + '在【收费】打开原已收单，点【退费】，只勾这项，核对后点【确定】。已退费的不用再退。', 'refund', 'ledger');
   }
   if (!screenError && !/手机|移动端|平板|小程序|app/i.test(t)) {
+    if (!v && /已(?:经)?确认收费/.test(t) && /能取消|可以取消/.test(t) &&
+        !/已发药|已退|欠费|部分|已执行|支付|扣款|医保|撤销|失败|记录|打印|设置|同时发药|挂单/.test(t))
+      return ask('billCheck','先不要再次收费或改设置。您是要退掉这笔费用，还是修改后重新收费？请先核对原单有没有已发药或已执行的项目。','refund','retry');
     if (/^处方单[：:]?.*(?:调配|审核).*发药/.test(t) && !/代签|补签|修改历史/.test(t))
       return ask(
         'staffPrint',
@@ -422,6 +440,9 @@ export function billingRecovery(text: string, session?: SessionDiagnosisState, v
         'issue',
       );
     if (!/已执行|已发药|部分|欠费|挂账|未退药|还没退药|没退费|未退费|失败/.test(t + screen)) {
+      if (/(?:退费退药|退药退费)(?:完成|成功|了)?后.{0,6}(?:重新|从新)(?:开药|开方|开处方)/.test(t) &&
+          !/退费中|退药中|没退|未退|不成功|重新发药|医保|另一单|新患者|撤销/.test(t+screen))
+        return guide('先核对原单，确认需要修改的项目已退费、药品已退回后，不用重复退。在【收费】选这张原单，点【重新收费】，回到待收后再修改。','retry','refund','change');
       if (/退费退药后.*修改|整单退费后.*(?:重新收|重收)|费用有误.*退费.*重新收费/.test(t))
         return ask(
           'billRetry',
@@ -593,6 +614,13 @@ export function billingStep(text: string, session?: SessionDiagnosisState, v?: V
   if (v && /执行.{0,6}\d+\s*\/\s*\d+/.test(v.state ?? '')) return;
   if (v && !billingScreen(v) && prev && !/退费|药房|退药|议价|收费/.test(t)) return;
   if (err) return; // 弹窗交给专项排障，不能借用普通操作路径绕过报错
+  if (payment === 'owed' && /优惠|议价|减免|抹零|改价/.test(t) &&
+      !/不要优惠|不用优惠|不改价|不议价|只想还款/.test(t)) {
+    if (executed || v?.hasErrorPopup ||
+        /已付清|付过|已经付|已还|已结清|已扣|已收齐|没收钱|未付款|不确定|支付|流水不|已退费|退费中|失败|异常|医保|另一单|换单|挂账|筛选|选项|不是欠费|未欠费|没欠费|已收全款|已收完|已付全款|已付过|已付了|已收款|已收费|欠费0(?![.\d])/.test(t + (v?.state ?? '')))
+      return stop('优惠欠费单需核对结算记录');
+    return guide(discountDebtSteps,'debt','refund','retry','price');
+  }
   // R06 沿用前一轮已核验的议价入口，仍需由调用方重新匹配正式资料。打开弹窗不等于收款。
   if (!v && task === 'price' && prev?.task === 'price' && (!payment || payment === 'unpaid') &&
       !session?.fromStaff && !executed && !medicine && (session?.lastReply === priceGuide || session?.lastReply === priceTotal) &&

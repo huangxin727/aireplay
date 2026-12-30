@@ -48,7 +48,9 @@ export function availability(t: string, last?: string, v?: VisionAnalysis) {
   const continuing = ['差额','明细','占用','待办','解锁','查待发','查待收'].some(stage => last === '可售库存' + stage);
   const stockPage = v?.page === '库存信息' || ((!v?.page || v.page === '未知') && v?.module === '库存管理');
   const details = stockPage ? readAmounts(v?.state ?? '') : undefined;
-  const difference =
+  const counts = /在库(?:数量|量)?[：:为]?(\d+)([盒瓶袋支粒片包件套板管贴]?)[，,、]可售(?:库存|数量|量)?[：:为]?(\d+)([盒瓶袋支粒片包件套板管贴]?)(?=[，,。？?]|$)/.exec(t);
+  const quantified = counts && counts[2] === counts[4] && Number(counts[1]) > Number(counts[3]);
+  const difference = quantified ||
     mentions(t, ['库存总量','总库存','在库','库存量','库存和可售']) &&
     t.includes('可售') &&
     mentions(t, ['不一','不同','对不上','差','少','区别','不符']);
@@ -60,6 +62,8 @@ export function availability(t: string, last?: string, v?: VisionAnalysis) {
     return;
   if (details && t && !continuing && !/库存|可售|禁售|锁定|解锁|怎么|为什么|点哪|待发药|待收费/.test(t))
     return;
+  if (!details && /锁定(?:库存量?|数量|量)?[：:为是]?(?:0(?![\d.])|零)/.test(t))
+    return guide('库存未锁定','锁定数量为零，不用解锁。把鼠标移到这款药的【可售库存】数字上，核对禁售数量。');
   if (details && !details.lock)
     return guide(
       '库存未锁定',
@@ -84,8 +88,11 @@ export function availability(t: string, last?: string, v?: VisionAnalysis) {
     /(?:^|[^没无])有(?:一笔|一单|一个)?待(?:发药|收)|(?:待发药|待收费?)还?有|^(?:待发药|待收费)(?:的)?(?:一笔|一个)?$/.test(
       reply,
     );
-  const noDispense = /^(?:没(?:有)?待发药的?|待发药的?也?没(?:有)?)了?$/.test(answer);
-  const noCharge = /^(?:没(?:有)?待收费?的?|待收费?的?也?没(?:有)?)了?$/.test(answer);
+  const status = answer.replace(/^也/, '');
+  const noDispense = /^(?:没(?:有)?待发药的?|待发药的?也?没(?:有)?)了?$/.test(status) ||
+    /(?:^|[，,。])(?:没有待发药|待发药没有)(?:的|单子?)?[，,。！!]*$/.test(t);
+  const noCharge = /^(?:没(?:有)?待收费?的?|待收费?的?也?没(?:有)?)了?$/.test(status) ||
+    /(?:^|[，,。])(?:没有待收费|待收费没有)(?:的|单子?)?[，,。！!]*$/.test(t);
   const anyPending = yes || /还有.{0,5}(?:待收|待发)|待发药的有|待收费的有/.test(reply);
   const both = none && (continuing || (t.includes('待发药') && t.includes('待收费')));
   const action = availabilityAction(

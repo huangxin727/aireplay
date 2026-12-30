@@ -77,6 +77,7 @@ function bill({ text: t, state, image }: Turn, screen: string): Advice | undefin
 }
 
 function outbound({ text: t, state, image }: Turn): Advice | undefined {
+  if (t.includes('退货')) return;
   const follow = state?.workflowId === 'R37';
   const gun = t.includes('扫码枪');
   const retail = /零售|卖药|买药/.test(t);

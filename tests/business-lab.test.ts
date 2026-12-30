@@ -249,6 +249,46 @@ test('已收改价分步退药退费后再重收，同步退药不应再去药�
  sync('已经开启退费同时退药',/不要再单独退药/);
 });
 
+test('R05 退费退药后要重开原单不再指引退费，已确认收费想取消先核对目标',()=>{
+ for (const text of ['退费退药后从新开药怎么开','退药退费完成后重新开方']){
+   const d=billingRecovery(text);
+   assert.ok(d&&'text'in d);
+   assert.match(d.text,/确认.*不用重复退.*重新收费/);
+   assert.doesNotMatch(d.text,/点【退费】/);
+ }
+ const conflict=billingRecovery('部分退费退药后重新开药');
+ if(conflict&&'text'in conflict)assert.doesNotMatch(conflict.text,/不用重复退/);
+ const cancel=billingRecovery('已经确认收费的还能取消吗');
+ assert.ok(cancel&&'text'in cancel&&/先不要再次收费.*已执行/.test(cancel.text));
+});
+
+test('R06 明确欠费且确需优惠只收余款，流水不清不能催收',()=>{
+ const q='原价55实收50显示欠费5元，怎么优惠不用继续收费';
+ const d=billingStep(q);
+ assert.ok(d && 'text' in d);
+ assert.match(d.text,/还款.*只收剩余欠款.*已收部分不要再收[\s\S]*退费退药.*未发药或已退药的只退费[\s\S]*重新收费.*整单议价/);
+ for(const text of ['原价55实收50想优惠','显示欠费5元怎么还款','已经扣款了'+q,'已付清仍'+q,'点了实收还显示未收费']){
+   const step=billingStep(text);
+   if(step&&'text'in step)assert.doesNotMatch(step.text,/只收剩余欠款/);
+ }
+ const unconfirmed=billingRecovery('点了实收，还显示未收费');
+ assert.ok(unconfirmed&&'reason'in unconfirmed);
+});
+
+test('R05 R10 点过退药未必退药成功，恢复发药和撤回退费分开',()=>{
+ const d=billingRecovery('这里按了退药，要怎么重新发药');
+ assert.ok(d&&'text'in d);
+ assert.match(d.text,/是否已退药.*是否已退费/);
+ assert.doesNotMatch(d.text,/点【退费】/);
+ const prev={updatedAt:1,lastReply:d.text,askedSlots:['returnStatus']};
+ const ok=billingRecovery('已退药还没退费',prev);
+ assert.ok(ok&&'text'in ok&&/重新发药/.test(ok.text));
+ for(const q of ['已退药已退费','退费中','退费撤回']){
+   const stop=billingRecovery(q,prev);
+   assert.ok(stop&&'reason'in stop);
+ }
+});
+
 test('R06 部分收费、欠费与优惠不能互相推断，危险生成答复独立拦截',()=>{
  const q='应收140实收100还显示要收40';
  const ask=billingConversation();

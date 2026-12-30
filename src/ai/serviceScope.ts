@@ -97,7 +97,7 @@ export function scopedOperation({text:t,previous='',image:v,state}:Turn):Advice 
   if (has(t,['删除','退费','退药','扣款','换绑','付款','授权','退款','支付','投诉','重收'])) return;
   if (!v && has(t, ['追溯码', '溯源码']) && has(t, ['未售出', '没卖出', '还没卖', '未销售', '在库追溯码']) &&
       has(t, ['在哪', '哪里', '怎么看', '怎么查', '筛选', '查看']) &&
-      !has(t, ['漏扫', '补采', '补录', '上传失败', '报错']))
+      !has(t, ['漏扫', '补采', '补录', '上传失败', '报错', '手机', '移动端', '平板', 'app']))
     return {id:'R54',text:R54.entry};
   if (!v && has(t, ['码上放心', '马上放心']) && t.toLowerCase().includes('poct') &&
       has(t, ['绑定', '对接', '设置', '连接']) &&

@@ -18,6 +18,7 @@ export interface RawWebModalOrRuleFact {
 export interface WebScanOutput {
   scannedAt: string;
   reposDir: string;
+  coverage: Array<{ repo: string; directory: string; commit?: string; files: number; facts: number }>;
   menuDrift: {
     missingInGeneratedTree: string[];
     removedFromSource: string[];
@@ -152,17 +153,20 @@ export async function runWebScan(reposDir: string, outFile: string): Promise<Web
   ];
 
   const allFacts: RawWebModalOrRuleFact[] = [];
+  const coverage: WebScanOutput['coverage'] = [];
   for (const target of targets) {
     const stat = await fs.stat(target.dir).catch(() => undefined);
-    if (!stat?.isDirectory()) continue;
     const commit = tryGetGitHead(target.root);
-    const files = await walkTsFiles(target.dir);
+    const files = stat?.isDirectory() ? await walkTsFiles(target.dir) : [];
+    const start = allFacts.length;
     for (const filePath of files) {
       const code = await fs.readFile(filePath, 'utf8').catch(() => '');
       if (!code) continue;
       const relFile = path.relative(target.root, filePath).replace(/\\/g, '/');
       allFacts.push(...extractWebFactsFromSource(code, { repo: target.repo, file: relFile, commit }));
     }
+    coverage.push({repo: target.repo, directory: path.relative(target.root,target.dir).replaceAll('\\','/'),
+      commit, files: files.length, facts: allFacts.length - start});
   }
 
   const discoveredMenus = new Set(allFacts.filter((f) => f.kind === 'menu_item').map((f) => f.label));
@@ -177,6 +181,7 @@ export async function runWebScan(reposDir: string, outFile: string): Promise<Web
   const output: WebScanOutput = {
     scannedAt: new Date().toISOString(),
     reposDir,
+    coverage,
     menuDrift: { missingInGeneratedTree, removedFromSource },
     facts: allFacts,
   };
@@ -194,8 +199,12 @@ async function cli() {
     },
   });
   const reposDir = path.resolve(values['repos-dir'] || process.env.CMS_REPOS_DIR || 'D:/cms-repos-readonly');
-  const outFile = path.resolve(values.out || 'drafts/code-facts/raw-web-facts.json');
+  const outFile = path.resolve(values.out || `drafts/code-facts/scans/web-${Date.now()}.json`);
   const res = await runWebScan(reposDir, outFile);
+  for (const part of res.coverage) {
+    console.log(`[codekb] ${part.repo}/${part.directory} @ ${part.commit ?? '版本未知'}：${part.files} 文件，${part.facts} 条候选`);
+    if (!part.files) console.warn('[codekb] 此目录未扫描到源码，不能据此判断功能已移除。');
+  }
   console.log(`[codekb:scan-web] 扫描目录: ${reposDir}`);
   console.log(`[codekb:scan-web] 提取前端事实 ${res.facts.length} 条 -> ${outFile}`);
   if (res.menuDrift.missingInGeneratedTree.length > 0) {

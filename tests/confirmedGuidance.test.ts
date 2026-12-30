@@ -67,6 +67,81 @@ function conversation(previous?: [string, string], observeVision?: (text?:string
   };
 }
 
+test('R01 R19 R28 拍单查重看变动记录，厂商纠正不套用改入库单位，低验证率先看明细',async()=>{
+  const d=await conversation()('怎么知道有没有入过库，拍出来不显示');
+  assert.match(d.replyText,/档案不能证明.*变动记录.*日期、批号和数量/);
+  const wrong=await conversation()('药品厂家选错了，已经入库怎么修改');
+  assert.equal(wrong.action,'handoff');
+  assert.doesNotMatch(wrong.replyText,/点【修改】/);
+  const rate=await conversation()('入库验证率很低，以前的怎么验证导入',screen({page:'码上放心',state:'入库自验证率28%，出库自验证率100%'}));
+  assert.match(rate.replyText,/入库自验证率.*药品品种数据概况.*未上传的明细.*不要.*重复导入/);
+});
+
+test('R01 R22 R42 重复码未定位不删码，价格显示问题不引导发药，旧库存不重复入库',async()=>{
+  const d=await conversation()('有重复的追溯码，怎么办');
+  assert.match(d.replyText,/先别删码.*入库采集.*收费发药/);
+  assert.doesNotMatch(d.replyText,/点.*去重/);
+  assert.match((await conversation()('要按发药才能看到成本价')).replyText,/不要.*点发药.*药房/);
+  assert.match((await conversation()('旧库存的药能开处方吗')).replyText,/先别.*入库.*药品档案/);
+  assert.match((await conversation()('库存0怎么直接添加',screen({page:'库存信息',state:'库存总量与可售库存，含0盒/0盒项'}))).replyText,/新到货.*之前录过/);
+});
+
+test('R19 历史建议不是入库失败证据，待入库也不表示可以直接提交',async()=>{
+  const ask=conversation(['昨天入库了，库存没有变化','可以试试删除重录']);
+  assert.match((await ask('那我删除再入库吗')).replyText,/先别删除.*变动记录.*日期、批号和数量/);
+  const pending=await conversation()('显示待入库，直接入库可以吧');
+  assert.match(pending.replyText,/先别.*变动记录/);
+  assert.doesNotMatch(pending.replyText,/改成|提交/);
+  assert.notEqual(confirmedGuidance({text:'只保存了草稿，删除再入库吗'})?.id,'R19');
+});
+
+test('R01 R02 R37 零库存不推断锁定，退货先区分方向，卖出未出库不建议盘点',async()=>{
+  const empty=await conversation()('可售库存如何修改',screen({page:'库存信息',state:'库存总量与可售库存均为0'}));
+  assert.match(empty.replyText,/刚到货.*已经入库/);
+  assert.doesNotMatch(empty.replyText,/解锁/);
+  const ret=await conversation()('这批货退货怎么出库');
+  assert.match(ret.replyText,/供应商.*患者/);
+  assert.doesNotMatch(ret.replyText,/领用/);
+  assert.match((await conversation()('药卖掉了没出库')).replyText,/先别盘点.*原单/);
+});
+
+test('R03 R37 R28 库存有量不能发药先区分控件，同时发药和验证率分别回答',async()=>{
+  for (const [feedback,expected] of [['那一行勾不了',/规格、厂家.*可售/],['是整单发药按钮',/先别补库.*状态/]] as const) {
+    const ask=conversation();
+    assert.match((await ask('有库存但发不了药')).replyText,/勾选.*整单/);
+    assert.match((await ask(feedback)).replyText,expected);
+  }
+  const both=await conversation()('收费同时发药就出库了吗，哪里能看出库验证率');
+  assert.match(both.replyText,/发药出库成功.*扣库存.*码上放心/);
+  assert.match((await conversation()('临时盘点完成怎么发药')).replyText,/不用再建盘点单.*药房.*待发/);
+});
+
+test('R07 拆零按实际包装可用量分录，合计只等于本次销量',async()=>{
+  for(const n of [8,10,13]){
+    const d=await conversation()('这盒剩了2片，想卖'+n+'片，能直接用这剩2片药盒的追溯码扫吗');
+    assert.match(d.replyText,new RegExp('旧盒录2片.*剩下'+(n-2)+'片.*新盒'));
+    assert.doesNotMatch(d.replyText,/入库还是|手机还是/);
+  }
+  for(const t of ['剩2支要卖8片','剩3片另一盒剩2片卖8片','剩2片想卖8片或者卖10片','已发药剩2片卖8片']){
+    const d=confirmedGuidance({text:t+'追溯码怎么扫'});
+    if(d&&'text'in d)assert.doesNotMatch(d.text,/剩下\d+片/);
+  }
+});
+
+test('R07 R58 区分出库判定和出库受阻，已手输不能再照搬手输步骤',async()=>{
+  assert.match((await conversation()('非要收费采集追溯码才算出库吗')).replyText,/漏扫.*实际出库数量/);
+  assert.match((await conversation()('追溯码入库时可以不扫吗')).replyText,/漏扫.*正常出入库/);
+  const d=await conversation()('入库手动输入的追溯码，出库复制追溯码不能出库');
+  assert.match(d.replyText,/无法确认.*已经采集.*提示原文/);
+  assert.doesNotMatch(d.replyText,/回车/);
+});
+
+test('R29 手机整单入库指向拍单入口，不保证整单匹配成功',async()=>{
+  const d=await conversation()('手机上怎么入库，一个单子全部入库可以吗');
+  assert.match(d.replyText,/【库存】.*【拍单入库】.*逐行核对/);
+  assert.doesNotMatch(d.replyText,/采购入库|自动匹配/);
+});
+
 test('R01 首句只给称呼或问进度时不猜订单，挂号补图接续，结算变更才交人工', async () => {
   for (const text of ['张小明吧','陈伟','[姓名]吧','完事了？','处理好了吗']) {
     const ask=conversation();
@@ -901,4 +976,98 @@ test('R56 诊所设置同时绑定码上放心与 POCT，不套用检验单导�
   assert.match(d.replyText!, /【管理】→【诊所设置】.*【码上放心设置】.*【去绑定】.*码上放心企业名称.*【POCT设置】.*药师帮手机号/);
   assert.doesNotMatch(d.replyText!, /从光谱检验单导入|关联这位患者/);
   assert.notEqual(confirmedGuidance({ text: '码上放心入驻正在审核中怎么绑定poct' })?.id, 'R56');
+});
+
+test('R19 订单待入库不代表没有入库，部分和全部入库的续答分开处理', async () => {
+  const partial = conversation();
+  const first = await partial('药师帮订单怎么还显示待入库，能直接入库吗');
+  assert.match(first.replyText!,/先别重复入库.*变动记录.*日期.*批号.*数量/);
+  const half = await partial('这笔只入了一半');
+  assert.match(half.replyText!,/先别改整单.*变动记录/);
+  assert.doesNotMatch(half.replyText!,/已手动入库|盘点/);
+  const full = conversation();
+  await full('发货单显示待入库，怎么核实入没入');
+  assert.match((await full('已经全部入库了，批号数量都对')).replyText!,/改成【已手动入库】.*不用再入/);
+  assert.notEqual(confirmedGuidance({text:'已经全部入库了'})?.id,'R19');
+  assert.notEqual(confirmedGuidance({text:'发货单显示待入库，只是草稿能直接点吗'})?.id,'R19');
+});
+
+test('R19 导入报药品明细为空只核对同一发货单，平台有明细则升级', async () => {
+  const popupErrorText='码上放心单据药品明细为空，无法导入。请在码上放心平台确认该单据是否存在有效药品明细';
+  for (const withImage of [true,false]) {
+    const ask=conversation();
+    const first=withImage ? await ask('这咋办',screen({page:'采购入库',popupErrorText})) : await ask(popupErrorText);
+    assert.match(first.replyText!,/先别反复导入.*码上放心.*同一张发货单.*明细/);
+    const next=await ask('平台上这张单明细都有');
+    assert.equal(next.action,'handoff');
+    assert.match(next.replyText!,/保留.*先别重复入库/);
+  }
+  for(const image of [screen({page:'采购入库',state:'暂无数据'}),screen({page:'采购入库',conflict:true,popupErrorText})])
+    assert.notEqual(confirmedGuidance({text:'看看',image})?.id,'R19');
+});
+
+test('R03 中药按组查库存，关闭发药单先核对交付，不能用来处理退药', async () => {
+  assert.match((await conversation()('中药处方发药勾选不了')).replyText!,/按组.*同组.*可售库存/);
+  const group=await conversation()('这里点不动',screen({module:'药房',page:'药房',state:'中药处方，待发药',disabledOrMissingControls:['中药勾选框置灰']}));
+  assert.match(group.replyText!,/同组.*可售库存/);
+  const closed=await conversation()('怎么操作',screen({module:'药房',page:'药房',popupErrorText:'该发药单已关闭。是否确认打开该发药单并重新发药？'}));
+  assert.match(closed.replyText!,/已关闭.*先别重复发药.*发药记录/);
+  assert.doesNotMatch(closed.replyText!,/采购入库|确认打开/);
+  for(const text of ['中药处方退药时勾选不了','中药处方已发药无法勾选','手机中药处方发药勾选不了'])
+    assert.notEqual(confirmedGuidance({text})?.id,'R03');
+  const checked=await conversation()('发药勾选不了，同规格同厂家，可售库存也是够的');
+  assert.equal(checked.action,'handoff');
+  assert.match(checked.replyText!,/规格.*厂家.*可售.*别重复入库/);
+});
+
+test('R06 已推单和渠道处理中不代表收款成功，已扣款则直接核对流水', async () => {
+  const ask=conversation();
+  const first=await ask('收费显示已推单，不可操作');
+  assert.match(first.replyText!,/先别重复收款.*收费看板.*是否已经扣款/);
+  const image=screen({module:'收费',page:'收费单',popupErrorText:'此收费单有正在处理中的拉卡拉交易流水，请稍后再试'});
+  assert.match((await conversation()('怎么办',image)).replyText!,/别重复收款/);
+  const follow=conversation();
+  await follow('收费显示已推单，不可操作');
+  const paid=await follow('看这里',screen({module:'收费',page:'收费单',state:'支付成功'}));
+  assert.equal(paid.action,'handoff');
+  assert.match(paid.replyText!,/别再次收款/);
+  for(const d of [await ask('患者那边已经扣款了'),await conversation()('患者已经扣款了，收费还提示已推单，不可操作'),
+    await conversation()('患者已付了',image)]) {
+    assert.equal(d.action,'handoff');
+    assert.match(d.replyText!,/别再次收款.*保留原单和支付记录/);
+    assert.doesNotMatch(d.replyText!,/重新收费|改实收|发.*截图/);
+  }
+});
+
+test('R57 区分原因咨询和原单已核对无出库流水', async () => {
+  const general=await conversation()('药房已发药但库存变动记录没有出库流水一般有哪些原因');
+  assert.match(general.replyText!,/自备药.*自动发药.*套餐.*规格.*厂家/);
+  const actual=await conversation()('药房已经发药，变动记录也查了没有出库流水');
+  assert.equal(actual.action,'handoff');
+  assert.match(actual.replyText!,/保留原单.*别重复发药或盘点.*售后/);
+  for (const text of ['待发药没有出库流水','已发药但码上放心查不到变动记录','已收费没有变动记录'])
+    assert.notEqual(confirmedGuidance({text})?.id,'R57');
+});
+
+test('R54 未售出列表空白接续选药，不套用手机和批次页面',async()=>{
+  assert.notEqual(confirmedGuidance({text:'手机上怎么看未售出的追溯码'})?.id,'R54');
+  const ask=conversation();
+  await ask('电脑上怎么看未售出的追溯码');
+  assert.match((await ask('列表是空的')).replyText!,/搜索并选中具体药品.*在库/);
+  const screenshot=await conversation()('未售出的码怎么查',screen({
+    page:'库存信息',pageTitle:'库存追溯码',state:'请在上方搜索并选择药品后查询',terminal:'电脑',
+  }));
+  assert.match(screenshot.replyText!,/先在上方搜索并选中具体药品/);
+  for(const image of [screen({terminal:'手机',pageTitle:'追溯码'}),screen({pageTitle:'批次信息'})])
+    assert.notEqual(confirmedGuidance({text:'列表是空的',image,state:{workflowId:'R54',updatedAt:1}})?.id,'R54');
+});
+
+test('R58 手输完整追溯码无需追问终端，只有序列号时不能拼码',async()=>{
+  const d=await conversation()('追溯码扫不出，盒子上完整20位数字可以手动输入吗');
+  assert.match(d.replyText!,/完整追溯码.*手动输入.*回车.*不用.*发/);
+  const incomplete=await conversation()('瓶盖追溯码扫不出，只看到标识码和序列号，怎么录入');
+  assert.equal(incomplete.action,'handoff');
+  assert.match(incomplete.replyText!,/别自行拼码.*保留.*照片/);
+  for(const text of ['已售漏扫追溯码能不能手动补采','药品条码扫不出可以手动输吗','追溯码手动输入后上传失败'])
+    assert.notEqual(confirmedGuidance({text})?.id,'R58');
 });
