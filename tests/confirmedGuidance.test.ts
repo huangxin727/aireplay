@@ -843,3 +843,62 @@ test('R53 历史结算迁移不会进入药品 Excel 收料，不在群内索要
   assert.match(d.replyText!,/不要在群里/);
   assert.doesNotMatch(d.replyText!,/给我|资料收齐|导出成/);
 });
+
+test('R22 尚未出库的在库批次录错码可引导移除，总览页无删除入口，已出库或药品用完仍转人工', async () => {
+  // 1. 尚未出库的批次信息录错码 -> 允许指导在【在库】页签移除保存
+  const inStockAsk = conversation();
+  assert.equal((await inStockAsk('刚录错的追溯码能删掉吗？')).askedSlot, 'traceDeletePage');
+  const batchReply = await inStockAsk('批次信息里面，还没出库的');
+  assert.equal(batchReply.action, 'reply');
+  assert.match(batchReply.replyText!, /库存信息.*批次信息.*追溯码.*【在库】.*移除.*已出库.*不支持删除/);
+
+  // 2. 【库存】→【追溯码】总览页 -> 说明总览页无删除按钮并指明在库批次移除位置
+  const overviewReply = await conversation()('【库存】→【追溯码】页面里的追溯码怎么删除？');
+  assert.equal(overviewReply.action, 'reply');
+  assert.match(overviewReply.replyText!, /总览页没有删除按钮.*批次信息.*【在库】/);
+
+  // 3. 批次信息但已出库或已用完 -> 不允许删除，保留记录转人工
+  const usedBatch = await conversation()('批次信息里已出库的追溯码怎么删掉');
+  assert.equal(usedBatch.action, 'handoff');
+  assert.match(usedBatch.replyText!, /已出库.*不支持删除.*保留/);
+});
+
+test('R54 未售出在库追溯码说明两个筛选入口，不混入漏扫补采或报错流程', async () => {
+  const d = await conversation()('还没卖出去的未售出追溯码在哪里筛选查看？');
+  assert.equal(d.action, 'reply');
+  assert.match(d.replyText!, /【库存】→【追溯码】.*搜索并选择具体药品.*【在库】.*【库存信息】.*【批次信息】/);
+  assert.notEqual(confirmedGuidance({ text: '未售出的药漏扫追溯码怎么补录' })?.id, 'R54');
+});
+
+test('R55 云诊退费同步撤医保、省内异地二次点击退费、手机与外网限制及状态未知转人工', async () => {
+  // 1. 咨询退费是否同步撤销医保 -> 说明双网整单条件及省内异地二次点击退费步骤
+  const syncReply = await conversation()('在云诊退费的时候会同步撤销医保结算吗？');
+  assert.equal(syncReply.action, 'reply');
+  assert.match(syncReply.replyText!, /双网模式.*整单全选.*同步撤销医保结算.*省内异地刷卡.*刷新后的收费单.*再次点【退费】.*【省内异地刷卡退费】/);
+
+  // 2. 单独询问省内异地刷卡退费 -> 直接指导主医保退完刷新后二次点击退费
+  const gzydReply = await conversation()('这笔单有省内异地刷卡，怎么操作退费？');
+  assert.equal(gzydReply.action, 'reply');
+  assert.match(gzydReply.replyText!, /刷新后的收费单.*再次点【退费】.*【省内异地刷卡退费】/);
+
+  // 3. 手机端或外网模式退医保单拦截 -> 明确引导至电脑客户端双网模式
+  const mobileReply = await conversation()('手机app上医保单子怎么退费？');
+  assert.equal(mobileReply.action, 'reply');
+  assert.match(mobileReply.replyText!, /手机端和外网模式不支持医保退费.*电脑客户端双网模式/);
+
+  // 4. 地纬状态未知或医保已撤但记账异常 -> 禁止重复操作并直接转人工
+  const unknownEscalation = await conversation()('退费弹出提示暂时无法获取地纬退费状态怎么办');
+  assert.equal(unknownEscalation.action, 'handoff');
+  assert.match(unknownEscalation.replyText!, /不要刷新或重复操作.*保留.*转人工/);
+
+  // 相近但不适用：退费后医保进销存上传失败仍走 R40
+  assert.equal(confirmedGuidance({ text: '退费后医保进销存上传失败怎么处理' })?.id, 'R40');
+});
+
+test('R56 诊所设置同时绑定码上放心与 POCT，不套用检验单导入或入驻收料', async () => {
+  const d = await conversation()('码上放心还有poct都对接绑定一下怎么操作');
+  assert.equal(d.action, 'reply');
+  assert.match(d.replyText!, /【管理】→【诊所设置】.*【码上放心设置】.*【去绑定】.*码上放心企业名称.*【POCT设置】.*药师帮手机号/);
+  assert.doesNotMatch(d.replyText!, /从光谱检验单导入|关联这位患者/);
+  assert.notEqual(confirmedGuidance({ text: '码上放心入驻正在审核中怎么绑定poct' })?.id, 'R56');
+});

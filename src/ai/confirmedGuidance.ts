@@ -79,6 +79,9 @@ export interface Turn {
 }
 
 function deletionPage(t: string, image?: VisionAnalysis) {
+  if (/【库存】\s*(?:→|>|-|\/)\s*【追溯码】|库存里的追溯码|库存追溯码/.test(t) || image?.pageTitle?.includes('库存追溯码')) {
+    return '库存追溯码';
+  }
   const pages = [
     '码上放心',
     '批次信息',
@@ -109,18 +112,20 @@ function deletion(
       traceCode.test(image?.pageTitle ?? '') ||
       (traceCode.test(previous) && !matches(t, '处方', '病历', '单据', '档案', '入库单', '收费单')));
   if (!request && !following) return;
-  // 已售、漏采和错绑仍由原单风险流程处理，不能被“在哪个页面”抢先回答。
+  const page = deletionPage(t, image);
+  const explicitStockTracePage =
+    page === '批次信息' || page === '库存追溯码' || page === '追溯码管理' || page === '追溯码页面';
+  // 已售、漏采和错绑仍由原单风险流程处理，不能被“在哪个页面”抢先回答；
+  // 但客户已明确在【批次信息】或【库存→追溯码】页询问删除“已出库”记录时，直接告知已出库不可删并转人工。
   if (
     state?.trace?.task === 'sale' ||
-    soldMedicine(t) ||
-    soldMedicine(image?.state ?? '') ||
-    soldMedicine(previous) ||
     missedCode.test(t) ||
-    matches(t, '上传失败', '重复流向', '删单', '已售', '错绑', '退药', '退费', '已删除', '删除了')
+    matches(t, '上传失败', '重复流向', '删单', '错绑', '退药', '退费', '已删除', '删除了') ||
+    (!explicitStockTracePage &&
+      (soldMedicine(t) || soldMedicine(image?.state ?? '') || soldMedicine(previous) || t.includes('已售')))
   )
     return;
-  const page = deletionPage(t, image);
-  if (!request && !(page || image || matches(t, '用完', '保留', '不知道', '不清楚', '还在', '没了', '没有了'))) return;
+  if (!request && !(page || image || matches(t, '用完', '保留', '不知道', '不清楚', '还在', '没了', '没有了', '在库', '未出库', '录错'))) return;
   if (!request && matches(t, '怎么入库', '怎么收费', '怎么发药', '打印', '怎么上传', '盘点', '报损')) return;
   const location =
     page ??
@@ -128,6 +133,28 @@ function deletion(
       ? (deletionPage(previous) ?? deletionPage(state?.page ?? state?.visualTrail?.at(-1)?.page ?? ''))
       : undefined);
   if (location) {
+    const combinedFacts = [t, previous, image?.state ?? ''].join(' ');
+    const outboundOrUsed = matches(combinedFacts, '已出库', '出库了', '用完', '卖完', '已售');
+    if (location === '库存追溯码' || location === '追溯码管理' || location === '追溯码页面') {
+      if (outboundOrUsed) {
+        return {
+          id: 'R22',
+          reason: '总览页及已出库追溯码均不支持删除，需人工核实',
+          notice: serviceRules.R22.outbound,
+        };
+      }
+      return answer('R22', serviceRules.R22.overview);
+    }
+    if (location === '批次信息' || (location === '库存信息' && !image?.pageTitle?.includes('药品档案'))) {
+      if (outboundOrUsed) {
+        return {
+          id: 'R22',
+          reason: '已出库或已用完药品的批次追溯码不支持删除，需人工核实',
+          notice: serviceRules.R22.outbound,
+        };
+      }
+      return answer('R22', serviceRules.R22.inStock);
+    }
     return {
       id: 'R22',
       reason: '需核实【' + location + '】中追溯码的删除条件',

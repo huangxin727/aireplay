@@ -2,6 +2,7 @@ import { disputedPayment } from './turnBoundary.js';
 import { settlementImport } from './serviceScope.js';
 import { receiptCashierReply } from './receiptCashier.js';
 import { rebuildPack, receiptCashier } from '../domain/confirmedRules.js';
+import { VERIFIED_CLINIC_UI_TERMS, validateMenuPathInAnswer } from '../domain/generatedMenuTree.js';
 import { ambiguousOutboundScan, soldTraceQuery, traceCode, soldMedicine, tracePlatformQuery } from '../domain/traceability.js';
 import type { KnowledgeHit } from '../kb/retriever.js';
 import { isRegistrationTicket } from './registrationTicket.js';
@@ -157,6 +158,8 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
   if (affirmative.includes('【药房】') && affirmative.includes('【采购入库】') &&
       affirmative.indexOf('【药房】') < affirmative.indexOf('【采购入库】') && !affirmative.includes('【库存】'))
     return '采购入库在库存下，不能从药房进入';
+  const menuPathError = validateMenuPathInAnswer(affirmative);
+  if (menuPathError) return menuPathError;
   // R01 界面数字不是设置依据。未确认采集条件时不得引导绕过拦截。
   if (affirmative.includes('强制拦截') && ['取消','关闭','去掉','不勾选'].some(action=>affirmative.includes(action)))
     return '缺少允许关闭采集拦截的操作依据，请保留原设置';
@@ -361,19 +364,7 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
   for(const url of answer.match(/https?:\/\/[^\s，。；！？）】<>]+/gi)??[]) {
     if (!sources.some(s=>s.match(/https?:\/\/[^\s，。；！？）】<>]+/gi)?.includes(url))) return '链接未出现在正式资料中';
   }
-  const OFFICIAL_CLINIC_UI_TERMS = new Set([
-    '光谱云诊', '工作台', '挂号预约', '问诊', '收费', '药房', '执行', '检验', '库存', '采购', '患者',
-    '微诊所', '医保', '营销', 'GSP', '码上放心', '统计', '管理', '诊所设置', '预约设置', '问诊设置',
-    '诊疗项目', '打印设置', '收费设置', '数据权限', '成员管理', '库存信息', '采购入库', '盘点',
-    '临时盘点', '全量盘点', '报损', '科室领用', '接诊', '复诊', 'AI助手', '成药处方', '输注处方',
-    '中药处方', '外治处方', '处方模板', '问诊收费', '零售收费', '挂单', '组合收费', '退费', '重新收费',
-    '收费看板', '发药记录', '退药', '门诊日志', '业绩统计', '利润统计', '进销存统计', '收费统计',
-    '会员设置', '积分规则', '卡项管理', '批次信息', '变动记录', '库存详情', '手动入库', '拍单入库',
-    'Excel入库', '码上放心入库', '发货单导入', '采购退货', '医保对码', '同时发药', '退费同时退药',
-    '允许欠费', '追溯码', '条形码', '追溯码标识码', '检查检验单', '保存', '确定', '取消', '修改',
-    '编辑', '查看', '打印', '设置', '搜索', '新增', '新增采购入库', '绑定', '同步', '导出',
-    '操作指引', '验证码登录', '密码登录',
-  ]);
+  const OFFICIAL_CLINIC_UI_TERMS = VERIFIED_CLINIC_UI_TERMS;
   // 客户问到的名称可能是误记，不能单独证明系统有这个操作入口。
   const stripUiSuffix = (step: string): string => {
     const stripped = step.replace(/(?:按钮|页面|菜单|选项|模块|入口|功能|界面|设置项|开关|区域|列表|窗口|弹窗)$/u, '');

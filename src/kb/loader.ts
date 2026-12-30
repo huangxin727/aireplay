@@ -1,4 +1,5 @@
 import {manualFile,type ManualSection,type ManualStep} from './manual.js';
+import { loadApprovedCodeFacts } from './codeFacts.js';
 import {disabledCases} from '../learning/caseBatches.js';
 import { loadCorrections, reviewKey, type Correction } from './corrections.js';
 import { validCase,type ReviewedCase } from '../learning/cases.js';
@@ -655,6 +656,9 @@ export async function loadKnowledgeDirectory(kbDir: string,corrections?:readonly
 
   // 加载客服批审通过的结构化 Playbook（.approved-playbooks.json），直接进入 BM25 与目录直选路由
   allItems.push(...(await loadApprovedPlaybooks(kbDir)));
+
+  // 加载经人工审核与硬脱敏门禁准入的代码事实卡（.code-facts.approved.json，isFaq: false）
+  allItems.push(...(await loadApprovedCodeFacts(kbDir)));
 
   // 案例独立加载，待审稿、原始记录和不完整数据不进入任何索引。
   allItems.push(...(await loadReviewedCases(kbDir)));

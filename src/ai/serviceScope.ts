@@ -3,7 +3,7 @@ import { mentions } from '../domain/supportPolicy.js';
 import type { Advice, Turn } from './confirmedGuidance.js';
 import { registrationComparison } from './visionChecklists.js';
 
-const { R35,R44,R45,R46,R47,R48,R49,R50,R51,R52 } = serviceRules;
+const { R35,R44,R45,R46,R47,R48,R49,R50,R51,R52,R54,R55,R56 } = serviceRules;
 const has = mentions;
 const exportGoal = (t:string)=>has(t.toLowerCase(),['导出','excel','exel','出表格','备份','留存']);
 const templateQuestion = '您想导出的是处方模板，还是其他模板？';
@@ -18,7 +18,9 @@ export function settlementImport(text:string) {
 
 // 升级条件先于通用流程，不能让知识检索用一张其他系统的截图猜测清算入口。
 export function confirmedEscalation({text,previous='',image}:Turn):Extract<Advice,{reason:string}> | undefined {
-  const screen=[image?.pageTitle,image?.state,image?.summary].join(' ');
+  const screen=[image?.pageTitle,image?.state,image?.summary,image?.errorText,image?.popupErrorText].join(' ');
+  if (has(text+screen,['暂时无法获取地纬退费状态','医保局此单已撤销','医保已撤销，云诊记账未确认']))
+    return {id:'R55',...R55.abnormal};
   if (text.includes('医保') && text.includes('明细') && has(text,['打印','导出']) &&
       has(text,['整年','全年','一年','年度','去年','今年','年的医保','年的结算']) &&
       !has(text,['单笔','一笔','小票','退费','退款','某位患者','那笔']))
@@ -81,7 +83,26 @@ export function scopedOperation({text:t,previous='',image:v,state}:Turn):Advice 
   if ((state?.billing?.task==='kind' || (previous.includes('退货') && previous.includes('退款'))) &&
       has(t,['机器','仪器','设备','试剂','试纸','耗材']) && !has(t,['采购入库','库存','患者','退药','上传']))
     return {id:'R01',reason:'已确认是设备或耗材退换诉求，需核实售后订单',notice:'了解了，是设备或耗材的退换问题。我帮您转人工跟进，先不用在云诊操作退药退费。'};
+  const screenText = [v?.pageTitle, v?.state, v?.summary, v?.errorText, v?.popupErrorText].join(' ');
+  if (has(t + screenText, ['该收费单已完成医保结算，手机端不可退费', '外网模式下不支持医保退费']) ||
+      (has(t, ['手机', 'app']) && t.includes('医保') && t.includes('退费') && !has(t, ['进销存', '上传失败', '扣款', '多扣', '到账'])))
+    return {id:'R55',text:R55.mobileOrExternal};
+  if (t.includes('省内异地') && has(t, ['退费', '退医保', '刷卡']) && !has(t, ['失败', '报错', '异常', '未到账', '进销存']))
+    return {id:'R55',text:R55.gzyd};
+  if (t.includes('医保') && t.includes('退费') &&
+      (has(t, ['同步撤销', '自动撤销', '一起撤销', '同步退', '会自动退医保', '医保也会退']) ||
+        (t.includes('撤销') && has(t, ['会吗', '能不能', '可以吗', '哪些情况', '什么情况']))) &&
+      !has(t, ['进销存', '上传失败', '已撤销', '撤销成功', '失败', '报错', '扣款', '多扣']))
+    return {id:'R55',text:R55.sync + R55.gzyd + R55.mobileOrExternal};
   if (has(t,['删除','退费','退药','扣款','换绑','付款','授权','退款','支付','投诉','重收'])) return;
+  if (!v && has(t, ['追溯码', '溯源码']) && has(t, ['未售出', '没卖出', '还没卖', '未销售', '在库追溯码']) &&
+      has(t, ['在哪', '哪里', '怎么看', '怎么查', '筛选', '查看']) &&
+      !has(t, ['漏扫', '补采', '补录', '上传失败', '报错']))
+    return {id:'R54',text:R54.entry};
+  if (!v && has(t, ['码上放心', '马上放心']) && t.toLowerCase().includes('poct') &&
+      has(t, ['绑定', '对接', '设置', '连接']) &&
+      !has(t, ['入驻', '审核', '报错', '失败', '结果', '检验单']))
+    return {id:'R56',text:R56.both};
   if ((has(t,['平板','ipad']) || follow==='R50') &&
       !has(t,['打印','提示','失败','重复','已入库','报错','批次','上传','没同步','不同步','鸿蒙','安装不了','下载不了'])) {
     if (follow==='R50' && has(t,['下载','安装','app']) && !t.includes('入库')) return {id:'R50',text:R50.app};
