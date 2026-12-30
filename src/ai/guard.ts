@@ -1,4 +1,4 @@
-import { isSoftwarePrescription } from './clinicIntent.js';
+import { comparesBillQuantity, isSoftwarePrescription } from './clinicIntent.js';
 import { separatePrescriptions } from './confirmedGuidance.js';
 import { mentions } from '../domain/supportPolicy.js';
 
@@ -54,6 +54,7 @@ const UI_USAGE_DISPLAY_ONLY_RE =
 function isSoftwarePrescriptionOrUsageUi(compact: string): boolean {
   if (UI_USAGE_DISPLAY_ONLY_RE.test(compact)) return true;
   if (CLINICAL_RISK_RE.test(compact)) return false;
+  if (comparesBillQuantity(compact)) return true;
   if (separatePrescriptions(compact)) return true;
   if (/挂单/.test(compact) && /处方/.test(compact) &&
       /(?:添加|增加|加)(?:药品?|项目)(?:和项目|和药品)?(?:吗|呢|么|嘛|啊|怎么办|怎么操作)?[？?。！!]*$/.test(compact) &&
@@ -146,6 +147,10 @@ export function isGroupNonQuestionChatter(text: string): boolean {
   if (TROUBLESHOOT_BUSINESS_RE.test(compact)) {
     return false;
   }
+  // 仅明确结束的致谢，不拦“谢谢，原来必须用扫码枪”等继续询问的消息。
+  const closing = compact.replace(/[，,。！!~～]/g, '');
+  if (/^(?:好的?)?(?:感谢|谢谢|多谢)(?:老师|您|你)?麻烦[您你]了$/.test(closing) ||
+      /^(?:哦+|好的?)?那就这样吧$/.test(closing)) return true;
   if (compact.length <= 24 && GROUP_INTERNAL_ACK_RE.test(trimmed)) {
     return true;
   }

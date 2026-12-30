@@ -36,6 +36,21 @@ export function needsTopicReview(current:string, recent:readonly string[], reply
 // 只否决能明确判断的对象冲突，不凭词频决定该给客户什么操作。
 export function customerGoalConflict(current: string, recent: readonly string[], answer: string) {
   const goal = [...recent, current].join(' ');
+  if (goal.includes('货位') && /药品名称|药品名|药名/.test(answer) &&
+      /(?:货位|存放位置).{0,18}(?:填|写|加|放|录).{0,8}(?:药品名|药名)|(?:药品名|药名).{0,10}(?:填|写|加|放|录).{0,8}货位/.test(answer))
+    return '不能建议把货位写入药品名称，货位管理入口需核实';
+  if (current.includes('未对码') && !/医保|标识码|前七位|前7位/.test(current) &&
+      /医保对码|医保编码|前7位|前七位|标识码/.test(answer))
+    return '仅凭未对码不能判断是医保编码还是药品标识码，不能要求修改档案';
+  if (/【药房】(?:菜单)?(?:[，,、→\s-]|进入|左侧|点击|打开|选择|找到|的)*【库存信息】/.test(answer))
+    return '库存信息属于库存模块，不要从药房进入库存信息';
+  if (goal.includes('标识码') && /序列号|系列号/.test(goal) &&
+      /拼接|拼成|拼起来|拼到一起|连起来|组合成|合在一起|相加|加上序列号/.test(answer) &&
+      !/不要拼|不能拼|不可拼|别拼/.test(answer))
+    return '不能从药品档案前七位的说明推导出完整追溯码的拼接方式';
+  if (/检验结果|化验结果|血常规|试剂卡|血球仪|检验报告/.test(current) &&
+      !/小票|处方|病历|挂号/.test(current) && /小票|打印处方|打印病历|【挂号预约】/.test(answer))
+    return '检验报告不能套用其他单据的打印入口';
   if ((goal.includes('注射器') || goal.includes('输液器')) && goal.includes('追溯码') &&
       /必须|强制|系统会要求|不需要采|不用采|取消勾选|关闭拦截|就能正常/.test(answer))
     return '注射器、输液器有码可以采集，不推断强制采码、不指导关闭拦截或承诺结账成功';

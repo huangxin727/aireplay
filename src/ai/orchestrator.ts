@@ -654,6 +654,13 @@ export class ReplyOrchestrator {
       } catch (err) {
         return handoff(`截图视觉分析失败: ${err instanceof Error ? err.message : String(err)}`);
       }
+      // 远程控制界面不能进入知识检索、附件复用或后续模型。交接时只说明风险。
+      const screen = [vision.pageTitle, vision.state, vision.summary, vision.errorText, vision.popupErrorText].join(' ');
+      if (/ToDesk|向日葵|远程控制/i.test(screen) && /临时密码|设备代码|识别码|远程控制|连接码/.test(screen)) {
+        return handoff('检测到远程控制画面，已隐藏访问凭据，请通过授权渠道核实', [], undefined, {
+          replyText: '请先隐藏远程码和密码，不要在群里发送。我请售后通过私密渠道协助核对。',
+        });
+      }
       currentFrustration = computeFrustration(vision);
       currentMatchedIncidents = computeMatchedIncidents(vision);
       syncTelemetry();

@@ -7,6 +7,15 @@ import {missingSavedPrescription} from './targetedQuestions.js';
 const drugSearch = /(?:药.*(?:搜不到|找不到|查不到|搜索不到)|(?:搜不到|找不到|查不到|搜索不到).*药)/;
 const stockReturn = /退费|钱.*退|退了钱|退过钱|退了款/;
 
+// 两个软件页面的包装数量对照，不据此推算疗程或用药剂量。
+export function comparesBillQuantity(text: string): boolean {
+  if (!text.includes('处方') || !text.includes('收费') || /给(?:病人|患者)|该发|能发|拿几|开几|打几|治疗|诊断|医嘱/.test(text)) return false;
+  if (/剂量|用药|用法|用量|怎么开|吃|服用|注射|几次|几天|能用|能开|该开|应该开|合理吗|过敏|禁忌|相互作用|不良反应/.test(text)) return false;
+  const packs = text.match(/[零一二两三四五六七八九十百\d]+(?:瓶|盒|袋|支|包|板)/g);
+  return /数量.{0,5}(?:不对|不一致|对不上|多了|重复)|多出一行|多了一行/.test(text) ||
+    (!!packs && packs.length >= 2 && /显示|变成|变为|多收|多了|重复/.test(text));
+}
+
 export function isSoftwarePrescription(text: string): boolean {
   return /处方/.test(text) && (
     missingSavedPrescription(text) ||

@@ -275,3 +275,29 @@ test('visionDynamicChecklist=false：支持按轮次与配置级秒级回退旧�
   assert.equal(typeof envCfg.vision.visionDynamicChecklist, 'boolean');
   assert.equal(typeof envCfg.ai.visionDynamicChecklist, 'boolean');
 });
+
+test('R01 跨页对照只传一次图片，保留两页行差异，检验按钮可识别', async () => {
+  let calls = 0;
+  const analyzer = new OpenAiVisionAnalyzer(makeVisionConfig(), async ({systemPrompt, userContent}) => {
+    calls++;
+    assert.equal(userContent.filter(item=>item.type==='image_url').length, 2);
+    assert.match(systemPrompt,/同款行数/);
+    return JSON.stringify({module:'收费与药房', page:'收费单', state:'待收', difference:'收费两行，处方一行', issueType:'user_operation'});
+  });
+  const result = await analyzer.analyze({images:[DUMMY_IMG, DUMMY_IMG],userText:'你好'});
+  assert.equal(calls,1);
+  assert.equal(result.difference,'收费两行，处方一行');
+  const report = new OpenAiVisionAnalyzer(makeVisionConfig(), async () => JSON.stringify({
+    module:'检验',state:'结果已显示',visibleActions:['打印报告','查看检测','其他'],issueType:'user_operation'
+  }));
+  assert.deepEqual((await report.analyze({images:[DUMMY_IMG]})).visibleActions,['打印报告','查看检测']);
+});
+
+test('R28 自验证率两项均明确时不重复看图，缺字段、报错或冲突保留精读', () => {
+  const facts: VisionAnalysis = {module:'医保与追溯码',page:'码上放心',pageTitle:'药品品种数据概况',
+    issueType:'user_operation',state:'入库自验证率 95% 出库自验证率 97.1%',summary:'',errorText:'',reason:''};
+  assert.equal(shouldRunStage2Vision(facts),false);
+  for(const change of [{state:'入库自验证率 出库自验证率'},{state:'出库自验证率'},{conflict:true},{errorText:'上传失败'},{disabledOrMissingControls:['保存']}]){
+    assert.equal(shouldRunStage2Vision({...facts,...change}),true);
+  }
+});

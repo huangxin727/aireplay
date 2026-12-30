@@ -24,7 +24,7 @@ export type ClinicIssueType = 'user_operation' | 'system_bug' | 'need_more_info'
 
 export const pages = ['采购入库','库存信息','零售收费','收费单','药房','问诊','处方打印','打印设置','医保对码','码上放心','GSP验收记录','登录','未知'] as const;
 export const terminals = ['手机','电脑','网页','未知'] as const;
-export const actionLabels = ['修改','编辑','审核','反审核','保存','提交','打印','测试打印','预览','删除','作废','新增','入库','退货','扫码','收费','退费','查看','返回','确定','取消','绑定','同步','导出'] as const;
+export const actionLabels = ['修改','编辑','审核','反审核','保存','提交','打印','测试打印','预览','删除','作废','新增','入库','退货','扫码','收费','退费','查看','返回','确定','取消','绑定','同步','导出','打印报告','查看报告','查看检测','查看结果'] as const;
 export const stepTransitions = ['same_page', 'next_step', 'switched_page', 'unrelated'] as const;
 
 export interface PreviousVisualContext {
@@ -165,7 +165,7 @@ export function getModuleVisualChecklist(module?: string): VisualChecklist | und
 
 /** 视觉返回 JSON Schema 模板（供核心协议与各模块清单共用） */
 export const VISION_JSON_SCHEMA_PROMPT = [
-  '请严格按以下 JSON 格式输出诊断结果：',
+  '以下是可用字段的含义，按核心协议省略无内容的字段。报错只写一次，弹窗用 popupErrorText。',
   '{',
   '  "module": "定位到的光谱云诊菜单或功能模块（从以下准确选择：安装和登录、管理菜单、库存管理、挂号预约、问诊、收费与药房、营销、统计、医保与追溯码；看不出填 未知。注意：码上放心属于医保与追溯码；门诊挂号凭证/排队小票实物照属于挂号预约）",',
   '  "pageTitle": "截图中真实可见的页面标题、弹窗标题、实体票种或菜单面包屑原文（不受固定列表限制，完整准确提取，看不出留空）",',
@@ -184,7 +184,7 @@ export const VISION_JSON_SCHEMA_PROMPT = [
   '  "errorText": "截图中出现的报错弹窗、红色校验提示或异常提示文字原文（没有则留空字符串）",',
   '  "issueType": "user_operation | system_bug | need_more_info | unknown",',
   '  "summary": "用一句话概括客户在哪个页面遇到了什么现象（包含关键按钮/字段/报错词，便于检索操作手册）",',
-  '  "reason": "简短说明为什么判定为操作问题或系统问题"',
+  '  "reason": "只在系统异常且有补充依据时填写"',
   '}',
 ].join('\n');
 
@@ -193,7 +193,8 @@ export const LEGACY_VISION_SYSTEM_PROMPT = buildLegacyVisionSystemPrompt(VISION_
 
 /** Stage 1 轻定位 Prompt（不含跨模块特例，聚焦快速识别 module/pageTitle/terminal/hasErrorPopup/issueType） */
 export function buildStage1Prompt(): string {
-  return buildVisionSystemPrompt(VISION_JSON_SCHEMA_PROMPT);
+  return buildVisionSystemPrompt(VISION_JSON_SCHEMA_PROMPT) +
+    '\n若图中有明确的当前页、选中项、报错、可见操作和状态，一次读全。码上放心区分入库与出库自验证率，库存悬浮框区分禁售和锁定，打印设置保留当前勾选项。无关行请忽略。';
 }
 
 /** Stage 2 按模块精读 Prompt（附带 Stage 1 定位锚点与命中模块专属检查清单） */
@@ -262,6 +263,14 @@ export function shouldRunStage2Vision(
   if (!effectiveChecklist) return false;
   if (!COMPLEX_VISION_MODULES.has(effectiveChecklist.module)) return false;
   if (stage1.issueType === 'need_more_info') return false;
+  // 只在已读清的查询页省去二次精读。单据写操作、异常、关键控件缺失仍需原清单。
+  if (stage1.issueType === 'user_operation' && !stage1.conflict && !stage1.hasErrorPopup &&
+      !stage1.errorText && !stage1.popupErrorText && !stage1.formAnomaly && !stage1.disabledOrMissingControls?.length &&
+      stage1.stepTransition !== 'unrelated' && stage1.state && stage1.pageTitle) {
+    if (stage1.page === '码上放心' && stage1.pageTitle.includes('药品品种数据概况') &&
+        /入库自验证率[：:\s]*\d+(?:\.\d+)?%/.test(stage1.state) &&
+        /出库自验证率[：:\s]*\d+(?:\.\d+)?%/.test(stage1.state)) return false;
+  }
   const isStaticGuide =
     STATIC_ILLUSTRATION_RE.test(`${stage1.pageTitle ?? ''} ${stage1.summary}`) &&
     !stage1.hasErrorPopup &&
@@ -459,12 +468,14 @@ export class OpenAiVisionAnalyzer implements VisionAnalyzer {
     } else {
       // 快路径（覆盖 ~80% 场景）：前置预测命中 4 个复杂模块时仅拼装该模块清单执行 1 次调用
       const predicted = predictVisionModule(input.userText, input.previousVisual);
-      if (predicted) {
-        const fastPrompt = buildVisionSystemPrompt(VISION_JSON_SCHEMA_PROMPT, predicted);
+      if (predicted || input.images.length > 1) {
+        // 多图同时对照时一次提供跨页核对项，避免整批图片再次上传和重复解码。
+        const fastPrompt = predicted ? buildVisionSystemPrompt(VISION_JSON_SCHEMA_PROMPT, predicted) : LEGACY_VISION_SYSTEM_PROMPT;
         const fastRaw = await this.runCompletion(1, fastPrompt, userContent, baseTimeout);
         result = parseVision(fastRaw, input.images.length);
       } else {
         // 两阶段兜底（仅纯发图无文字且无上轮复杂模块时触发）：Stage 1 轻定位 -> 命中复杂模块再跑 Stage 2 精读
+        const started = Date.now();
         const stage1Raw = await this.runCompletion(
           1,
           buildStage1Prompt(),
@@ -476,7 +487,8 @@ export class OpenAiVisionAnalyzer implements VisionAnalyzer {
 
         const matchedComplex = resolveComplexModuleFromStage1(result);
         const checklist = matchedComplex ? MODULE_VISUAL_CHECKLISTS[matchedComplex] : undefined;
-        if (checklist && shouldRunStage2Vision(result, checklist)) {
+        const remaining = baseTimeout - (Date.now() - started);
+        if (checklist && remaining > 0 && shouldRunStage2Vision(result, checklist)) {
           const stage2Content: OpenAI.Chat.Completions.ChatCompletionContentPart[] = [
             {
               type: 'text',
@@ -493,7 +505,7 @@ export class OpenAiVisionAnalyzer implements VisionAnalyzer {
               2,
               buildStage2Prompt(checklist, result),
               stage2Content,
-              baseTimeout,
+              remaining,
             );
             const stage2Parsed = parseVision(stage2Raw, input.images.length);
             result = mergeVisionStageResults(result, stage2Parsed);

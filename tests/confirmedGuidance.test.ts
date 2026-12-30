@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { confirmedGuidance, renewalRequest } from '../src/ai/confirmedGuidance.js';
 import { ReplyOrchestrator } from '../src/ai/orchestrator.js';
+import { stockScreenGuide } from '../src/ai/stockScreenGuide.js';
 import type { VisionAnalysis } from '../src/ai/vision.js';
 import { loadConfig } from '../src/config/env.js';
 import { KnowledgeBaseRetriever } from '../src/kb/retriever.js';
@@ -321,4 +322,124 @@ test('R34 有码采集，手机卡住重启后仍失败转人工，电脑不套�
   assert.equal((await again('是的')).action, 'handoff');
   assert.notEqual(confirmedGuidance({text:'电脑上输液器追溯码点不动'})?.id,'R34');
   assert.notEqual(confirmedGuidance({text:'注射器追溯码点不动，手机已经扣款'})?.id,'R34');
+});
+
+test('R35 问诊关联→已有项目导入→没有订单核对账号，不把检查项目当诊断',async()=>{
+  const ask=conversation();
+  assert.match((await ask('我今天化验了一个病人，但是写问诊还是看不到化验结果，是不是没对接好')).replyText!,/问诊.*检验.*关联/);
+  assert.match((await ask('化验的甲流，C反应，支原体')).replyText!,/右下角.*从光谱检验单导入/);
+  assert.match((await ask('没有对应的订单')).replyText!,/管理.*诊所设置.*账号/);
+  assert.match((await conversation()('能在云诊下单做POCT检测吗')).replyText!,/不能直接下单/);
+});
+
+test('R35 设备检测和报告打印归 POCT，不能让客户去设置云诊打印机',async()=>{
+  const ask=conversation();
+  const v=screen({pageTitle:'检测页',state:'SAA+CRP已完成，血常规(五分类)等待中',module:'未知'});
+  const d=await ask('试剂卡出来了，但是一直显示是检测中，然后结果打印不出来，什么原因',v);
+  assert.match(d.replyText!,/血常规.*等待中.*POCT 售后/);
+  assert.doesNotMatch(d.replyText!,/重检|打印机|问诊|绑定/);
+  const other=conversation();
+  assert.match((await other('测血常规跟C反应蛋白这个结果出不来')).replyText!,/检测仪.*云诊/);
+  assert.match((await other('以前这个黄灯都不亮啊。')).replyText!,/POCT 售后/);
+  assert.match((await other('前面那个患者都出不来。没打印出来呀。')).replyText!,/打印情况/);
+});
+
+test('R36 手机待收单多出的可编辑行才长按删除，不能删除转人工',async()=>{
+  const ask=conversation();
+  const v=screen({module:'收费',terminal:'手机',pageTitle:'问诊收费',state:'待收，同款药品两行各1瓶，第二行可编辑',difference:'原处方只有一行1瓶'});
+  const d=await ask('你好\n老师',v);
+  assert.match(d.replyText!,/长按.*可编辑.*保留原处方/);
+  assert.equal((await ask('这个病人我开处方开了一瓶，收费时候显示两瓶怎么回事，删不掉')).action,'handoff');
+  assert.equal((await conversation()('已收费，处方数量不对，收费数量不一致',v)).action,'handoff');
+  assert.equal((await conversation()('处方开一瓶收费显示两瓶，可以给病人吃两瓶吗')).action,'handoff');
+  const n=await conversation()('处方开一瓶收费显示两瓶怎么办');
+  assert.doesNotMatch(n.replyText!,/长按|退费/);
+  assert.match(n.replyText!,/待收/);
+});
+
+test('R37 出库不是只能扫码，区分零售、处方与内部领用',async()=>{
+  const ask=conversation();
+  const d=await ask('这个系统只能入库不能出库吗?');
+  assert.match(d.replyText!,/零售.*处方.*领用/);
+  assert.doesNotMatch(d.replyText!,/报损/);
+  assert.match((await ask('哦,好的,谢谢,原来必须用扫码枪扫出库')).replyText!,/不用扫码枪.*搜索药品/);
+  assert.match((await ask('卖药时,以及处方发药时,可以用吗?')).replyText!,/零售.*药房.*发药单/);
+  assert.match((await ask('内部领用怎么出库')).replyText!,/新增领用.*领用人/);
+  for (const text of ['扫码枪扫不出来','扫码枪怎么设置','出库怎么上传追溯码','采购入库扫码枪能用吗'])
+    assert.notEqual(confirmedGuidance({text})?.id,'R37');
+});
+
+test('R36 跨页矛盾、电脑或仅单行数量不同不指引长按，远程凭据不进入后续生成', async () => {
+  const text = '处方开了一瓶收费显示两瓶怎么回事';
+  const image = screen({terminal:'手机', state:'待收，同款两行，第二行可编辑', difference:'处方一行'});
+  for (const other of [{conflict:true}, {terminal:'电脑' as const}, {state:'待收，单行两瓶可编辑'}]) {
+    const step = confirmedGuidance({text, image:{...image,...other}});
+    if (step && 'text' in step) assert.doesNotMatch(step.text, /长按/);
+  }
+  const d = await conversation()('有呢',screen({pageTitle:'ToDesk 远程控制',summary:'设备代码和临时密码 SensitiveValue'}));
+  assert.equal(d.action,'handoff');
+  assert.doesNotMatch(JSON.stringify(d), /SensitiveValue/);
+});
+
+test('R35 检测页换到仪器报告不询问云诊打印机，换题时不带入设备问题',async()=>{
+  const ask=conversation();
+  await ask('试剂卡出来了，一直显示检测中',screen({pageTitle:'检测页',state:'血常规等待中'}));
+  const d=await ask('结果出来了，打不出打印报告',screen({
+    module:'未知',pageTitle:'血球仪',visibleActions:['打印报告'],stepTransition:'unrelated',
+  }));
+  assert.match(d.replyText!,/仪器已有结果.*POCT/);
+  assert.notEqual((await ask('怎么打印挂号小票')).workflowIds?.[0],'R35');
+});
+
+test('R36 手机双图已能看出处方一行、待收同款两行，编辑状态未读出也只给有条件的引导',async()=>{
+  const d=await conversation()('你好\n老师',screen({
+    terminal:'手机', pageTitle:'收费单', state:'待收；问诊页已诊，成药处方1行1瓶；收费单同款药2行各1瓶',
+    difference:'图1收费单2行各1瓶；图2问诊处方仅1行1瓶',visibleActions:['修改','收费']
+  }));
+  assert.match(d.replyText!,/处方.*一行.*待收.*两行.*如果确认.*长按.*可编辑/);
+  assert.doesNotMatch(d.replyText!,/第二行|能编辑吗/);
+});
+
+test('R35 未明确检验结果的对接要求不能套用检验单导入',()=>{
+  for (const text of ['码上放心还有poct都对接一下','poct怎么绑定','怎么对接poct']) {
+    const step=confirmedGuidance({text});
+    if (step && 'text' in step) assert.doesNotMatch(step.text,/从光谱检验单导入|关联这位患者/);
+  }
+});
+
+test('R13 包装序列号与标识码不能按档案前缀推导拼码操作',async()=>{
+  const d=await conversation()('瓶盖追溯码扫不出，是输标识码还是序列号？', screen({module:'医保与追溯码',summary:'药品外包装'}));
+  assert.equal(d.action,'handoff');
+  assert.doesNotMatch(d.replyText!,/拼起来|拼成|拼接成/);
+});
+
+test('R01 退费后已追问过退药，改问查码时不重复询问',async()=>{
+  const ask=conversation();
+  await ask('退费后码没有回到库存里面，库存里面有药但没有码了咋办？');
+  const d=await ask('退回的追溯码在哪里能查到',screen({page:'库存信息'}));
+  assert.doesNotMatch(d.replyText!,/只在收费|还是也在药房/);
+});
+
+test('R01 客户只问未售出的码，不能从采集数为零推断漏采或建议补录',()=>{
+  const d = stockScreenGuide('没有呀，看不见没有售出的追溯码！？', '', screen({
+    page:'库存信息',terminal:'电脑',summary:'库存信息列表',state:'追溯码数量0',
+  }));
+  assert.ok(d && 'text' in d);
+  assert.match(d.text,/批次信息.*采集记录.*不能判断/);
+  assert.doesNotMatch(d.text,/直接补|没扫过|未售出筛选/);
+});
+
+test('R01 结束致谢不继续检索配图，致谢中有新问题仍接续',async()=>{
+  for(const text of ['好的谢谢,麻烦你了','哦哦\n那就这样吧']) {
+    const d = await conversation(['怎样查采集记录','请核对批次信息。'])(text);
+    assert.equal(d.action,'silent');
+  }
+  assert.equal((await conversation()('哦，好的，谢谢，原来必须用扫码枪扫出库')).action,'reply');
+});
+
+test('R08 追问扣库存和上传同时说明两套前提，不假定诊所已绑定',async()=>{
+  const ask=conversation(['显示未对码','先别修改档案。']);
+  const d=await ask('录入系统的追溯码可以扣除库存直接上传到码上放心平台吗？');
+  assert.match(d.replyText!,/发药出库.*单独录入追溯码不会扣库存.*绑定.*开启.*已收费且已采码.*关闭.*上传记录/);
+  assert.notEqual(confirmedGuidance({text:'发药后库存没扣，追溯码上传失败'})?.id,'R08');
 });

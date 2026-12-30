@@ -567,3 +567,20 @@ test('R01 长步骤更换问候语仍能识别重复，允许相同菜单下的�
   const path = '【管理】→【诊所设置】→【POCT设置】';
   assert.equal(repeatsInstructions(path + steps, path + steps + '【问诊】→【检验】' + steps), true);
 });
+
+test('R01 库存信息不能从药房进入，不能依药品标识码提示自行拼码',()=>{
+  assert.ok(customerGoalConflict('这款药未对码',[],'点击顶部菜单【药房】，进入左侧【库存信息】。'));
+  assert.equal(customerGoalConflict('怎么核实库存',[],'进入【库存】→【库存信息】。'),undefined);
+  assert.ok(customerGoalConflict('输标识码还是序列号？',[], '标识码和序列号拼起来就可以了。'));
+});
+
+test('R01 缺少对象时不能用未对码推断缺失的字段',()=>{
+  assert.ok(customerGoalConflict('新录药品显示未对码',[], '补填追溯码标识码前7位。'));
+  assert.ok(customerGoalConflict('新录药品显示未对码',[], '进入医保对码。'));
+});
+
+test('R01 询问库存货位不能建议修改药名',()=>{
+  assert.ok(customerGoalConflict('库存资料里没有货位这一栏',[], '可以在建档时把货位信息直接填在药品名称或备注里做个区分。'));
+  assert.ok(customerGoalConflict('怎么填',['没有货位'], '在药名后面加上货位。'));
+  assert.equal(customerGoalConflict('库存没有货位',[], '先按药品名称搜索。'),undefined);
+});

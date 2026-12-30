@@ -318,6 +318,11 @@ const guides = {
     text: '【库存详情】里的标识码只用于识别药品。要看每盒的记录，请切换到【批次信息】，找到对应批次，点【追溯码】列的数字，核对已采集数量。',
     related: '入库追溯码',
   },
+  collectedCodes: {
+    ...trace,
+    question: false,
+    text: '在【库存信息】点药品名称，打开【批次信息】，点对应批次【追溯码】列的数字，可核对采集记录。仅凭采集数量不能判断哪些没卖出，先别重复补扫。',
+  },
   collect: {
     id: '入库追溯码',
     question: false,
@@ -516,6 +521,11 @@ export function stockScreenGuide(text: string, prior = '', v?: VisionAnalysis): 
     return;
   const note = [v?.popupErrorText, v?.errorText, v?.formAnomaly, v?.state].join(' ');
   if (/权限|锁定|重复入库|已销售|已出库|错绑|已关联其他|重复采集|已使用/.test(note)) return;
+  // R01 只读核对采集记录。未确认可否筛选未售出码，不能从数量为零推断应补录。
+  if (v?.page === '库存信息' && !v.hasErrorPopup && !v.errorText && !v.popupErrorText &&
+      t.includes('追溯码') && /未售出|没有售出|没卖出|未销售/.test(t) &&
+      /看|查|找/.test(t) && !/采集|补扫|上传|筛选|入库|录入/.test(t))
+    return guides.collectedCodes;
   if (
     v?.page === '采购入库' &&
     /取消发货|没发货|没有发过来|货没到/.test(t) &&

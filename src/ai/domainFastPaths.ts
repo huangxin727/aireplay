@@ -1111,6 +1111,13 @@ export async function runPostVisionDomainFastPaths(
     ) {
       vision = { ...vision, conflict: false };
     }
+    // R35 从检测小程序切到分析仪。只延续设备问题，不推断两张图是同一患者。
+    if (vision.stepTransition === 'unrelated' && !vision.conflict && !ctx.speakerSwitched &&
+        !ctx.topicReset && !ctx.resumed && prevDiagnosis?.workflowId === 'R35' &&
+        /结果|检测|报告/.test(ctx.inputUserText) &&
+        (vision.visibleActions?.includes('打印报告') || /血球仪|分析仪|检测中/.test(vision.summary))) {
+      vision = { ...vision, stepTransition: 'switched_page' };
+    }
     // 上传失败后补发验证数量表，即使看不到页眉也可继续解释两列含义。
     if (
       vision.stepTransition === 'unrelated' &&
@@ -2440,7 +2447,13 @@ export async function buildRagContextAndDraft(
   }
   if (hits.length > 0) {
     contextParts.push(
-      hits.map((h, idx) => `[资料${idx + 1} | 来源:${h.item.source} | 相关度:${h.score}]\n${h.item.content}`).join('\n\n'),
+      // 编号和正文与独立复核共用，避免引用标题或例题后再发一次请求纠偏。
+      hits.map((h, idx) => {
+        const title = h.item.question?.trim();
+        const body = sources[idx] ?? sourceText(h);
+        const scope = title && !body.startsWith(title) ? ' | 适用问题:' + title : '';
+        return `[资料${idx + 1} | 来源:${h.item.source}${scope}]\n${body}`;
+      }).join('\n\n'),
     );
   }
 

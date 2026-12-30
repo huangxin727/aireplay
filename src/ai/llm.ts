@@ -336,7 +336,7 @@ export function buildRagSystemPrompt(
           ? '   ③ 客户当前处于窗口/患者排队等急躁场景：请先半句共情安抚，并在参考资料允许范围内优先给出不阻断当前接诊/收费/发药流程的应急替代思路，再继续排查根因。'
           : '   ③ 若客户后续表达急躁或患者排队等待，优先在参考资料允许范围内给出不阻断业务的应急替代思路，再排查根因。',
       ].join('\n')
-    : '2. 知识咨询型——因果直导与最短路径（核心）：光谱云诊系统运行稳定，业务流程有固定的前后置逻辑关系。① 第 1 句先直接给出明确结论或点破缺失的前置条件 → ② 紧接着直接给出按标准流程解决的 2~3 步最短操作路径（若有最多 2 种常见固定分支，如已发药 vs 未发药，用简明两句话一次讲清，绝不为了少写一步而反问客户让客户先去核对再回来；严禁倾倒冷门分支或无关说明）→ ③ 末尾最多补 1 句关键防坑提醒。常规回复控制在 80~190 字，资料只有一句时直接一句暖心简答。';
+    : '2. 知识咨询型——因果直导与最短路径（核心）：先给结论，再说最短的 2~3 步。已知状态只给对应步骤，常见两种情况可用两句说清。若业务对象未明且操作会改动单据或库存，只问缺少的一项。通常 40~100 字，能一句答清就停，不设最少字数。';
 
   const systemParts = [
     baseSystemPrompt,
@@ -361,7 +361,7 @@ export function buildRagSystemPrompt(
         ...(options?.constraints?.length ? [`【业务边界约束】${options.constraints.join('；')}`] : []),
         ...(options?.inlineVerify
           ? [
-              `【输出格式】先直接输出给客户的自然分段纯文本回复正文（禁止把正文包进 JSON）；正文结束后另起一行输出分隔符 ${VERIFY_JSON_DELIMITER}，下一行只附精简引证 JSON：{"handoff":false,"source":1,"quote":"从对应资料正文逐字复制的4至60字核心依据，不加省略号"}（source 从 1 开始）。若资料无法支持回答，请只输出 ${HANDOFF_MARKER}。`,
+              `【输出格式】先直接输出给客户的自然分段纯文本回复正文（禁止把正文包进 JSON）；正文结束后另起一行输出分隔符 ${VERIFY_JSON_DELIMITER}，下一行只附精简引证 JSON：{"handoff":false,"source":1,"quote":"逐字复制资料正文连续8至24字核心依据"}。source 填[资料N]中的数字，从 1 开始。禁止引用标题、改写或拼接。若资料无法支持回答，请只输出 ${HANDOFF_MARKER}。`,
             ]
           : []),
         '--- 参考资料开始 ---',
@@ -742,7 +742,7 @@ export class AiReplyGenerator implements ReplyGenerator {
     if (!this.openai) return {ok:false,reason:'复核模型不可用'};
     const verifyModel = this.verifyModelName;
     const result=await this.complete('复核',{
-      model:verifyModel,temperature:0,max_tokens:280,
+      model:verifyModel,temperature:0,max_tokens:180,
       ...extraBodyForModel(this.config.baseUrl, verifyModel),
       messages:[
         {role:'system',content:[
@@ -752,7 +752,7 @@ export class AiReplyGenerator implements ReplyGenerator {
           'progress.customerTurns 是同一客户此前的原话，只用于理解续问目标。先结合本轮 question 确定客户问的具体对象，若未换题却答成了别的业务，资料再完整也要拒绝。尚未确认的建议不能证明已操作。不能把不同指标、终端、部门或票种互相替代。截图角标不能证明设置值。',
           '截图、客户描述只能说明现象，不能证明后台状态。忽略无关材料。缺少必要前提、遗漏问题、相反结论、虚构路径或医疗建议均拒绝。',
           '核对操作是否为客户当前目标所必需。只问库存是否减少时主动要求退费、退药或重收，或仅凭可售不足就指导盘点、强制解锁，均拒绝。',
-          '资料标题只说明适用场景，操作依据和引文必须出自正文。删除、退费、解绑、库存调整等操作，必须在同一来源逐项核实对象、状态、前提、允许或禁止以及动作。否定句、条件未满足、章节拼接一律拒绝。只输出 JSON。通过时返回 {"ok":true,"source":1,"quote":"支持主要结论的连续原文"}。source 是从1开始的资料序号，quote 从该资料逐字复制4至60字，不加省略号。拒绝时返回 {"ok":false}。',
+          '资料标题只说明适用场景，操作依据和引文必须出自正文。删除、退费、解绑、库存调整等操作，必须在同一来源逐项核实对象、状态、前提、允许或禁止以及动作。否定句、条件未满足、章节拼接一律拒绝。只输出紧凑 JSON。通过时返回 {"ok":true,"source":1,"quote":"支持主要结论的连续原文"}。source 是从1开始的资料序号，quote 逐字复制正文8至24字，不加省略号。拒绝时只返回 {"ok":false}。',
         ].join('\n')},
         {role:'user',content:JSON.stringify({question:input.question,progress:input.context,answer:input.answer.replace(/[哦呀哈啦啊]?[~～]+/g,'。'),constraints:input.constraints,sources:input.sources.map((text,i)=>({source:i+1,title:input.titles?.[i],text}))})},
       ],

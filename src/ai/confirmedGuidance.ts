@@ -3,9 +3,10 @@ import { serviceRules } from '../domain/confirmedRules.js';
 import { missedCode, soldMedicine, traceCode } from '../domain/traceability.js';
 import type { SessionDiagnosisState } from '../store/memoryStore.js';
 import type { VisionAnalysis } from './vision.js';
+import { episodeGuidance } from './episodeGuidance.js';
 
 type Rule = keyof typeof serviceRules;
-type Advice = { id: Rule; text: string; slot?: 'traceDeletePage' | 'actionGoal' } | { id: Rule; reason: string; notice: string };
+export type Advice = { id: Rule; text: string; slot?: 'traceDeletePage' | 'actionGoal' | 'labLocation' | 'billRows' } | { id: Rule; reason: string; notice: string };
 const answer = (id: Rule, text: string): Advice => ({ id, text });
 const matches = (text: string, ...terms: string[]) => mentions(text, terms);
 
@@ -66,7 +67,7 @@ export function renewalRequest(t: string) {
   );
 }
 
-interface Turn {
+export interface Turn {
   text: string;
   previous?: string;
   state?: SessionDiagnosisState;
@@ -449,6 +450,10 @@ export function confirmedGuidance({ text, previous = '', state, image }: Turn): 
   const remove = deletion(t, previous, state, image);
   if (remove) return remove;
   if (image?.hasErrorPopup || image?.popupErrorText || image?.errorText) return;
+  if (t.includes('追溯码') && t.includes('上传') && t.includes('库存') && /扣|减少/.test(t) &&
+      !/入库|退货|退药|退费|失败|漏扫|漏采|没扣|不扣|不减|没有减少|重复|冲销|报损|领用/.test(t) &&
+      (!image || !/采购|入库/.test([image.pageTitle,image.page,image.state].join(' '))))
+    return answer('R08', serviceRules.R08.stock);
   const consumable = consumableScan(t, state, image);
   if (consumable) return consumable;
   const lookup=lookupGuide(t,previous,state,image);
@@ -465,5 +470,6 @@ export function confirmedGuidance({ text, previous = '', state, image }: Turn): 
   if (separatePrescriptions(t)) {
     return answer('R21', serviceRules.R21.start + (printTogether ? serviceRules.R21.print : ''));
   }
-  return retail(t, previous, state, image) ?? stock(t, state, image);
+  return retail(t, previous, state, image) ?? stock(t, state, image) ??
+    episodeGuidance({text:t, previous, state:state?.fromStaff ? undefined : state, image});
 }
