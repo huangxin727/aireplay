@@ -1,3 +1,4 @@
+import { labMeaning } from './turnBoundary.js';
 import { comparesBillQuantity, isSoftwarePrescription } from './clinicIntent.js';
 import { separatePrescriptions } from './confirmedGuidance.js';
 import { mentions } from '../domain/supportPolicy.js';
@@ -172,6 +173,7 @@ export function evaluateMessageGuard(
   }
 
   const compact = normalized.replace(/\s/g, '');
+  if (labMeaning(compact)) return {shouldHandoff:true,reason:'客户询问检验指标含义，需由专业人员解释，不进入开单流程'};
   // 原单被删除后，收费与发药状态不确定，不能直接让客户重开处方。
   if (/库存不足|缺货|没有库存/.test(compact) && /删掉了|删了|删除了|已删除|已经删除/.test(compact) &&
       /新增处方|修改处方|重新开|再开处方|重开处方/.test(compact)) {

@@ -342,6 +342,7 @@ export function buildRagSystemPrompt(
     baseSystemPrompt,
     CLINIC_SYSTEM_MENU_MAP,
     GOLDEN_STYLE_EXAMPLES,
+    '以客户本轮的操作目标为准，区分补充、纠正和独立新问题。独立新问题不要附带上轮的菜单、视频或步骤。客户未说明要修改数据时不提供写操作。客户说没有耗材、没有记录或看不到字段，不能由此断定分类错误或引导重新建档。图片中的姓名不复述。金额差异未核实订单和扣款前禁止指示改实收、补交或再次付款。',
   ];
 
   if (knowledgeContext) {
@@ -770,9 +771,9 @@ export class AiReplyGenerator implements ReplyGenerator {
       extraBody: extraBodyForModel(this.config.baseUrl, model),
       maxSteps: feedback ? 2 : 3, maxCalls: feedback ? 1 : 3,
       totalTimeoutMs: Math.min(this.config.timeoutMs, feedback ? 3400 : 6500),
-      // 读过一条规则后仍可补查进度或换词检索。沿用原有总时限和三次工具上限。
+      // 同一步已经读取进度及正式资料时直接选择依据，单独的未命中检索仍能换词。
       finalize: feedback ? {after:'inspect_progress',instruction:'只输出排障进度 JSON，不确定返回 {}。'} :
-        {instruction:'查阅结束。按约定 JSON 选择实际读过的依据或已核实缺失的问题键。无依据返回 {"ids":[]}。'},
+        {afterProgressAndRead:true,instruction:'查阅结束。按约定 JSON 选择实际读过的依据或已核实缺失的问题键。无依据返回 {"ids":[]}。'},
     });
   }
 
@@ -1140,7 +1141,7 @@ export interface ToolCallingLoopInput {
   maxSteps?: number;
   maxCalls?: number;
   /** 设定 after 时提前结束查证，否则在步数或调用预算用尽时要求作出选择。 */
-  finalize?: {after?:string; instruction:string};
+  finalize?: {after?:string; afterProgressAndRead?:boolean; instruction:string};
   totalTimeoutMs?: number;
   /** 单步模型调用或工具执行超时毫秒数（默认 8000ms） */
   stepTimeoutMs?: number;
@@ -1223,7 +1224,10 @@ export async function runToolCallingLoop(
   for (let step = 1; step <= maxSteps; step += 1) {
     const timeout = remaining();
     if (timeout <= 0) return {content:'', stepsUsed:step-1, exhaustedMaxSteps:false, timedOut:true, toolCalls};
-    const finalize = input.finalize && step>1 && (step===maxSteps || toolCalls.length>=maxCalls ||
+    const ready = input.finalize?.afterProgressAndRead &&
+      toolCalls.some(c=>c.toolName==='inspect_progress' && !c.error && c.result && !c.result.includes('"error":')) &&
+      toolCalls.some(c=>c.toolName==='read_reference' && !c.error && c.result?.includes('"text":'));
+    const finalize = input.finalize && step>1 && (ready || step===maxSteps || toolCalls.length>=maxCalls ||
       toolCalls.some(call=>call.toolName===input.finalize?.after && !call.error));
     const body: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
       model: input.model,

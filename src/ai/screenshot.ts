@@ -170,6 +170,7 @@ export function screenshotData(v: VisionAnalysis, prev?: { page?: string; state?
     ...(v.pageTitle ? { 页面标题: v.pageTitle } : {}),
     终端: v.terminal,
     状态: v.state,
+    ...(v.bill ? {当前收费单:v.bill} : {}),
     标注: v.focus,
     可见按钮: v.visibleActions,
     ...(v.disabledOrMissingControls?.length ? { 灰显或缺失控件: v.disabledOrMissingControls } : {}),

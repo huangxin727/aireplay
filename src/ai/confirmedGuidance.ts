@@ -4,10 +4,13 @@ import { missedCode, soldMedicine, traceCode } from '../domain/traceability.js';
 import type { SessionDiagnosisState } from '../store/memoryStore.js';
 import type { VisionAnalysis } from './vision.js';
 import { episodeGuidance } from './episodeGuidance.js';
+import { confirmedEscalation, deviceFault, scopedOperation } from './serviceScope.js';
 import { confirmedOperations, insuranceReturn, matching } from './confirmedOperations.js';
 
 type Rule = keyof typeof serviceRules;
-export type Advice = { id: Rule; text: string; slot?: 'traceDeletePage' | 'actionGoal' | 'labLocation' | 'billRows' } | { id: Rule; reason: string; notice: string };
+type Clarification = 'traceDeletePage' | 'actionGoal' | 'labLocation' | 'billRows' | 'templateKind' |
+  'supplyGoal' | 'purchaseGoal' | 'registrationGoal' | 'accessGoal';
+export type Advice = { id: Rule | 'R01'; text: string; slot?: Clarification } | { id: Rule | 'R01'; reason: string; notice: string };
 const answer = (id: Rule, text: string): Advice => ({ id, text });
 const matches = (text: string, ...terms: string[]) => mentions(text, terms);
 
@@ -341,7 +344,8 @@ function expiryWarning(t: string, state?: SessionDiagnosisState): Advice | undef
 function consumableScan(t: string, state?: SessionDiagnosisState, image?: VisionAnalysis): Advice | undefined {
   const { R34 } = serviceRules;
   const follow = state?.workflowId === 'R34' && !state.fromStaff;
-  const item = matches(t, '注射器', '输液器') && matches(t, '追溯码', '采码');
+  const item = matches(t, '注射器', '输液器') && matches(t, '追溯码', '采码') ||
+    (image?.pageTitle?.includes('追溯码采集') && matches(image.state??'', '注射器', '输液器'));
   if (!item && !follow) return;
   if (matches(t, '支付成功', '收费成功', '重复收费', '已收费', '退款', '入库', '退药', '退费', '上传', '医保', '解绑', '删除', '改价')) return;
   const blocked = matches(t, '没反应', '无响应', '点不动', '点不了', '不行', '卡住', '没用', '没解决', '还是一样');
@@ -354,7 +358,7 @@ function consumableScan(t: string, state?: SessionDiagnosisState, image?: Vision
         (blocked || ['是', '是的', '对', '嗯'].includes(t))))
     return { id: 'R34', reason: '手机端耗材采码重启后仍无响应', notice: R34.transfer };
   if (blocked && (mobile || (follow && t.includes('确定') && image?.terminal !== '电脑' && !t.includes('电脑')))) {
-    if (follow && state.lastReply?.includes(R34.restart)) return answer('R34', checkRestart);
+    if (follow && state.lastReply?.includes('重启')) return answer('R34', checkRestart);
     return answer('R34', (item ? R34.scan : '') + (mobile ? '' : '如果是') + R34.restart);
   }
   if (item && !blocked) return answer('R34', R34.scan);
@@ -448,18 +452,26 @@ export function confirmedGuidance({ text, previous = '', state, image }: Turn): 
   if (image?.conflict || image?.stepTransition === 'unrelated') return;
   const t = text.trim().toLowerCase().replace(/\s+/g, '');
   const turn = {text:t, previous, state:state?.fromStaff ? undefined : state, image};
-  const insurance = insuranceReturn(turn);
+  const insurance = insuranceReturn(turn) ?? confirmedEscalation(turn);
   if (insurance) return insurance;
-  if (image?.issueType === 'system_bug') return;
   if (matches(t, '权限不足', '扣款', '不到账', '投诉', '退款', '转人工', '密码', '验证码', '帮我操作')) return;
+  // “点确定没响应”可能被视觉归为系统异常。只沿用当前耗材采码流程，不能跳过弹窗报错。
+  const scanStatus = image?.errorText?.trim();
+  if (turn.state?.workflowId === 'R34' && image?.pageTitle?.includes('追溯码采集') &&
+      (!scanStatus || ['未录入','未采集','追溯码未录入'].includes(scanStatus)) &&
+      !image.popupErrorText && !image.hasErrorPopup && t.includes('确定') && matches(t,'没反应','无响应','点不了'))
+    return consumableScan(t,turn.state,image);
+  if (image?.issueType === 'system_bug') return;
   const remove = deletion(t, previous, state, image);
   if (remove) return remove;
+  const fault = deviceFault(turn);
+  if (fault) return fault;
   if (image?.hasErrorPopup || image?.popupErrorText || image?.errorText) {
     const errors = [image.popupErrorText, image.errorText].filter(Boolean);
     if (errors.length && errors.every(error => error?.trim() === '未对码')) return matching(turn);
     return;
   }
-  const operation = confirmedOperations(turn);
+  const operation = scopedOperation(turn) ?? confirmedOperations(turn);
   if (operation) return operation;
   if (t.includes('追溯码') && t.includes('上传') && t.includes('库存') && /扣|减少/.test(t) &&
       !/入库|退货|退药|退费|失败|漏扫|漏采|没扣|不扣|不减|没有减少|重复|冲销|报损|领用/.test(t) &&

@@ -208,10 +208,6 @@ export function diagnosticFollowUp({
   const prev = previous.replace(/\s+/g, '');
   if (!fallback && /poct/i.test(t) && t.includes('码上放心') && /对接|绑定/.test(t) && !/检验结果|入库|上传/.test(t))
     return {reason:'两项平台接入，分别核实授权和绑定进度',notice:'您需要同时对接码上放心和 POCT。我请售后分别核对接入情况，群里不用发密码或验证码。',sendHandoffReply:true};
-  // 客户改问码的去向时，不能再次把“查码”当作退药操作。无确认入口时保留原单核查。
-  if (!fallback && /退回|退药|退费/.test(t) && /追溯码/.test(t) && /哪里|在哪|怎么查/.test(t) &&
-      /退药|退费/.test(prev) && /退药/.test(state?.lastReply ?? ''))
-    return {reason:'退回追溯码的查询入口与回库状态待核实', notice:'您想查退回的追溯码。请先保留原单，不用重复退药，我请售后核对这笔码的去向。',sendHandoffReply:true};
   if (!fallback && /标识码/.test(t) && /序列号|系列号/.test(t) && /输入|扫不|输哪|输那|拼接/.test(t))
     return {reason:'包装上的标识码和序列号不能直接推断为完整追溯码',notice:'先别自行拼码。销售采码需要对应药盒的完整追溯码，我请售后核对这种包装的录入方式。',sendHandoffReply:true};
   if (!fallback) {

@@ -110,6 +110,15 @@ export function repriceAction(
 
 // 工具只提供规则适用边界和操作依据，不提供单据状态。需按条件决策的条目不允许直接作为答复。
 export const procedures = {
+  R44: ['处方模板导出 Excel 和云端留存',serviceRules.R44.export],
+  R45: ['药品柜号与物资货位，盘点不能查看',serviceRules.R45.scope],
+  R46: ['已设置仍打印不出处方后记，转人工',serviceRules.R46.notice],
+  R47: ['医保月度清算申请一律转人工',serviceRules.R47.notice],
+  R48: ['码上放心与实际供货方不一致转人工',serviceRules.R48.notice],
+  R49: ['退费退药后的追溯码可用量，区别于平台上传状态',serviceRules.R49.available + serviceRules.R49.check],
+  R50: ['平板和 iPad 录药入库，不涉及打印',serviceRules.R50.open],
+  R51: ['输液处方关联项目和处方打印范围',serviceRules.R51.associate + serviceRules.R51.print],
+  R52: ['整年医保结算明细打印或导出转人工，单笔小票不适用',serviceRules.R52.notice],
   R21: ['问诊中口服药与针剂分开开方和打印，不涉及临床用药', serviceRules.R21.start + serviceRules.R21.print],
   R22: ['药品用完后想删除追溯码记录', '先从当前图文定位页面，未知时只问页面名称。未确认该页面删除条件时不指导删除。'],
   R23: ['手机零售现金收费输入实收金额变零', serviceRules.R23.start + '不能根据金额为零断言缺少商品或零售价。'],

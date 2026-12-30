@@ -1,3 +1,4 @@
+import { paymentBoundary } from './turnBoundary.js';
 import type { AppConfig } from '../config/env.js';
 import { confirmedGuidance } from './confirmedGuidance.js';
 import { deliveryRules, registrationTicket } from '../domain/confirmedRules.js';
@@ -1179,6 +1180,12 @@ export async function runPostVisionDomainFastPaths(
       store.setRecentImages?.(sessionId, images);
     }
 
+    const dispute = paymentBoundary(ctx.inputUserText, !ctx.topicReset && !ctx.prevDiagnosis?.fromStaff ? ctx.lastStaff?.content : undefined, vision);
+    if (dispute?.reason) return {decision:handoff(dispute.reason,[],vision,{replyText:dispute.notice}),vision};
+    if (dispute?.question) {
+      ctx.recordClarifySlot('paymentContext');
+      return {decision:{action:'reply',source:'clarify',askedSlot:'paymentContext',replyText:dispute.question,hits:[],vision},vision};
+    }
     const binding = bindingGuide(ctx, vision);
     if (binding) return { decision: binding, vision };
 
@@ -2743,6 +2750,7 @@ export async function runHybridRetrievalStage(
   const isolated = topicReset || ctx.speakerSwitched || resumed || pendingList.length > 0 || vision?.stepTransition === 'unrelated';
   const progress = fastState.deferIntent && !isolated ? ctx.getCurrentProgress() : undefined;
   let missing: {slot:string;question:string} | undefined;
+  let searchedWithoutMatch = false;
   const selectedEvidence =
     !guided &&
     !localCoverage &&
@@ -2777,7 +2785,10 @@ export async function runHybridRetrievalStage(
             screenshot: effectiveVisionSummary,
             initial: initialHits,
           },
-          ctx.onEvidenceSearch,
+          trace => {
+            searchedWithoutMatch = !!trace.searchedWithoutMatch;
+            ctx.onEvidenceSearch?.(trace);
+          },
         )
       : [];
   if (missing) {
@@ -2803,6 +2814,7 @@ export async function runHybridRetrievalStage(
     !guided &&
     config.kb.enabled &&
     !selectedEvidence.length &&
+    !searchedWithoutMatch &&
     config.kb.catalogRoutingEnabled &&
     catalogKb &&
     catalogKb.size > 0 &&
@@ -2892,6 +2904,7 @@ export async function runHybridRetrievalStage(
   const hasExplicitVisionError = Boolean(vision?.popupErrorText || vision?.errorText);
   const skipRedundantPlanner =
     guided ||
+    (searchedWithoutMatch && !options.length && initialHits.length > 0) ||
     workflow.rules.length > 0 ||
     selectedEvidence.length > 0 ||
     (hasExplicitVisionError && topHitScore >= config.kb.minScore) ||
@@ -2952,8 +2965,10 @@ export async function runHybridRetrievalStage(
   }
   if (config.kb.enabled && kbRetriever?.size && queries.size) {
     const merged = new Map(hits.map((h) => [h.item.id, h]));
-    for (const query of queries) {
-      for (const hit of await kbRetriever.searchAsync(query, poolSize, config.kb.minScore)) {
+    const retriever = kbRetriever;
+    const results = await Promise.all([...queries].filter(q=>q!==searchQuery).map(q=>retriever.searchAsync(q,poolSize,config.kb.minScore)));
+    for (const queryHits of results) {
+      for (const hit of queryHits) {
         if ((merged.get(hit.item.id)?.score ?? -1) < hit.score) merged.set(hit.item.id, hit);
       }
     }

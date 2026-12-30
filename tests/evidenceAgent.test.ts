@@ -584,3 +584,21 @@ test('R01 询问库存货位不能建议修改药名',()=>{
   assert.ok(customerGoalConflict('怎么填',['没有货位'], '在药名后面加上货位。'));
   assert.equal(customerGoalConflict('库存没有货位',[], '先按药品名称搜索。'),undefined);
 });
+
+test('R01 工具并发查同一问题只检索一次，拒绝无关资料与检索故障分开记录',async()=>{
+  let count=0;
+  const inputs:string[]=[];
+  const results:string[]=[];
+  for (const content of ['{"ids":[]}', 'invalid']) {
+    await findEvidence({history:[],minScore:0.1,question:'历史处方怎么查',
+      kb:{async searchAsync(){count++;return kb.search('查询历史处方',3,0.1);}},
+      generator:{async generateReply(){return ''},async callEvidenceTools(request){
+        const search=request.tools.find(t=>t.name==='search_knowledge')!;
+        inputs.push(...await Promise.all([search.execute({query:'查询历史处方'}),search.execute({query:'查询历史处方'})]));
+        return invoke({tool_calls:[call('search_knowledge',{query:'查询历史处方'})]},{content})!(request);
+      }}},trace=>results.push(trace.searchedWithoutMatch?'rejected':trace.outcome));
+  }
+  assert.equal(count,2);
+  assert.equal(inputs[0],inputs[1]);
+  assert.deepEqual(results,['rejected','error']);
+});

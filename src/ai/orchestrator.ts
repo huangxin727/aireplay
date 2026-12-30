@@ -1,3 +1,5 @@
+import { paymentBoundary } from './turnBoundary.js';
+import { confirmedEscalation } from './serviceScope.js';
 import type { AppConfig } from '../config/env.js';
 import type { MatchedWorkflowException, WorkflowProcessSpec } from '../domain/workflowSpecs.js';
 import { loadCollectHandoffFlows, type CollectHandoffFlow } from '../kb/collectHandoff.js';
@@ -591,6 +593,21 @@ export class ReplyOrchestrator {
       syncTelemetry,
     });
     if (preGateRes.decision) return preGateRes.decision;
+    const dispute = paymentBoundary(input.userText, !topicReset && !prevDiagnosis?.fromStaff ? lastStaff?.content : undefined);
+    if (dispute) {
+      if (dispute.reason) return handoff(dispute.reason, [], undefined, {replyText:dispute.notice});
+      if (dispute.question && !images?.length && !input.expectedImages) {
+        recordClarifySlot('paymentContext');
+        return {action:'reply',source:'clarify',askedSlot:'paymentContext',replyText:dispute.question,hits:[]};
+      }
+    }
+
+    // 只对文字已明确要求人工核查的情况提前结束，不上传无助于判断的附件。
+    if (config.kb.enabled && images?.length && !input.subCall) {
+      const escalation = confirmedEscalation({text:input.userText});
+      if (escalation)
+        return handoff(escalation.reason, [], undefined, {replyText:escalation.notice});
+    }
 
     // 阶段 2：复合多问题分治与挂起子主题续聊
     if (!input.subCall && !images?.length && !input.expectedImages) {
@@ -649,6 +666,8 @@ export class ReplyOrchestrator {
               ? '这是同一段录屏的先后画面。只用最后一帧的选中项判断当前状态，不把不同处方或不同帧的状态合并。前后切换单据请在差异中说明。\n' + visionText
               : visionText,
           previousVisual,
+          ...(!topicReset && !speakerSwitched && !prevDiagnosis?.fromStaff && !prevVisual && images.length===1 &&
+              prevDiagnosis?.workflowId==='R34' ? {checklistHint:'医保与追溯码' as const} : {}),
           dynamicChecklist: visionDynamicChecklist,
         });
       } catch (err) {

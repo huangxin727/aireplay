@@ -1,3 +1,5 @@
+import { disputedPayment } from './turnBoundary.js';
+import { settlementImport } from './serviceScope.js';
 import { receiptCashierReply } from './receiptCashier.js';
 import { rebuildPack, receiptCashier } from '../domain/confirmedRules.js';
 import { ambiguousOutboundScan, soldTraceQuery, traceCode, soldMedicine, tracePlatformQuery } from '../domain/traceability.js';
@@ -36,6 +38,8 @@ export function needsTopicReview(current:string, recent:readonly string[], reply
 // 只否决能明确判断的对象冲突，不凭词频决定该给客户什么操作。
 export function customerGoalConflict(current: string, recent: readonly string[], answer: string) {
   const goal = [...recent, current].join(' ');
+  if (settlementImport(current) && ['Excel','表格','文件','病历'].some(s=>answer.includes(s)))
+    return '库存导入流程不能作为结算流水迁移或收集文件的依据';
   if (goal.includes('货位') && /药品名称|药品名|药名/.test(answer) &&
       /(?:货位|存放位置).{0,18}(?:填|写|加|放|录).{0,8}(?:药品名|药名)|(?:药品名|药名).{0,10}(?:填|写|加|放|录).{0,8}货位/.test(answer))
     return '不能建议把货位写入药品名称，货位管理入口需核实';
@@ -285,6 +289,8 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
   if (/库存.{0,10}变动记录/.test(plain) && /(?:说明|证明|表示|代表).{0,15}(?:上传成功|已上传|追溯流程是通的)/.test(plain.replace(/不能证明|不代表/g,'')) && !/码上放心/.test(plain))
     return '库存出库记录不能证明追溯已上传';
   const instructions=plain.replace(/(?:不要|请勿|不用|不能|不可|无需|先别|避免|暂不)[^，,。！？]{0,36}/g,'');
+  if (disputedPayment(question) && /改.{0,6}实收|实收.{0,16}改|完成收费|确认收款|重新支付|再次支付|补收/.test(instructions))
+    return '支付金额不一致，未核实结果前禁止改实收或再次付款';
   if (/收费|收款|支付|付款/.test(question) && /中途|消失|中断|闪退|不确定|结果未知/.test(question) &&
       /(?:再收一次|重新收款|重新支付|再次收款|再付一次|重新扫码支付)/.test(instructions))
     return '交易结果未核实，不能要求重复收付款';

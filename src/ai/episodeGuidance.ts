@@ -1,4 +1,5 @@
 import { serviceRules } from '../domain/confirmedRules.js';
+import { mentions } from '../domain/supportPolicy.js';
 import { comparesBillQuantity } from './clinicIntent.js';
 import type { Advice, Turn } from './confirmedGuidance.js';
 
@@ -7,12 +8,15 @@ const { R35, R36, R37 } = serviceRules;
 function lab({ text: t, state, image }: Turn, screen: string): Advice | undefined {
   const follow = state?.workflowId === 'R35';
   const answer = (text: string): Advice => ({ id: 'R35', text });
-  const labSubject = /poct|检验|化验|血常规|血球仪|试剂卡|c反应蛋白/i.test(t + screen);
-  if (/码上放心|追溯码|采购|发货单/.test(t) || (!labSubject && (!follow || /药房|收费|退药|发票|库存|处方|小票/.test(t)))) return;
-  if (/模板|打印不全|打印不完整|修改内容|参考值|指标正常|解读|治疗|诊断|吃药/.test(t)) return;
-  const clinic = /云诊|问诊|诊所设置|关联|绑定|同步|导入|对接|检验单/.test(t);
-  const device = /试剂卡|血球仪|检测仪|仪器|黄灯|吐卡|检测页|查看检测/.test(t + screen);
-  if (follow && !clinic && /结果出来了|已有结果|出结果了/.test(t) && /打不出|打印不/.test(t))
+  // 同一段对话中，云诊关联结果与设备出报告可能交替出现。明确的本轮操作优先于截图背景。
+  const poct = t.toLowerCase().includes('poct');
+  const labSubject = mentions((t+screen).toLowerCase(),['poct','检验','化验','血常规','血球仪','试剂卡','c反应蛋白']);
+  if (mentions(t,['码上放心','追溯码','采购','发货单']) ||
+      (!labSubject && (!follow || mentions(t,['药房','收费','退药','发票','库存','处方','小票'])))) return;
+  if (mentions(t,['模板','打印不全','打印不完整','修改内容','参考值','指标正常','解读','治疗','诊断','吃药'])) return;
+  const clinic = mentions(t,['云诊','问诊','诊所设置','关联','绑定','同步','导入','对接','检验单']);
+  const device = mentions(t+screen,['试剂卡','血球仪','检测仪','仪器','黄灯','吐卡','检测页','查看检测']);
+  if (follow && !clinic && mentions(t,['结果出来了','已有结果','出结果了']) && mentions(t,['打不出','打印不']))
     return answer('仪器已有结果，但报告打不出来，请联系 POCT 售后核对这次检测的报告和打印状态。');
   if (!clinic && device && /黄灯|出不来|不出结果|检测中|待检测|等待中|打不出|打印|吐卡|吐出来/.test(t + screen)) {
     if (follow && state.lastReply?.includes(R35.device))
@@ -22,8 +26,8 @@ function lab({ text: t, state, image }: Turn, screen: string): Advice | undefine
   }
   if (follow && state.lastReply?.includes(R35.device) && !clinic && /前面|上一位|没打印|结果出来|检测中|监测中|一直显示/.test(t))
     return answer('请向 POCT 售后说明是哪次检测、仪器是否已有结果和报告打印情况，方便他们核对。');
-  if (/poct/i.test(t) && /下单|开单|开检测/.test(t)) return answer(R35.order);
-  if ((clinic || follow || /poct/i.test(t)) && /没有.{0,6}订单|找不到.{0,6}订单|列表为空|没找到|订单不显示|没有对应的/.test(t))
+  if (poct && mentions(t,['下单','开单','开检测'])) return answer(R35.order);
+  if ((clinic || follow || poct) && /没有.{0,6}订单|找不到.{0,6}订单|列表为空|没找到|订单不显示|没有对应的/.test(t))
     return answer(R35.account);
   if (clinic && /结果|化验|检验/i.test(t)) {
     if (/开了|已开|导入|检验页面/.test(t)) return answer(R35.import);

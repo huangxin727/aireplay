@@ -301,3 +301,14 @@ test('R28 自验证率两项均明确时不重复看图，缺字段、报错或�
     assert.equal(shouldRunStage2Vision({...facts,...change}),true);
   }
 });
+
+test('R34 同任务的采码流程提示只用于选择精读清单，不填充截图状态',async()=>{
+  let calls=0;
+  const analyzer=new OpenAiVisionAnalyzer(makeVisionConfig(),async()=>{
+    calls++;
+    return JSON.stringify({module:'医保与追溯码',pageTitle:'追溯码采集',issueType:'user_operation',state:'未录入'});
+  });
+  const result=await analyzer.analyze({images:[DUMMY_IMG],userText:'点击确定没反应',checklistHint:'医保与追溯码'});
+  assert.equal(result.state,'未录入');
+  assert.equal(calls,1);
+});

@@ -1,3 +1,4 @@
+import { labMeaning } from './turnBoundary.js';
 import {traceTaskChanged,traceSummary} from '../domain/traceProgress.js';
 import {confirmsThenSwitches} from './resolutionFeedback.js';
 import {leavesPrompt,revisedOperation} from './targetedQuestions.js';
@@ -31,6 +32,7 @@ export function startsNewTask(messages: ChatMessage[], current: string, now = Da
   const previous = messages.at(-2);
   if (traceTaskChanged(current) || switchesTask(current) || correctedIntent(current) || correctedOrder(current) || rejectsScreenshot(current)) return true;
   if (!staff) return false;
+  if (labMeaning(current) && previous && !labMeaning(previous.content)) return true;
   if (now - staff.timestamp >= taskTtlMs || staff.timestamp > now) return true;
   if(staff.role==='assistant'&&leavesPrompt(staff.content,current))return true;
   // 独立提问且业务对象明显变化。涉及两项业务或引用上一轮时保留上下文。

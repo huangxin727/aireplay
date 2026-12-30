@@ -1,0 +1,128 @@
+import { serviceRules } from '../domain/confirmedRules.js';
+import { mentions } from '../domain/supportPolicy.js';
+import type { Advice, Turn } from './confirmedGuidance.js';
+
+const { R35,R44,R45,R46,R47,R48,R49,R50,R51,R52 } = serviceRules;
+const has = mentions;
+const exportGoal = (t:string)=>has(t.toLowerCase(),['导出','excel','exel','出表格','备份','留存']);
+const templateQuestion = '您想导出的是处方模板，还是其他模板？';
+const deviceDetails = '不用继续更换试剂来排查。请把已更换的次数和报错画面告诉 POCT 售后，由他们核对。';
+const webShortcut = '可以把常用网页放到桌面。用电脑上的 Chrome 打开您平时使用的官网首页，点右上角【⋮】→【投放、保存和分享】→【创建快捷方式】，确认名称后点【创建】。';
+
+// 旧系统的结算流水不能套用药品库存表格收集流程。
+export function settlementImport(text:string) {
+  return has(text,['导入','迁移','转入','转过来','导过来','搬过来']) &&
+    has(text,['结算数据','结算流水','收费流水','收费数据','历史结算','收款明细','历史收费']);
+}
+
+// 升级条件先于通用流程，不能让知识检索用一张其他系统的截图猜测清算入口。
+export function confirmedEscalation({text,previous='',image}:Turn):Extract<Advice,{reason:string}> | undefined {
+  const screen=[image?.pageTitle,image?.state,image?.summary].join(' ');
+  if (text.includes('医保') && text.includes('明细') && has(text,['打印','导出']) &&
+      has(text,['整年','全年','一年','年度','去年','今年','年的医保','年的结算']) &&
+      !has(text,['单笔','一笔','小票','退费','退款','某位患者','那笔']))
+    return {id:'R52',...R52};
+  if (has(text,['供应商','供货方','供货商']) && has(text,['不一样','不符','不一致','对不上','不同']) &&
+      has(text+previous+screen,['药师帮','码上放心','发货单','随货同行单']) &&
+      !has(text,['数量','批号','效期','日期','价格','单位','规格']))
+    return {id:'R48',...R48};
+  if (has(text,['月度清算','月清算','按月清算','医保清算','医保月结']) &&
+      (has(text+screen,['医保','银海']) || previous.includes('医保'))) return {id:'R47',...R47};
+  if ((text.includes('后记') || (previous.includes('后记') && has(text,['还是','仍然','依旧']))) &&
+      has(text,['没有','没打','不显示','不出','没出来','缺少','不打印']) &&
+      has(text+previous,['保存了','已保存','设置后','设置之后','设置了','设置打印后','设置好了','已设置']) &&
+      has(text+previous+screen,['打印','处方笺','试打'])) return {id:'R46',...R46};
+}
+
+// 仅做设备归口，无需将错误文本当成云诊操作资料。
+export function deviceFault({text:t,image:v,state}:Turn):Advice | undefined {
+  if (has(t,['退款','退货','退费','投诉','用药','结果解读','绑定','同步','导入','关联','报告打印','采购','入库','收费','库存'])) return;
+  if (!v && state?.workflowId === 'R35' && has(t,['试剂','试纸','试条'])) {
+    if (state.lastReply === deviceDetails && has(t,['批次','新到','拆开']))
+      return {id:'R35',text:'把这批试纸的批号和拆封时的情况也一并告诉 POCT 售后，方便他们排查。'};
+    if (state.lastReply?.includes(R35.device) && has(t,['换了','更换过','试过','换过']))
+      return {id:'R35',text:deviceDetails};
+  }
+  if (!v) return;
+  const screen=[v.pageTitle,v.state,v.summary,v.errorText,v.popupErrorText,v.difference].join(' ').toLowerCase();
+  if (has(screen,['poct','小方盒','检测仪','试剂卡','检测页','光谱即时检验']) &&
+      has(screen,['检测异常','异常信号','报错','e-ch','仪器故障','检测失败'])) {
+    return {id:'R35',text:'图里是检测设备的异常提示。'+R35.device+'请把报错画面和出现次数一并告诉他们。'};
+  }
+}
+
+export function scopedOperation({text:t,previous='',image:v,state}:Turn):Advice | undefined {
+  const follow = state?.workflowId;
+  if (!v && has(t,['桌面','快捷方式']) && has(t,['网址','网页','码上放心','网站']) &&
+      !has(t,['手机','平板','绑定','接入','上传','安装','报错','打不开','登录不了','远程','密码','验证码','链接失效','删除','取消','收藏夹','edge','火狐','微信'])) {
+    return {id:'R01',text:state?.lastReply===webShortcut ?
+      '可以，就用您已经打开的官网首页。创建时把名称填成方便记住的名字，以后双击桌面图标就能打开。' : webShortcut};
+  }
+  const traceReturn = has(t,['退回','退费','退药']) && has(t,['追溯码','码没','没有码','码不见']) &&
+    has(t,['没回','没有回','没有码','不见','没有了','没了','恢复','可用量','哪里','在哪','查到','怎么看']);
+  const continuing = follow==='R49' && (has(t,['追溯码','可用量','药在','药回来了','药退了','已退药','码没有了']) ||
+    ['哪里看','在哪里查','在哪查','怎么看','还是用不了','用不了'].includes(t));
+  if ((traceReturn || continuing) && !has(t,['医保','上传','码上放心','采购','退货','重复扣','退款','失败','补采','删除','改价','重收','重新发药','撤销','支付','扣款','换绑','漏扫'])) {
+    if (has(t,['用不了','不能用','可用量没恢复','可用量没变','无法使用']))
+      return {id:'R49',reason:'需核对追溯码实际可用量',notice:R49.stillBlocked};
+    if (has(t,['哪里','在哪','查到','怎么看'])) return {id:'R49',text:(follow==='R49'?'':R49.available)+R49.check+R49.limit};
+    if (follow==='R49' && has(t,['药在','药回来了','药退了','已退药','码没有了'])) return {id:'R49',text:R49.returned};
+    if (traceReturn) return {id:'R49',text:R49.available};
+  }
+  if ((state?.billing?.task==='kind' || (previous.includes('退货') && previous.includes('退款'))) &&
+      has(t,['机器','仪器','设备','试剂','试纸','耗材']) && !has(t,['采购入库','库存','患者','退药','上传']))
+    return {id:'R01',reason:'已确认是设备或耗材退换诉求，需核实售后订单',notice:'了解了，是设备或耗材的退换问题。我帮您转人工跟进，先不用在云诊操作退药退费。'};
+  if (has(t,['删除','退费','退药','扣款','换绑','付款','授权','退款','支付','投诉','重收'])) return;
+  if ((has(t,['平板','ipad']) || follow==='R50') &&
+      !has(t,['打印','提示','失败','重复','已入库','报错','批次','上传','没同步','不同步','鸿蒙','安装不了','下载不了'])) {
+    if (follow==='R50' && has(t,['下载','安装','app']) && !t.includes('入库')) return {id:'R50',text:R50.app};
+    if (has(t,['录药','入库']) && !has(t,['拍单','追溯码','药师帮','发货单','盘点','出库']))
+      return {id:'R50',text:follow==='R50'?R50.sync:R50.open};
+  }
+  if (!has(t,['已收费','欠费','撤销','执行','报错','重复','打印不了','打印不出','不全','小票','后记'])) {
+    const association = has(t,['处方关联项目','输液费','治疗费','注射费','关联诊疗项目']) &&
+      has(t,['处方','输液','输注']) && has(t,['打印','处方单','关联','带上','自动','显示','计费']);
+    const template = has(t,['处方打印','开单打印','打印处方']) && t.includes('模板');
+    if (association || template || (follow==='R51' && (has(t,['怎么关联','手动加','操作视频']) || ['怎么设置','视频'].includes(t)))) {
+      if (t.includes('手动加')) return {id:'R51',text:R51.manual};
+      if (template && !association) return {id:'R51',text:'处方打印使用固定模板。'};
+      const content = [has(t,['打印','处方单']) ? R51.print : '',follow==='R51' ? '' : R51.associate];
+      if (!state?.lastReply?.includes(R51.video) || t.includes('视频')) content.push(R51.video);
+      return {id:'R51',text:content.filter(Boolean).join('\n') || R51.associate};
+    }
+  }
+  if (has(t,['模板','表格','导出','备份']) && !has(t,['导入','打印','发票','采购','病历','患者资料'])) {
+    if (follow==='R44' && has(t,['保存','备份','留存']) && !has(t,['不能保存','保存不了','报错'])) return {id:'R44',text:R44.keep};
+    if (t.includes('处方模板') && (exportGoal(t)||exportGoal(previous)||state?.lastReply===templateQuestion))
+      return {id:'R44',text:R44.export};
+    if (exportGoal(t) && t.includes('模板') && !t.includes('处方') && state?.lastReply!==templateQuestion)
+      return {id:'R44',slot:'templateKind',text:templateQuestion};
+  }
+  if (follow==='R45' && t.includes('盘点') && has(t,['需要显示','希望','很有必要','能显示','位置']) &&
+      !has(t,['数量','盘亏','保存','报错','失败','价格','效期','批号','西药','物资'])) return {id:'R45',text:R45.count};
+  if ((has(t,['货位','柜号']) || (follow==='R45' && has(t,['物资','西药','成药']))) &&
+      !has(t,['导入','打印','报错','权限','保存不了'])) {
+    if (t.includes('物资')) return {id:'R45',text:R45.supplies};
+    if (has(t,['货位','成药','西药']) && !t.includes('中药柜')) return {id:'R45',text:R45.scope};
+  }
+  if (has(t,['柜号','中药柜']) &&
+      !has(t,['西药','物资','器械','打印','导入'])) {
+    if (follow==='R45' && has(t,['手机','查看','显示'])) return {id:'R45',text:'您填的中药柜号在电脑端药品详情里维护，盘点时不显示。'};
+    return {id:'R45',text:t.includes('手机') ? R45.phone : R45.cabinet};
+  }
+  if (!v && t.includes('耗材') && has(t,['没有耗材','没耗材','耗材不够','没有可用的耗材']) &&
+      !has(t,['入库','领用','销售','采购','开单','库存','发货']) && !state?.askedSlots?.includes('supplyGoal'))
+    return {id:'R01',slot:'supplyGoal',text:'您是手头已经没有耗材了，还是有实物、在系统里选不到？'};
+  if (!v && t.includes('药师帮') && has(t,['有单子','有订单','有采购单']) &&
+      !has(t,['怎么','如何','不一样','不同','已入库','导入','批号','日期']) && !state?.askedSlots?.includes('purchaseGoal'))
+    return {id:'R01',slot:'purchaseGoal',text:'有采购单了，您是找不到这张单，还是单子上的供货方对不上？'};
+  if ((state?.askedSlots?.includes('supplyGoal') || previous.includes('耗材')) && v && v.module==='未知' && has(t,['接入','接不上','接不了']))
+    return {id:'R01',slot:'accessGoal',text:'您说的接入，是想让客服进群处理耗材问题，还是要连接设备？'};
+  if (has(t,['群主','进群','拉群']) && has(t+previous,['账号','接入','耗材']) && !has(t,['管理权限','变更','修改']))
+    return {id:'R01',reason:'群内接入或账号身份需要人工协调',notice:'我帮您转人工核对群内的接入情况。请不要在群里发账号密码。'};
+  if (v && (v.module==='挂号预约' || has(v.pageTitle??'',['挂号预约','挂号列表'])) && has(t,['以前是','之前是','原来是']) &&
+      !state?.askedSlots?.includes('registrationGoal') && t.length<=12)
+    return {id:'R01',slot:'registrationGoal',text:'图里是挂号预约页面。您想改这次挂号的医生，还是以后默认显示的人员？不用发姓名。'};
+  if (has(t,['结算','收款']) && has(t,['换成','改成','更换','改为']) && !has(t,['支付方式','付款方式','结算方式']))
+    return {id:'R01',reason:'结算对象变更需授权核实',notice:'以后结算的变更需要核实具体对象和权限，我帮您转人工核对，请不要在群里发账号。'};
+}

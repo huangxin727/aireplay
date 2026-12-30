@@ -44,6 +44,8 @@ interface EvidenceRequest {
 }
 
 export interface EvidenceTrace {
+  /** 已检索到章节且模型明确返回无适用依据，区别于工具失败和空检索。 */
+  searchedWithoutMatch?: boolean;
   tools: string[];
   selected: string[];
   outcome: 'selected' | 'fallback' | 'timeout' | 'error';
@@ -89,6 +91,8 @@ export async function findEvidence(input: EvidenceRequest, observe?: (trace: Evi
     }
   }
   const fetched = new Map<string, KnowledgeHit>();
+  // 只在当前请求内共享搜索结果，换词仍可取新章节。
+  const searches = new Map<string, Promise<string>>();
   const seen = new Set<string>();
   // 给模型实际候选标题，避免同义检索反复查到同一批章节。未读正文仍不可引用。
   const applicable = (h: KnowledgeHit) => !h.item.reviewedCase && !h.item.correction &&
@@ -118,8 +122,12 @@ export async function findEvidence(input: EvidenceRequest, observe?: (trace: Evi
         const query = typeof args.query === 'string' ? args.query.trim() : '';
         if (Object.keys(args).length !== 1 || query.length < 2 || query.length > 80 || query !== clean(query))
           return JSON.stringify({error:'invalid_query'});
-        const hits = await input.kb.searchAsync(query, 30, input.minScore);
-        return JSON.stringify(distinctChapters(query,hits.filter(applicable),seen).map(hit=>present(hit)));
+        const key = query.normalize('NFKC').toLowerCase();
+        if (!searches.has(key)) {
+          searches.set(key,input.kb.searchAsync(query, 30, input.minScore).then(hits=>
+            JSON.stringify(distinctChapters(query,hits.filter(applicable),seen).map(hit=>present(hit)))));
+        }
+        return searches.get(key)!;
       },
     },
   ];
@@ -133,7 +141,7 @@ export async function findEvidence(input: EvidenceRequest, observe?: (trace: Evi
         '先按客户本轮目标理解口语和指代。若功能下有多个入口、客户尚未说明要做什么，先选 actionGoal，不能自行假定是上传、绑定或入库。区分新问题、补充条件、纠正和尝试失败。以最新明确陈述为准，不用关键词相同替代业务含义相同。',
         ...(input.progress ? ['同一问题续问时可调用 inspect_progress，结合 tried、suggestedOnly 和本轮截图选择下一步。有已知答案或能直接指导时不要追问。'] : []),
         ...(input.questions?.size ? ['只有缺少一个客户能观察到的条件会改变操作时，才调用 inspect_progress，从 questions 选择一个最有用的键，输出 {"ids":[],"missing":"键"}。客户已答或画面可见时不可选。系统能力、人工权限、缺乏产品资料不能让客户确认。'] : []),
-        '优先一次并行查阅必要的进度和标题。当前材料已足够就立即结束，不要重复查证。只有缺少具体依据时再改查另一条规则或章节。优先选最少且充分的依据，页面、终端或状态不符时放弃该资料。',
+        '判断当前要查的对象和动作。换题后不再选旧业务资料。先一次发出必要的进度和资料查询，能选就结束。相同查询只返回原结果。没有依据时允许换词，不得用猜测替代。页面、终端或状态不符时放弃该资料。导出≠导入，查询≠修改，提及药品≠新增建档。',
         '匹配目录时用 read_reference 读取正文。R 是已确认规则，优先于 T 速查表和 D 手册候选。没有直接匹配项时用 search_knowledge 搜索手册。查询记录的方法和查看权限是不同问题。禁止在查询中包含个人或单据标识。',
         '首轮调用工具查阅，最多查两轮。仅选择与本轮问题和条件一致的返回条目。同一问题有具体规则时不要同时选通用规则。只问影响时不扩展到纠错流程。查到依据时输出 JSON {"ids":["工具结果中的id"]}，最多三条。无依据输出 {"ids":[]}。不要回答客户。',
         JSON.stringify([...catalog].map(([id,h])=>[id,h.item.question])),
@@ -158,6 +166,7 @@ export async function findEvidence(input: EvidenceRequest, observe?: (trace: Evi
       return [];
     }
     if (!Array.isArray(ids) || ids.length>3 || ids.some(id=>!fetched.has(id))) return [];
+    if (!ids.length && searches.size && [...fetched.keys()].some(key=>key.startsWith('K'))) trace.searchedWithoutMatch=true;
     const hits = [...new Set<string>(ids)].map(id=>fetched.get(id)!);
     trace.selected = hits.map(h=>h.item.id);
     if (hits.length) trace.outcome='selected';

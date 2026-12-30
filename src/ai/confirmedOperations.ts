@@ -1,5 +1,6 @@
 import { serviceRules } from '../domain/confirmedRules.js';
 import { billingFacts, separateRefundRows } from '../domain/billingProgress.js';
+import { refundView, splitBillText } from '../domain/billEvidence.js';
 import { mentions } from '../domain/supportPolicy.js';
 import type { Advice, Turn } from './confirmedGuidance.js';
 
@@ -23,7 +24,7 @@ export function insuranceReturn({ text, image, state, previous }: Turn): Advice 
     return { id: 'R40', ...R40 };
 }
 
-export function confirmedRefund({ text: t, state, image }: Turn): Advice | undefined {
+export function confirmedRefund({ text: t, state, image, previous }: Turn): Advice | undefined {
   if (
     state?.trace ||
     state?.askedSlots?.includes('refundItem') ||
@@ -38,6 +39,16 @@ export function confirmedRefund({ text: t, state, image }: Turn): Advice | undef
   )
     return;
   const follow = state?.workflowId === 'R05' || state?.billing?.task === 'refund';
+  const view = image?.bill && refundView(image.bill);
+  const raw = image?.state ?? '';
+  const lookingForRefund = (follow || previous?.includes('退费')) &&
+    (!t || mentions(t,['没有','找不到','没看到','在哪','哪里','没找到','点哪']));
+  const billPage = image && (image.page === '收费单' || image.page === '零售收费' || image.pageTitle === '收费');
+  if (billPage && (lookingForRefund || t.includes('退费')) &&
+      (view === 'openPaidList' || (!image.bill && raw.includes('草稿') && mentions(raw,['空白','为空']) &&
+        raw.includes('已收') && raw.includes('左侧')))) return answer('R05',R05.openPaidList);
+  if (billPage && lookingForRefund && !view && image.bill?.payment==='草稿' && image.bill.empty)
+    return answer('R05','当前打开的是空白草稿。请在【收费】切到【已收】，点开原来收过费的那笔单，再看右下角【退费】。');
   if (
     mentions(t, ['退费同时退药', '退费时同时退药', '退费自动退药', '退费时自动退药', '退费同步退药']) &&
     mentions(t, ['默认', '设置', '开启', '哪里开', '怎么开', '在哪开']) &&
@@ -45,12 +56,20 @@ export function confirmedRefund({ text: t, state, image }: Turn): Advice | undef
   )
     return answer('R05', R05.setting);
   const retail = follow && mentions(t, ['直接在收费', '收费栏', '零售开的', '零售单']);
+  // 客户澄清原单来源时，看错页面不等于换了目标。这里只指回原单，不沿用旧图的收款与退药状态。
+  if (retail && state?.workflowId==='R05' && image?.module==='问诊' && !image.bill &&
+      !mentions(t,['处方','改价','开新单','挂单','添加','打印']))
+    return answer('R05','您这笔是零售单。请回【收费】→【已收】，点开这笔原单，核对剩余药品的可退数量和金额，已退项目不用再退。');
   const refundGoal =
     mentions(t, ['退费', '退药', '修改处方', '改处方']) ||
     (follow && (!t || mentions(t, ['输液', '执行', '灰色', '点不了', '怎么办'])));
   if (!refundGoal && !retail) return;
   const progress = billingFacts(state?.billing, t, image?.state);
-  if (progress?.conflict) return;
+  if (progress?.conflict || view === 'conflict') return;
+  if (image?.bill && view === 'hold') {
+    if (billPage && ['已收','未知'].includes(image.bill.payment)) return answer('R05',R05.rowCheck);
+    return;
+  }
   if (
     refundGoal &&
     mentions(facts, ['输液', '已执行', '已经执行', '执行过了']) &&
@@ -69,12 +88,19 @@ export function confirmedRefund({ text: t, state, image }: Turn): Advice | undef
   )
     return answer('R05', R05.infusion);
   if (!t.includes('退费') && !retail && !(follow && (!t || mentions(t, ['退药', '灰色', '点不了', '怎么办'])))) return;
-  if (image && image.page !== '零售收费' && image.page !== '收费单') return;
+  if (image && !billPage) return;
   // 只读本次选中单据的项目行、药品行，不从金额、灰色按钮或上一张图推算退费状态。
-  if (!separateRefundRows(facts) || /已执行|待收/.test(facts)) return;
+  if (/已执行|待收/.test(facts)) return;
+  const { items } = splitBillText(raw);
+  if (!view && !separateRefundRows(facts)) {
+    if (items.some(item=>item.includes('已退费')) && items.some(item=>item.includes('未见退费标记')))
+      return answer('R05',R05.rowCheck);
+    return;
+  }
+  if (image?.bill && !['已收','未知'].includes(image.bill.payment)) return;
   if (mentions(facts, ['未见已退药', '未见已发药', '未见待发药'])) return;
   if (
-    mentions(facts, ['已退药', '未发药', '待发药']) ||
+    view === 'noReturn' || (!view && mentions(facts, ['已退药', '未发药', '待发药'])) ||
     progress?.state.simultaneous ||
     state?.billing?.medicine === 'returned' ||
     state?.billing?.medicine === 'pending'
@@ -131,8 +157,14 @@ export function matching({ text: t, state, image }: Turn): Advice | undefined {
     t.includes('未对码') ||
     (screen.includes('未对码') &&
       (!t || mentions(t, ['怎么回事', '这个', '啥意思', '怎么办', '怎么处理', '刷医保', '开通医保'])));
-  if ((follow || (popup && current)) && mentions(t, ['进货', '入库']) && t.includes('追溯码'))
-    return answer('R41', R41.source);
+  // 只看到“未录入”不能断言存在医保未对码。客户问的是之前进货时有没有录入。
+  if (!current && image?.pageTitle==='收费' && image.focus?.includes('未录入') &&
+      mentions(t,['进货','入库']) && t.includes('追溯码') && mentions(t,['是不是','之前','原因','当时']))
+    return answer('R41','您圈的“未录入”只表示这次收费还没录入追溯码，不能据此判断进货时有没有采集。'+serviceRules.R49.check);
+  if ((follow || (popup && current) || (current && image?.pageTitle === '收费')) && mentions(t, ['进货', '入库']) && t.includes('追溯码')) {
+    const focused = image?.focus?.includes('未录入') || (image?.focus?.includes('追溯码') && screen.includes('未录入'));
+    return answer('R41', (focused ? '您圈的这行显示本次收费还没录入追溯码。' : '') + R41.source);
+  }
   if (
     !(popup && current) &&
     !(follow && mentions(t, ['刷医保', '开通医保', '开通了医保', '没开通', '已开通', '哪里对码', '怎么对码']))
@@ -223,6 +255,9 @@ function printer({ text: t, previous = '', state }: Turn): Advice | undefined {
   )
     return answer('R43', R43.thermal);
   const tablet = mentions(t, ['平板', 'ipad', '鸿蒙']);
+  if (tablet && t.includes('打印') && mentions(t,['能否','可以','支持','能不能']) &&
+      !mentions(t,['设置','失败','尺寸','模板','打印不了','打印不出','报错','入库','导出','推荐','型号']))
+    return answer('R43', R43.tablet);
   if (
     t.includes('打印机') &&
     !tablet &&

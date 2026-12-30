@@ -1,4 +1,5 @@
 import { traceTaskChanged } from './traceProgress.js';
+import { splitBillText } from './billEvidence.js';
 
 // 本轮只保留原单的离散事实。收费、发药、执行相互独立，不由实收差额倒推欠费。
 const tasks = [
@@ -164,12 +165,15 @@ export function billingFacts(previous: BillingProgress | undefined, text: string
     user.facts.payment = 'paid';
   if (prev?.task === 'debt' && /没(?:有)?欠费|未欠费|不是欠费/.test(t)) task = 'balance';
   if (prev?.task === 'kind' && /供应商|采购/.test(t)) return;
+  // 只从整单读取收款状态。明细里的“已退费”不代表整单退完。
+  const { header, items } = splitBillText(screen);
+  const statement = items.length && items.some(item=>item.includes('退费')) ? header : screen;
   const image = status(
     /筛选|如果|请选择|列表|按钮|未选中|或|多个|不确定|选项|标签|待收.*已收|已收.*待收|已发药.*未发药|未发药.*已发药/.test(
       screen,
     )
       ? ''
-      : screen.replace(/[【】]/g, '').replace(/剩余待收(?:款|金额)?/g, '余额'),
+      : statement.replace(/[【】]/g, '').replace(/剩余待收(?:款|金额)?/g, '余额'),
   );
   const payment = user.facts.payment ?? image.facts.payment;
   if (!task && payment === 'partial') task = 'balance';

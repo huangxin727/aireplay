@@ -1,3 +1,7 @@
+import { mergeVisionStageResults, parseVision, shouldRunStage2Vision } from '../src/ai/vision.js';
+import { billingFacts } from '../src/domain/billingProgress.js';
+import { checkAnswer } from '../src/ai/answerCheck.js';
+import { startsNewTask } from '../src/ai/conversation.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { confirmedGuidance, renewalRequest } from '../src/ai/confirmedGuidance.js';
@@ -558,4 +562,208 @@ test('R01 药店版追问进价后只表达理解时静默，带新问题仍继�
   assert.match((await ask('药店版本的就可以的？不知道来货价，老是要重新查')).replyText!,/零售收费.*不用退出/);
   assert.equal((await ask('好的,这样也行。学到[握手]')).action,'silent');
   assert.match((await ask('学到了，还有个问题，手机怎么新增诊疗项目？')).replyText!,/电脑.*诊疗项目/);
+});
+
+
+test('R05 退费明细只取枚举，项目行标记不得当成整单退完，连续补图不重退',async()=>{
+  const bill = {payment:'已收',rows:[{kind:'药品',refund:'未见标记',name:'隐私字段'},{kind:'项目',refund:'已退费'}]};
+  const screenOf = (fields:object)=>parseVision(JSON.stringify({module:'收费与药房',page:'零售收费',pageTitle:'收费',issueType:'user_operation',bill,...fields}));
+  const ask=conversation();
+  const first=screenOf({state:'整单已收费；项目1某药未见退费标记；项目2诊疗已退费'});
+  assert.equal(JSON.stringify(first).includes('隐私字段'),false);
+  assert.equal(billingFacts(undefined,'药品开错人了怎么退费',first.state)?.conflict,false);
+  assert.match((await ask('药品开错人了怎么退费',first)).replyText!,/项目已经退费.*药房/);
+  assert.match((await ask('',screenOf({disabledOrMissingControls:['退费灰色']}))).replyText!,/管理.*收费设置/);
+  assert.match((await ask('我是直接在收费栏里开的药收的费',first)).replyText!,/零售单/);
+  const legacy=await conversation()('药品开错人了怎么退费',{...first,bill:undefined});
+  assert.match(legacy.replyText!,/可退数量/);
+  const invalid=screenOf({bill:{payment:'已收',rows:[{kind:'未知',refund:'未见标记'},{kind:'项目',refund:'已退费'}]}});
+  assert.doesNotMatch((await conversation()('怎么退费',invalid)).replyText!,/退药|同步退/);
+  assert.equal(billingFacts(undefined,'怎么退费','整单已收费；整单已退费')?.conflict,true);
+  assert.notEqual(confirmedGuidance({text:'退费',image:{...first,conflict:true}})?.id,'R05');
+});
+
+test('R05 空白草稿与可见已收入口均明确时直接定位原单',async()=>{
+  const ask=conversation(['老师，退费在哪退','到【收费】选已收原单点【退费】。']);
+  const v=screen({module:'收费与药房',page:'收费单',pageTitle:'收费',state:'当前为空白草稿',bill:{payment:'草稿',empty:true,paidListVisible:true,rows:[]}});
+  assert.equal(shouldRunStage2Vision(v),false);
+  const cropped={...v,bill:{...v.bill!,paidListVisible:false}};
+  assert.equal(shouldRunStage2Vision(cropped),false);
+  assert.equal(shouldRunStage2Vision({...cropped,conflict:true}),true);
+  assert.equal(shouldRunStage2Vision({...cropped,disabledOrMissingControls:['退费']}),true);
+  assert.equal(shouldRunStage2Vision({...v,errorText:'失败'}),true);
+  assert.match((await ask('没有啊',v)).replyText!,/空白草稿.*左边.*已收.*退费/);
+  assert.notEqual(confirmedGuidance({text:'怎么退费',image:{...v,bill:{...v.bill!,paidListVisible:false}}})?.id,'R05');
+});
+
+test('R06 金额不一致先识别交易，不直接改实收或收费，已扣款人工核查',async()=>{
+  const ask=conversation();
+  const first=await ask('显示1799支付怎么是1899');
+  assert.match(first.replyText!,/先别.*诊所.*软件/);
+  assert.equal((await ask('银行卡已经扣了1899')).action,'handoff');
+  assert.equal((await conversation()('应付100实际扣款120')).action,'handoff');
+  assert.ok(checkAnswer('把实收改为1799，点完成收费。',[],[],'显示1799支付怎么是1899'));
+  const image=screen({page:'收费单',state:'显示99实际支付120，已收费'});
+  assert.equal((await conversation()('这个怎么回事',image)).action,'handoff');
+  assert.equal(confirmedGuidance({text:'部分收费改价如何操作'})?.id,undefined);
+});
+
+test('R01 从收费切到检验含义时隔离旧目标，软件操作可问',async()=>{
+  const ask=conversation();
+  await ask('显示的金额和支付不一样');
+  const meaning=await ask('SAA是检查什么的');
+  assert.equal(meaning.action,'handoff');
+  assert.doesNotMatch(meaning.replyText??'',/新建|收费|改实收/);
+  assert.equal(startsNewTask([{role:'user',content:'收费',timestamp:Date.now()},{role:'assistant',content:'看原单',timestamp:Date.now()}],'crp?'),true);
+  assert.match((await conversation()('问诊怎么关联SAA检验结果')).replyText!,/检验/);
+});
+
+test('R44 模板导出只问类型，确认处方模板后告知云端留存',async()=>{
+  const ask=conversation();
+  assert.match((await ask('可以把模板出Exel表吗')).replyText!,/哪|其他模板/);
+  assert.match((await ask('处方模板')).replyText!,/不能导出.*云端.*备份/);
+  assert.match((await ask('意思是导出表格，方便保存')).replyText!,/不用另外导出/);
+  assert.notEqual(confirmedGuidance({text:'采购入库怎么导入Excel模板'})?.id,'R44');
+});
+
+test('R45 中药柜号只在电脑药品详情维护，盘点不可见',async()=>{
+  const ask=conversation();
+  assert.match((await ask('手机没办法看柜号吗')).replyText!,/盘点.*电脑.*库存信息/);
+  assert.match((await ask('自己填写的柜号，中药在柜子里的位置')).replyText!,/电脑/);
+  assert.match((await ask('我觉得手机盘点需要显示柜号')).replyText!,/盘点.*不能显示/);
+});
+
+test('R46 处方后记已设置并试打仍无直接转人工，不假设设置入口',async()=>{
+  const d=await conversation()('这个是设置打印后，打印的，没有后记，保存了打印完没有后记',screen({page:'处方打印'}));
+  assert.equal(d.action,'handoff');
+  assert.match(d.reason!,/后记/);
+  assert.notEqual(confirmedGuidance({text:'怎么设置打印处方后记'})?.id,'R46');
+});
+
+test('R47 医保月度清算转人工，不凭其他平台的截图推定入口',async()=>{
+  const d=await conversation()('没有看到医保清算的画面，每个月去哪里申请',screen({module:'医保与追溯码',pageTitle:'清算复核'}));
+  assert.equal(d.action,'handoff');
+  assert.match(d.reason!,/清算/);
+  assert.notEqual(confirmedGuidance({text:'医保对码在哪里'})?.id,'R47');
+});
+
+test('R35 设备检测异常归口，不能用报错推断重测或更换试剂',async()=>{
+  const d=await conversation()('今天检测都是这个',screen({module:'未知',pageTitle:'检测页',state:'检测异常，小方盒已连接',errorText:'E-CH06 异常信号'}));
+  assert.match(d.replyText!,/POCT 售后/);
+  assert.doesNotMatch(d.replyText!,/重测|更换试剂/);
+});
+
+test('R05 两轮识别的收款状态矛盾时不能直接退药，同义状态可兼容',()=>{
+  const read=(payment:string)=>parseVision(JSON.stringify({bill:{payment,rows:[{kind:'药品',medicine:'已发药'}]}}));
+  assert.ok(mergeVisionStageResults(read('已收费'),read('待收')).conflict);
+  assert.equal(mergeVisionStageResults(read('已收费'),read('已收')).conflict,false);
+  assert.equal(confirmedGuidance({text:'药品怎么退费',image:mergeVisionStageResults(read('已收费'),read('已退费'))}),undefined);
+});
+
+test('R05 退费确认为零售，切到问诊页只指回原单，不推断新患者的状态',async()=>{
+  const ask=conversation();
+  const bill=screen({module:'收费与药房',page:'零售收费',pageTitle:'收费',state:'整单已收费；第1行药品未见退费标记，第2行项目已退费',
+    bill:{payment:'已收',empty:false,paidListVisible:false,rows:[{kind:'药品',refund:'未见标记',medicine:'未知'},{kind:'项目',refund:'已退费',medicine:'未知'}]}});
+  await ask('药品开错人了怎么退费',bill);
+  await ask('',{...bill,stepTransition:'same_page'});
+  const d=await ask('我是直接在收费栏里开的药收的费',screen({module:'问诊',page:'未知',stepTransition:'switched_page',state:'暂无接诊患者'}));
+  assert.match(d.replyText!,/零售单.*已收.*原单/);
+  assert.doesNotMatch(d.replyText!,/接诊|重新发药|退药|同步/);
+});
+
+test('R01 R45 未指明的货位不做写入建议，明确中药柜号后可接续位置反馈',async()=>{
+  const ask=conversation();
+  assert.match((await ask('库存资料里没有货位这一栏')).replyText!,/成药.*中药.*物资不支持/);
+  assert.match((await ask('是中药柜号')).replyText!,/电脑.*库存信息/);
+  assert.match((await ask('很有必要啊，有时候手机盘点就知道对应的位置')).replyText!,/盘点.*不能显示/);
+});
+
+test('R35 POCT 异常持续反馈不重测、不判断试剂质量',async()=>{
+  const ask=conversation();
+  await ask('今天检测3个都这样',screen({module:'未知',pageTitle:'检测页',state:'检测异常，小方盒已连接',errorText:'E-CH06 异常信号'}));
+  assert.match((await ask('换了3个试剂了')).replyText!,/已更换.*POCT/);
+  assert.match((await ask('这批次试纸新到的拆开就这样')).replyText!,/批号.*POCT/);
+});
+test('R01 供货方不一致不猜测自动匹配规则，挂号截图不代客户确定操作目的',async()=>{
+  const d=await conversation()('码上放心和实际供货方不一样');
+  assert.equal(d.action,'handoff');
+  const image=screen({module:'挂号预约',pageTitle:'挂号预约列表',state:'已选医生'});
+  assert.match((await conversation()('以前是这个',image)).replyText!,/您想.*还是/);
+});
+
+test('R01 设备退换不重复问订单类型，供货方差异不被视觉冲突追问覆盖',async()=>{
+  const ask=conversation();
+  await ask('退款退货吧，厂家也不回复了');
+  const d=await ask('换两台机器，换所有的试剂都是这样');
+  assert.match(d.reason!,/设备或耗材/);
+  const supplier=await conversation()('码上放心和实际供货方不一样',screen({conflict:true}));
+  assert.match(supplier.reason!,/供货方/);
+  assert.equal((await conversation()('平板怎么录药')).action,'reply');
+  assert.notEqual((await conversation()('平板可以打印处方吗')).action,'handoff');
+});
+test('R34 采码状态被放进错误字段时可接续，真实支付报错不走重启指引',async()=>{
+  const ask=conversation();
+  await ask('为什么注射器也要追溯码');
+  const image=screen({module:'医保与追溯码',pageTitle:'追溯码采集',terminal:'手机',errorText:'未录入'});
+  assert.match((await ask('点击确定没反应',image)).replyText!,/重启/);
+  assert.notEqual(confirmedGuidance({text:'点击确定没反应',image:{...image,errorText:'支付结果未知'},state:{workflowId:'R34',updatedAt:Date.now()}})?.id,'R34');
+});
+
+test('R45 R48 物资不维护货位，供货方不一致转人工，不误伤批号',()=>{
+  const slot=confirmedGuidance({text:'物资可以设置货位吗'});
+  assert.ok(slot && 'text' in slot && slot.text.includes('物资目前不支持'));
+  assert.equal(confirmedGuidance({text:'码上放心和实际供货方不一样'})?.id,'R48');
+  assert.notEqual(confirmedGuidance({text:'药师帮发货单供应商维护的批号不一样'})?.id,'R48');
+});
+
+test('R49 退费和退药后可用量恢复，查看采集记录不能证明已退药',async()=>{
+  const ask=conversation();
+  assert.match((await ask('退费后码没有回到库存里面，库存里面有药但没有码了咋办？')).replyText!,/退费和退药都完成后.*可用量会恢复/);
+  assert.match((await ask('退回的追溯码在哪里能查到',screen({page:'库存信息',state:'发药出库、退药入库、采购入库'}))).replyText!,/批次信息.*采集记录/);
+  assert.match((await ask('对，药在码没有了')).replyText!,/可用量会恢复/);
+  assert.equal((await ask('码的可用量没恢复')).action,'handoff');
+  assert.notEqual(confirmedGuidance({text:'退费后已上传的追溯码退回了吗'})?.id,'R49');
+});
+test('R50 平板和 iPad 使用 App 入库，不能套用打印限制',async()=>{
+  const ask=conversation();
+  assert.match((await ask('用平板怎么录药。')).replyText!,/iPad.*App.*库存/);
+  assert.match((await ask('要下载光谱云诊app才可以?')).replyText!,/App/);
+  assert.match((await ask('那平板入库也是一样的?')).replyText!,/库存.*同步/);
+  assert.notEqual(confirmedGuidance({text:'iPad打印处方'})?.id,'R50');
+});
+test('R51 输液项目关联后提示添加，费项不印在处方上，只附对应视频',async()=>{
+  const d=await conversation()('开单打印的模板有什么版本的\n还有就是,如果开输液的,会自动带上输液费治疗费的吗\n输液费和治疗费会显示在处方单上吗');
+  assert.match(d.replyText!,/固定.*输液费和治疗费不会打印/);
+  assert.match(d.replyText!,/设置关联.*提示.*AuemdehWi/s);
+  assert.notEqual(confirmedGuidance({text:'输液费已收费怎么退费'})?.id,'R51');
+});
+
+test('R52 整年医保明细转人工，与地区单笔小票分开',async()=>{
+  const d=await conversation()('你们的系统可以帮我打印出2024年的医保结算明细吗');
+  assert.equal(d.action,'handoff');
+  assert.match(d.reason!,/整年医保结算明细/);
+  assert.notEqual(confirmedGuidance({text:'泰安医保打印去年的一笔结算明细小票'})?.id,'R52');
+});
+test('R41 仅圈出收费页未录入时不追问采购或收费，不推断医保对码',async()=>{
+  const d=await conversation()('这个是不是之前进货没有追溯码录入的原因?',screen({module:'医保与追溯码',pageTitle:'收费',state:'未录入',focus:'红圈圈出的0瓶和未录入'}));
+  assert.match(d.replyText!,/这次收费.*不能据此.*采集记录/);
+  assert.doesNotMatch(d.replyText!,/还是|对码|医保/);
+});
+
+test('R01 创建网页快捷方式不转入平台绑定或误发安装材料',async()=>{
+  const ask=conversation();
+  const first=await ask('等一会儿把码上放心平台帮我放在电脑桌面上');
+  assert.match(first.replyText!,/Chrome.*创建快捷方式/);
+  assert.doesNotMatch(first.replyText!,/绑定|API|https/);
+  const next=await ask('这个网址也可以创建在桌面上吧?');
+  assert.match(next.replyText!,/双击桌面/);
+  assert.notEqual(confirmedGuidance({text:'码上放心桌面图标打不开'})?.id,'R01');
+});
+
+test('R53 历史结算迁移不会进入药品 Excel 收料，不在群内索要完整文件',async()=>{
+  const ask=conversation();
+  const d=await ask('把以前的这些结算数据导入过来',screen({pageTitle:'病历处方'}));
+  assert.equal(d.action,'handoff');
+  assert.match(d.replyText!,/不要在群里/);
+  assert.doesNotMatch(d.replyText!,/给我|资料收齐|导出成/);
 });

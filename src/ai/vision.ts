@@ -20,6 +20,7 @@ export {
   type ComplexVisionModule,
 };
 
+import { conflictingBills, parseBill, type BillEvidence } from '../domain/billEvidence.js';
 export type ClinicIssueType = 'user_operation' | 'system_bug' | 'need_more_info' | 'unknown';
 
 export const pages = ['采购入库','库存信息','零售收费','收费单','药房','问诊','处方打印','打印设置','医保对码','码上放心','GSP验收记录','登录','未知'] as const;
@@ -38,6 +39,8 @@ export interface PreviousVisualContext {
 }
 
 export interface VisionInput {
+  /** 同一任务已确认的排障类型，仅作检查清单选择，不向模型提供虚构的上轮画面。 */
+  checklistHint?: ComplexVisionModule;
   images: string[];
   userText?: string;
   previousVisual?: PreviousVisualContext;
@@ -46,6 +49,7 @@ export interface VisionInput {
 }
 
 export interface VisionAnalysis {
+  bill?: BillEvidence;
   page?: typeof pages[number];
   /** 开放式页面标题/面包屑（不受 12 页面白名单限制，完整保留真实界面名） */
   pageTitle?: string;
@@ -173,6 +177,7 @@ export const VISION_JSON_SCHEMA_PROMPT = [
   '  "terminal": "只选截图中可确认的终端：' + terminals.join('、') + '",',
   '  "hasErrorPopup": false,',
   '  "state": "页面可见的单据状态或当前步骤，看不清留空",',
+  '  "bill": "仅收费单有退费行、退费诉求或空白草稿时输出对象，其他图省略。payment 仅整单：草稿/待收/已收/部分收费/欠费/已退费/退费中/未知；empty、paidListVisible 为布尔值，分别表示当前明细空白、左侧可见已收列表。rows 按行输出对象，每项 kind 为药品/项目/未知，refund 为已退费/未见标记/未退费/未知，medicine 为已发药/已退药/未发药/未知。无标签填未见标记。不要名称、金额或单号。",',
   '  "focus": "红框、箭头等明确标记所指控件，无标记留空",',
   '  "difference": "多张图按顺序描述可见差异，不推断因果，单张留空",',
   '  "conflict": false,',
@@ -263,11 +268,15 @@ export function shouldRunStage2Vision(
   if (!effectiveChecklist) return false;
   if (!COMPLEX_VISION_MODULES.has(effectiveChecklist.module)) return false;
   if (stage1.issueType === 'need_more_info') return false;
-  // 只在已读清的查询页省去二次精读。单据写操作、异常、关键控件缺失仍需原清单。
-  if (stage1.issueType === 'user_operation' && !stage1.conflict && !stage1.hasErrorPopup &&
+  // 纯查询或空白草稿已定位才可省去二次精读，写操作和异常仍走原清单。
+  if (['user_operation','unknown'].includes(stage1.issueType) && !stage1.conflict && !stage1.hasErrorPopup &&
       !stage1.errorText && !stage1.popupErrorText && !stage1.formAnomaly && !stage1.disabledOrMissingControls?.length &&
       stage1.stepTransition !== 'unrelated' && stage1.state && stage1.pageTitle) {
-    if (stage1.page === '码上放心' && stage1.pageTitle.includes('药品品种数据概况') &&
+    // 已经定位到空白草稿时，是否看得见左侧列表只影响指路用语，不需要再上传一次。
+    if (stage1.issueType === 'user_operation' && stage1.bill?.payment === '草稿' &&
+        stage1.bill.empty && !stage1.bill.rows.length &&
+        (stage1.page==='收费单' || stage1.page==='零售收费' || stage1.pageTitle==='收费')) return false;
+    if (stage1.page === '码上放心' && !stage1.bill &&
         /入库自验证率[：:\s]*\d+(?:\.\d+)?%/.test(stage1.state) &&
         /出库自验证率[：:\s]*\d+(?:\.\d+)?%/.test(stage1.state)) return false;
   }
@@ -284,7 +293,7 @@ export function shouldRunStage2Vision(
 /** 安全合并 Stage 1 轻定位与 Stage 2 模块精读结果；若 Stage 2 解析为空则无损回退到 Stage 1 */
 export function mergeVisionStageResults(stage1: VisionAnalysis, stage2: VisionAnalysis): VisionAnalysis {
   const stage2HasPayload = Boolean(
-    stage2.summary ||
+    stage2.bill || stage2.summary ||
       stage2.state ||
       stage2.errorText ||
       stage2.popupErrorText ||
@@ -308,6 +317,7 @@ export function mergeVisionStageResults(stage1: VisionAnalysis, stage2: VisionAn
   const hasErrorPopup = stage2.hasErrorPopup ?? stage1.hasErrorPopup;
 
   return {
+    ...(stage2.bill || stage1.bill ? {bill:stage2.bill ?? stage1.bill} : {}),
     issueType: stage2.issueType !== 'unknown' ? stage2.issueType : stage1.issueType,
     page: stage2.page && stage2.page !== '未知' ? stage2.page : stage1.page,
     ...(pageTitle ? { pageTitle } : {}),
@@ -316,7 +326,7 @@ export function mergeVisionStageResults(stage1: VisionAnalysis, stage2: VisionAn
     state: stage2.state || stage1.state,
     focus: stage2.focus || stage1.focus,
     difference: stage2.difference || stage1.difference,
-    conflict: Boolean(stage2.conflict || stage1.conflict),
+    conflict: Boolean(stage2.conflict || stage1.conflict || conflictingBills(stage1.bill,stage2.bill)),
     ...(mergedActions.length ? { visibleActions: mergedActions } : {}),
     ...(popupErrorText ? { popupErrorText } : {}),
     ...(mergedDisabled.length ? { disabledOrMissingControls: mergedDisabled } : {}),
@@ -467,7 +477,7 @@ export class OpenAiVisionAnalyzer implements VisionAnalyzer {
       result = parseVision(raw, input.images.length);
     } else {
       // 快路径（覆盖 ~80% 场景）：前置预测命中 4 个复杂模块时仅拼装该模块清单执行 1 次调用
-      const predicted = predictVisionModule(input.userText, input.previousVisual);
+      const predicted = predictVisionModule(input.userText, input.previousVisual) ?? input.checklistHint;
       if (predicted || input.images.length > 1) {
         // 多图同时对照时一次提供跨页核对项，避免整批图片再次上传和重复解码。
         const fastPrompt = predicted ? buildVisionSystemPrompt(VISION_JSON_SCHEMA_PROMPT, predicted) : LEGACY_VISION_SYSTEM_PROMPT;
@@ -597,7 +607,9 @@ export function parseVision(raw: string, count = 1): VisionAnalysis {
   const errorText = field('errorText', 180) || popupErrorText || '';
   const stepTransition = stepTransitions.find((t) => t === data.stepTransition);
   const hasErrorPopup = typeof data.hasErrorPopup === 'boolean' ? data.hasErrorPopup : undefined;
+  const bill = parseBill(data.bill);
   return {
+    ...(bill ? {bill} : {}),
     issueType,
     page: matchedPage,
     ...(pageTitle ? { pageTitle } : {}),
