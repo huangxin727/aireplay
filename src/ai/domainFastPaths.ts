@@ -33,7 +33,7 @@ import {
 } from '../domain/workflowSpecs.js';
 import { matchedManual, stepIndex } from '../kb/manual.js';
 import { formatIncidentContext } from './incidents.js';
-import { findEvidence, needsEvidenceSearch, rankEvidence, referenceDraft } from './evidenceAgent.js';
+import { buildStructuredReferenceCatalog, findEvidence, needsEvidenceSearch, rankEvidence, referenceDraft } from './evidenceAgent.js';
 import { normalizeReplyForRepeatCheck } from './preGates.js';
 import { taskSummary } from './conversation.js';
 import { isGreetingQuery, isVagueUserQuery } from '../kb/synonyms.js';
@@ -2831,8 +2831,23 @@ export async function runHybridRetrievalStage(
     replyGenerator.routeKnowledgeCatalog &&
     searchQuery
   ) {
-    const catalogText = catalogKb.buildCatalogSummary(260, searchQuery, initialHits);
-    if (catalogText) {
+    const baseCatalogText = catalogKb.buildCatalogSummary(260, searchQuery, initialHits);
+    if (baseCatalogText) {
+      const refCatalog = buildStructuredReferenceCatalog(
+        ctx.inputUserText || ctx.userText,
+        isolated ? [] : history,
+        ctx.lookupTools,
+      );
+      const refByItemId = new Map<string, KnowledgeHit>();
+      const extraLines: string[] = [];
+      for (const hit of refCatalog.values()) {
+        refByItemId.set(hit.item.id, hit);
+        const mod = hit.item.id.startsWith('rule:') ? '已确认规则' : '产品边界速查';
+        const cleanTitle = (hit.item.question ?? '').replace(/[|\n\r]/g, ' ').trim().slice(0, 56);
+        const preview = hit.item.content.replace(/[|\n\r]/g, ' ').trim().slice(0, 28);
+        if (cleanTitle) extraLines.push(`[${hit.item.id}] ${mod} | ${cleanTitle} | ${preview}`);
+      }
+      const catalogText = extraLines.length > 0 ? `${extraLines.join('\n')}\n${baseCatalogText}` : baseCatalogText;
       const routedIds = await replyGenerator
         .routeKnowledgeCatalog({
           question: searchQuery,
@@ -2844,7 +2859,17 @@ export async function runHybridRetrievalStage(
         .catch(() => []);
       if (routedIds.length > 0) {
         catalogRouted = true;
-        hits = catalogKb.mergeRoutedHits(hits, routedIds, Math.max(poolSize, config.kb.topK));
+        const pickedRefs = routedIds.map((id) => refByItemId.get(id)).filter((h): h is KnowledgeHit => Boolean(h));
+        const kbRoutedIds = routedIds.filter((id) => !refByItemId.has(id));
+        const mergedKbHits = kbRoutedIds.length > 0
+          ? catalogKb.mergeRoutedHits(hits, kbRoutedIds, Math.max(poolSize, config.kb.topK))
+          : hits;
+        if (pickedRefs.length > 0) {
+          const pickedIds = new Set(pickedRefs.map((h) => h.item.id));
+          hits = [...pickedRefs, ...mergedKbHits.filter((h) => !pickedIds.has(h.item.id))];
+        } else {
+          hits = mergedKbHits;
+        }
       }
     }
   }

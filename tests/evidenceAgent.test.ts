@@ -625,3 +625,101 @@ test('R01 工具并发查同一问题只检索一次，拒绝无关资料与检�
   assert.equal(inputs[0],inputs[1]);
   assert.deepEqual(results,['rejected','error']);
 });
+
+test('R01 查证首轮读取进度与候选资料不匹配时保留第二轮换读机会，且包含 R57/R58 目录', async () => {
+  const snapshot = progressSnapshot({ updatedAt: 1, terminal: '电脑' }, { at: 1, facts: {}, tried: [], suggested: [] });
+  const responses = [
+    { tool_calls: [call('inspect_progress', {}), call('read_reference', { id: 'D0' })] },
+    { tool_calls: [call('read_reference', { id: 'R57' }), call('read_reference', { id: 'R58' })] },
+    { content: '{"ids":["R57"]}' },
+  ];
+  const toolsEnabled: boolean[] = [];
+  const hits = await findEvidence({
+    kb,
+    question: '为什么发药后变动记录一般没有流水',
+    minScore: 0,
+    history: [],
+    progress: snapshot,
+    initial: [{ item: { id: 'doc0', source: '手册', isFaq: false, question: '历史处方查询', content: '在问诊中查看历史处方。' }, score: 0.5 }],
+    generator: {
+      async generateReply() {
+        return '';
+      },
+      async callEvidenceTools(input) {
+        return runToolCallingLoop({
+          ...input,
+          model: 'test',
+          maxSteps: 3,
+          maxCalls: 4,
+          nonQuotaTools: ['inspect_progress'],
+          finalize: { instruction: '选择依据' },
+          client: {
+            chat: {
+              completions: {
+                async create(body) {
+                  toolsEnabled.push(Boolean(body.tools));
+                  return { choices: [{ message: responses.shift() }] } as never;
+                },
+              },
+            },
+          },
+        });
+      },
+    },
+  });
+  assert.deepEqual(toolsEnabled, [true, true, false]);
+  assert.equal(hits[0]?.item.id, 'rule:R57');
+  assert.match(hits[0]?.item.content ?? '', /自备药/);
+});
+
+test('R01 目录路由降级回退也能直接命中已确认规则与产品能力是非边界表', async () => {
+  const config = loadConfig();
+  Object.assign(config.kb, { enabled: true, dir: '', catalogRoutingEnabled: true, evidenceToolsEnabled: true });
+  config.ai.mode = 'llm';
+  let receivedCatalog = '';
+  let receivedContext = '';
+  const bot = new ReplyOrchestrator({
+    config,
+    kbRetriever: kb,
+    store: new InMemorySessionStore(),
+    lookupTools: [
+      {
+        id: 'product_capability_boundaries',
+        description: '光谱云诊产品能力是非边界表',
+        references: [
+          {
+            source: '光谱云诊产品能力是非边界表',
+            title: '未收费处方无法修改原因',
+            content: '未收费的处方如包含已执行的治疗或检验项目，系统会锁定处方修改，需先撤销执行记录后再修改。',
+          },
+        ],
+        matches: () => false,
+        async lookup() {
+          return undefined;
+        },
+      },
+    ],
+    replyGenerator: {
+      async callEvidenceTools() {
+        return undefined;
+      },
+      async routeKnowledgeCatalog({ catalogText }) {
+        receivedCatalog = catalogText;
+        return ['table:product_capability_boundaries:未收费处方无法修改原因', 'rule:R05'];
+      },
+      async generateReply({ knowledgeContext }) {
+        receivedContext = knowledgeContext ?? '';
+        return '未收费的处方如果包含已执行的项目，需要先到【执行】撤销执行记录后再修改。';
+      },
+      async verifyReply() {
+        return { ok: true, source: 0 };
+      },
+    },
+  });
+
+  const d = await bot.decide({ sessionId: 'b22-fallback', uid: 'u', userText: '还没收钱的这张单子为啥还是点不动编辑呢' });
+  assert.match(receivedCatalog, /\[table:product_capability_boundaries:未收费处方无法修改原因\]/);
+  assert.match(receivedCatalog, /\[rule:R57\]/);
+  assert.match(receivedContext, /未收费的处方如包含已执行的治疗或检验项目/);
+  assert.equal(d.action, 'reply');
+});

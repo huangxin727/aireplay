@@ -770,11 +770,12 @@ export class AiReplyGenerator implements ReplyGenerator {
       ...input, model, temperature: 0, maxTokens: 240,
       client: { chat: { completions: { create: (body, options) => this.complete('查证', body, options) } } },
       extraBody: extraBodyForModel(this.config.baseUrl, model),
-      maxSteps: feedback ? 2 : 3, maxCalls: feedback ? 1 : 3,
+      maxSteps: feedback ? 2 : 3, maxCalls: feedback ? 1 : 4,
+      nonQuotaTools: feedback ? undefined : ['inspect_progress'],
       totalTimeoutMs: Math.min(this.config.timeoutMs, feedback ? 3400 : 6500),
-      // 同一步已经读取进度及正式资料时直接选择依据，单独的未命中检索仍能换词。
+      // 进度读取不占用资料查阅配额；首轮试读正文不匹配时保留第 2 轮换词检索或补读速查表的机会。
       finalize: feedback ? {after:'inspect_progress',instruction:'只输出排障进度 JSON，不确定返回 {}。'} :
-        {afterProgressAndRead:true,instruction:'查阅结束。按约定 JSON 选择实际读过的依据或已核实缺失的问题键。无依据返回 {"ids":[]}。'},
+        {instruction:'查阅结束。按约定 JSON 选择实际读过的依据或已核实缺失的问题键。无依据返回 {"ids":[]}。'},
     });
   }
 
@@ -1145,6 +1146,8 @@ export interface ToolCallingLoopInput {
   /** 最大调用步数（默认 3，上限 5） */
   maxSteps?: number;
   maxCalls?: number;
+  /** 不计入资料查询配额的零成本本地状态工具（如 inspect_progress） */
+  nonQuotaTools?: readonly string[];
   /** 设定 after 时提前结束查证，否则在步数或调用预算用尽时要求作出选择。 */
   finalize?: {after?:string; afterProgressAndRead?:boolean; instruction:string};
   totalTimeoutMs?: number;
@@ -1226,13 +1229,17 @@ export async function runToolCallingLoop(
   const toolCalls: ToolCallTraceEntry[] = [];
   let lastContent = '';
 
+  const nonQuotaSet = new Set(input.nonQuotaTools ?? []);
+  const countQuotaCalls = (entries: readonly { toolName: string }[]) =>
+    entries.filter((c) => !nonQuotaSet.has(c.toolName)).length;
+
   for (let step = 1; step <= maxSteps; step += 1) {
     const timeout = remaining();
     if (timeout <= 0) return {content:'', stepsUsed:step-1, exhaustedMaxSteps:false, timedOut:true, toolCalls};
     const ready = input.finalize?.afterProgressAndRead &&
       toolCalls.some(c=>c.toolName==='inspect_progress' && !c.error && c.result && !c.result.includes('"error":')) &&
       toolCalls.some(c=>c.toolName==='read_reference' && !c.error && c.result?.includes('"text":'));
-    const finalize = input.finalize && step>1 && (ready || step===maxSteps || toolCalls.length>=maxCalls ||
+    const finalize = input.finalize && step>1 && (ready || step===maxSteps || countQuotaCalls(toolCalls)>=maxCalls ||
       toolCalls.some(call=>call.toolName===input.finalize?.after && !call.error));
     const messages = [...conversation];
     if (finalize) messages.push({role:'user',content:input.finalize!.instruction});
@@ -1278,7 +1285,8 @@ export async function runToolCallingLoop(
       };
     }
 
-    if (finalize || toolCalls.length + calls.length > maxCalls)
+    const incomingQuotaCalls = calls.filter((c) => !(c.type === 'function' && nonQuotaSet.has(c.function.name))).length;
+    if (finalize || countQuotaCalls(toolCalls) + incomingQuotaCalls > maxCalls)
       return {content:'', stepsUsed:step, exhaustedMaxSteps:true, toolCalls};
     conversation.push({
       role: 'assistant',

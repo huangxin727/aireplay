@@ -68,13 +68,14 @@ function distinctChapters(query: string, hits: KnowledgeHit[], seen: Set<string>
     .slice(0,4).map(({title,hit})=>{seen.add(title);return hit;});
 }
 
-/** 仅返回本轮实际取回的原始条目。模型的检索词、工具参数和自由文本不能作为答复或事实。 */
-export async function findEvidence(input: EvidenceRequest, observe?: (trace: EvidenceTrace) => void): Promise<KnowledgeHit[]> {
-  const { generator, question } = input;
-  if (!generator.callEvidenceTools) return [];
-  const trace: EvidenceTrace = {tools:[], selected:[], outcome:'fallback'};
+/** 构建已确认业务规则（R）与本地公开速查表（T）的统一候选目录，供 evidenceAgent 与目录路由降级共享 */
+export function buildStructuredReferenceCatalog(
+  question: string,
+  history: readonly ChatMessage[],
+  tables?: readonly ReadOnlyLookupTool[],
+): Map<string, KnowledgeHit> {
   const catalog = new Map<string, KnowledgeHit>();
-  const inScope = scopedReferences([question, ...input.history.slice(-4).filter(m=>m.role==='user').map(m=>m.content)].join(' '));
+  const inScope = scopedReferences([question, ...history.slice(-4).filter(m=>m.role==='user').map(m=>m.content)].join(' '));
   for (const [id, title, content] of references) {
     if (!inScope(id)) continue;
     catalog.set(id, {item:{id:'rule:'+id, source:'已确认规则 '+id, question:title, content, isFaq:false}, score:0.96});
@@ -82,7 +83,7 @@ export async function findEvidence(input: EvidenceRequest, observe?: (trace: Evi
   for (const [id,[title,content]] of Object.entries(procedures)) {
     catalog.set(id, {item:{id:'rule:'+id,source:'已确认规则 '+id,question:title,content,isFaq:false},score:0.96});
   }
-  for (const table of input.tables ?? []) {
+  for (const table of tables ?? []) {
     for (const row of table.references ?? []) {
       if (!regionApplicable(row.title, question) || catalog.size >= references.length + Object.keys(procedures).length + 48) continue;
       const key = 'T'+catalog.size;
@@ -90,6 +91,15 @@ export async function findEvidence(input: EvidenceRequest, observe?: (trace: Evi
         question:row.title, content:row.content.slice(0,600), isFaq:false}, score:0.96});
     }
   }
+  return catalog;
+}
+
+/** 仅返回本轮实际取回的原始条目。模型的检索词、工具参数和自由文本不能作为答复或事实。 */
+export async function findEvidence(input: EvidenceRequest, observe?: (trace: EvidenceTrace) => void): Promise<KnowledgeHit[]> {
+  const { generator, question } = input;
+  if (!generator.callEvidenceTools) return [];
+  const trace: EvidenceTrace = {tools:[], selected:[], outcome:'fallback'};
+  const catalog = buildStructuredReferenceCatalog(question, input.history, input.tables);
   const fetched = new Map<string, KnowledgeHit>();
   // 只在当前请求内共享搜索结果，换词仍可取新章节。
   const searches = new Map<string, Promise<string>>();
