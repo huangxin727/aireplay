@@ -151,8 +151,13 @@ export function loadCollectHandoffFlows(kbDir: string): CollectHandoffFlow[] {
   return Array.from(byId.values());
 }
 
+const BUILTIN_FLOW_EXCLUSIONS: Readonly<Record<string, RegExp>> = {
+  mashang_onboarding_assist:
+    /驳回|未通过|没通过|不通过|审核失败|入驻失败|冲突|有影响|会影响|其他系统|别的系统|其他软件|别的软件|换系统/,
+};
+
 /**
- * 精准匹配前置收料流程：命中 `triggerKeywords` 且严格排除 `excludeKeywords`。
+ * 精准匹配前置收料流程：命中 `triggerKeywords` 且严格排除内置护栏与 `excludeKeywords`。
  */
 export function matchCollectHandoffFlow(text: string, flows: CollectHandoffFlow[]): CollectHandoffFlow | null {
   const normalized = (text ?? '').normalize('NFKC').trim().toLowerCase();
@@ -160,6 +165,7 @@ export function matchCollectHandoffFlow(text: string, flows: CollectHandoffFlow[
 
   for (const flow of flows) {
     if (!flow || !Array.isArray(flow.triggerKeywords)) continue;
+    if (BUILTIN_FLOW_EXCLUSIONS[flow.id]?.test(normalized)) continue;
     const excluded = (flow.excludeKeywords ?? []).some((kw) => {
       const k = kw.trim().toLowerCase();
       return Boolean(k) && normalized.includes(k);

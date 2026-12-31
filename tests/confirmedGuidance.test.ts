@@ -1291,19 +1291,31 @@ test('R58 手输完整追溯码无需追问终端，只有序列号时不能拼�
 });
 
 test('R68 码上放心入驻驳回与跨系统冲突咨询不触发首次入驻收料，采购入库注入阶段与端别约束', async () => {
-  const flows = loadCollectHandoffFlows(path.resolve('knowledge'));
-  assert.equal(
-    matchCollectHandoffFlow('之前在其他系统入驻码上放心了，现在绑定云诊会有冲突或有影响吗？', flows),
-    null,
-  );
-  assert.equal(
-    matchCollectHandoffFlow('申请入驻码上放心审核没通过被驳回了怎么办', flows),
-    null,
-  );
-  assert.equal(
-    matchCollectHandoffFlow('老师帮我申请入驻码上放心', flows)?.id,
-    'mashang_onboarding_assist',
-  );
+  const ciFallbackFlow = {
+    id: 'mashang_onboarding_assist',
+    title: '码上放心协助申请入驻',
+    module: '医保追溯码',
+    triggerKeywords: ['申请入驻码上放心', '入驻码上放心', '码上放心怎么入驻'],
+    excludeKeywords: ['已入驻', '怎么绑定'],
+    requiredMaterials: ['营业执照、执业许可证或备案证', '入驻联系人手机号'],
+    collectPrompt: '请发送入驻资料',
+    handoffConfirmReply: '收到资料，马上转人工',
+  };
+  const localFlows = loadCollectHandoffFlows(path.resolve('knowledge'));
+  for (const flows of [localFlows.length ? localFlows : [ciFallbackFlow], [ciFallbackFlow]]) {
+    assert.equal(
+      matchCollectHandoffFlow('之前在其他系统入驻码上放心了，现在绑定云诊会有冲突或有影响吗？', flows),
+      null,
+    );
+    assert.equal(
+      matchCollectHandoffFlow('申请入驻码上放心审核没通过被驳回了怎么办', flows),
+      null,
+    );
+    assert.equal(
+      matchCollectHandoffFlow('老师帮我申请入驻码上放心', flows)?.id,
+      'mashang_onboarding_assist',
+    );
+  }
 
   const rejected = await conversation()('我们提交的码上放心入驻审核被驳回了怎么处理');
   assert.equal(rejected.action, 'handoff');
