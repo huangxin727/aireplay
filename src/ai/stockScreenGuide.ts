@@ -285,7 +285,7 @@ const guides = {
   match: {
     ...match,
     question: true,
-    text: '请点“未匹配”这一行的【药品名称】，在下拉列表里找已有档案。名称、规格和厂家都一致才能关联，先不要重复建档。能找到对应档案吗？',
+    text: '请点编码未匹配这一行的【药品名称】，在下拉列表里找已有档案。名称、规格和厂家都一致才能关联，先不要重复建档。能找到对应档案吗？',
   },
   select: {
     ...match,
@@ -647,7 +647,7 @@ export function stockScreenGuide(text: string, prior = '', v?: VisionAnalysis): 
   if (
     inbound && !emptyRows &&
     !/对码|医保|收费|销售/.test(note + t) &&
-    (/未匹配/.test(note + t) || (last === 'required' && /^有的?$/.test(t)))
+    (/未匹配|编码不匹配|不匹配编码/.test(note + t) || (last === 'required' && /^有的?$/.test(t)))
   )
     return guides.match;
   if (!emptyRows && (last === 'match' || last === 'select')) {

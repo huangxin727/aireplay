@@ -431,6 +431,14 @@ function inboundSync(t: string, state?: SessionDiagnosisState): Advice | undefin
   const follow = state?.workflowId === 'R30' && !state.fromStaff;
   const historical = state?.workflowId === 'R33' && !state.fromStaff;
   const platform = matches(t, '码上放心', '马上放心', '放心码平台');
+  if (!/已入库|入库了|已导入|已采集|已售|出库|手机|删除|重复|不匹配|未匹配|数量不对|报错|失败|明细为空|退货|补录|上传/.test(t)) {
+    if (platform && /(?:没|没有|查不到|找不到)(?:有)?(?:进货信息|进货记录|发货单)/.test(t))
+      return answer('R33','先确认云诊已绑定码上放心，在【采购入库】→【码上放心入库】→【发货单导入】核对日期和供应商。如果仍为空，再请供应商核实对应发货单是否已上传。先别重复入库。');
+    if (/不是药[师事]帮|非药[师事]帮/.test(t) && /一键导入|一键入库/.test(t) && t.includes('追溯码'))
+      return answer('R33','如果已绑定码上放心，且平台有对应发货单，可以从发货单导入。'+R33.import+'导入后逐行核对药品和追溯码有没有带出，避免重复采集。');
+    if (/每盒|逐盒|一盒一盒/.test(t) && /手动入库/.test(t) && !/追溯|扫码/.test(t))
+      return answer('R33','同一药品同一批次可按实际到货数量录入，不同批次分开核对。数量录入和逐盒采码是两件事。如果已对接码上放心并有发货单，'+R33.import);
+  }
   if (!follow && !historical && !platform) return;
   if (matches(t, '已手动入库', '手工入库', '已在云诊', '云诊已', '云诊里已', '拍单入库', '开关', '关闭', '没绑定',
     '未绑定', '没对接', '未对接', '解绑', '出库', '销售', '退货', '盘点', '删除', '撤销', '修改', '报错', '失败',
@@ -464,7 +472,8 @@ function inboundSync(t: string, state?: SessionDiagnosisState): Advice | undefin
 
 // R28/R29 只解释查看位置，不以截图中的比例推断某笔单据已上传或允许重新入库。
 function lookupGuide(t:string, previous:string, state?:SessionDiagnosisState, image?:VisionAnalysis):Advice|undefined {
-  if (matches(t,'退费','退药','删除','补传','重新上传','怎么上传','撤销','解绑','重复入库','重新入库','盘点','报错','失败','异常','修改','无法','点不了','打不开','没反应','识别错','不识别','找不到','没有入口')) return;
+  if (matches(t,'退费','退药','删除','补传','重新上传','怎么上传','撤销','解绑','重复入库','重新入库','盘点','报错','失败','修改','无法','点不了','打不开','没反应','识别错','不识别','找不到','没有入口')) return;
+  if (t.includes('异常') && !/担心.*(?:不达标|异常)/.test(t)) return;
   const {R28,R29}=serviceRules;
   const screen=[image?.pageTitle,image?.state,image?.focus,image?.summary].join(' ');
   const metric=(s:string)=>matches(s,'自验证率','出入库验证率','出库验证率','入库验证率');
@@ -473,6 +482,9 @@ function lookupGuide(t:string, previous:string, state?:SessionDiagnosisState, im
   if (metric(t) && /同时发药/.test(t) && /出库|扣库存/.test(t) && !/没扣|没出库|未出库|库存不足/.test(t))
     return answer('R28','选择【同时发药】后，完成收费且发药出库成功，才按实际数量扣库存。可到【药房】看原单发药状态，已发的不用再发。' + R28.where);
   const follow=state?.workflowId==='R28' && !state.fromStaff;
+  if (t.includes('码上放心') && /按.{0,3}支.{0,6}(?:使用|出库)/.test(t) && /率.*达标|验证率|合规率/.test(t) &&
+      !/报错|失败|补传|退费|撤销|删除/.test(t))
+    return answer('R28','仅凭按支出库不能判断平台是否核验通过。请在【码上放心】核对这笔销售上传记录和出库自验证率。'+R28.detail+'先别重复出库。');
   const rateOnScreen=!!image && metric(screen) && (image.page==='码上放心' || screen.includes('码上放心') || follow || previous.includes('出入库率'));
   if (image && metric(image.state ?? '') && /入库(?:自)?验证率/.test(t) && !/出库(?:自)?验证率/.test(t) &&
       /以前|之前|历史|怎么验证|导入/.test(t))
@@ -527,6 +539,12 @@ export function confirmedGuidance({ text, previous = '', state, image }: Turn): 
   if (insurance) return insurance;
   if (matches(t, '权限不足', '扣款', '不到账', '投诉', '退款', '转人工', '密码', '验证码', '帮我操作')) return;
   if (image?.issueType === 'system_bug') return;
+  // R05 明确的先退药提示，不能从“退费”两个字推断药品已退回。
+  if (image && /退费|退款/.test(t) && /请先退药(?:后)?再(?:进行)?退费/.test([image.popupErrorText,image.errorText].join(' ')) &&
+      !/医保|欠费|已执行|已退药|退药了|未发药|没发药|已退费|同时退药|重复|失败|已扣|权限|退款中|退费中/.test(t+(image.state ?? '')+(image.errorText ?? '')) &&
+      !image.bill?.rows.some(r=>r.medicine==='已退药'||r.medicine==='未发药') &&
+      (!image.bill || ['未知','已收'].includes(image.bill.payment)))
+    return answer('R05',serviceRules.R05.returnFirst);
   const stockOrder = stockOrderGuidance(turn);
   if (stockOrder) return stockOrder;
   const scanStatus = image?.errorText?.trim();

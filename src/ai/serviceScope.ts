@@ -16,9 +16,19 @@ export function settlementImport(text:string) {
     has(text,['结算数据','结算流水','收费流水','收费数据','历史结算','收款明细','历史收费']);
 }
 
+// R68 只读当前轮的失败状态，前文只能补充平台，不能把上次驳回当成当前状态。
+export function rejectedOnboarding(text:string, priorPlatform = false) {
+  const t = text.replace(/\s/g,'');
+  if (!priorPlatform && !/[码马]上放心/.test(t)) return false;
+  if (/医保|药师帮|处方|支付|上传|发货单|销售|退货|审核中|等待审核|待审核|重新提交中|已(?:经)?(?:审核)?通过|如果|假如/.test(t)) return false;
+  return /(?:入驻|注册|审核|审批)(?:申请|结果|状态|显示|提示|又|还是|一直|已|被|为|[:：，,]){0,4}(?:驳回|未(?:能)?通过|没(?:有)?通过|没过|未过|不通过|失败)|(?:被?驳回|未通过|没通过)(?:了)?(?:入驻|审核)/.test(t);
+}
+
 // 升级条件先于通用流程，不能让知识检索用一张其他系统的截图猜测清算入口。
 export function confirmedEscalation({text,previous='',image}:Turn):Extract<Advice,{reason:string}> | undefined {
   const screen=[image?.pageTitle,image?.state,image?.summary,image?.errorText,image?.popupErrorText].join(' ');
+  if (rejectedOnboarding(text+' '+screen, /[码马]上放心/.test(previous) && !image))
+    return {id:'R68',...serviceRules.R68};
   if (has(text+screen,['暂时无法获取地纬退费状态','医保局此单已撤销','医保已撤销，云诊记账未确认']))
     return {id:'R55',...R55.abnormal};
   if (text.includes('医保') && text.includes('明细') && has(text,['打印','导出']) &&

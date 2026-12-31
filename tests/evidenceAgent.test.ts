@@ -23,6 +23,14 @@ const ask = (callEvidenceTools:ReplyGenerator['callEvidenceTools']) => findEvide
   generator:{callEvidenceTools,async generateReply(){return '';}}, kb, question:'之前用的那些药在哪儿看',history:[],minScore:0.1,
 });
 
+test('R59 R60 R61 手动入库、包装层级与签字人规则也能经云端查证工具读取',async()=>{
+  for(const [id,pattern] of [['R59',/分店不显示/],['R60',/数量单位栏/],['R61',/当前患者/],['R05-unpaid',/未执行或已撤销/]] as const){
+    const hits=await ask(invoke({tool_calls:[call('read_reference',{id})]},{content:JSON.stringify({ids:[id]})}));
+    assert.equal(hits[0]?.item.id,'rule:'+id);
+    assert.match(hits[0]!.item.content,pattern);
+  }
+});
+
 test('R21 至 R27 条件性规则可通过工具查阅，不能把规则当本单状态直接发给客户', async()=>{
   // R25 是固定人工分流，不由模型决定。
   for (const id of ['R21','R22','R23','R24','R26','R27']) {

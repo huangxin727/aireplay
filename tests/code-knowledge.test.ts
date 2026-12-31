@@ -10,6 +10,7 @@ import { CLINIC_SYSTEM_MENU_MAP } from '../src/ai/clinicMenuMap.js';
 import {
   ADMIN_SECOND_LEVEL_MENUS,
   PC_FIRST_LEVEL_MENUS,
+  STATISTICS_SECOND_LEVEL_MENUS,
   STOCK_SECOND_LEVEL_MENUS,
   VERIFIED_CLINIC_UI_TERMS,
   validateMenuPathInAnswer,
@@ -67,8 +68,12 @@ test('三端菜单真值树与 CLINIC_SYSTEM_MENU_MAP 完整对齐真实前端�
   assert.equal(PC_FIRST_LEVEL_MENUS.length, 18, 'PC 一级菜单应为 18 项（含检查）');
   assert.equal(STOCK_SECOND_LEVEL_MENUS.length, 8, '【库存】顶栏二级页签应为 8 项');
   assert.equal(ADMIN_SECOND_LEVEL_MENUS.length, 15, '【管理】左侧二级设置菜单应为 15 项');
+  assert.equal(STATISTICS_SECOND_LEVEL_MENUS.length, 5, '【统计】顶栏二级页签应为 5 项');
 
-  for (const label of ['检查', '库存设置', '追溯码设置', '科室设置', '操作日志', '调拨', '领用', '供应商']) {
+  for (const label of [
+    '检查', '库存设置', '追溯码设置', '科室设置', '操作日志', '调拨', '领用', '供应商',
+    '经营统计', '库存统计', '进销存统计', '财务报表', '导入选中订单',
+  ]) {
     assert.ok(CLINIC_SYSTEM_MENU_MAP.includes(label), `常驻菜单地图应包含真实菜单：${label}`);
     assert.ok(VERIFIED_CLINIC_UI_TERMS.has(label), `UI 白名单集合应包含真实菜单：${label}`);
   }
@@ -80,8 +85,14 @@ test('通用菜单父子路径校验：放行真实路径与跨句跳转，精�
   assert.equal(validateMenuPathInAnswer('进入【库存】→【领用】→【新增领用】选择物资。'), undefined);
   assert.equal(validateMenuPathInAnswer('可在【问诊】右侧点击【检验】，或在【问诊】→【诊疗项目】添加。'), undefined);
   assert.equal(validateMenuPathInAnswer('先到【库存】→【采购入库】补足库存，再回【药房】勾选发药。'), undefined);
+  assert.equal(validateMenuPathInAnswer('电脑端进入【统计】→【库存统计】→【进销存统计】筛选日期后点【导出】。'), undefined);
+  assert.equal(validateMenuPathInAnswer('打开 App【库存】→【码上放心入库】，勾选发货单点【导入选中订单】。'), undefined);
 
   // 跨模块串台精准拦截
+  assert.equal(
+    validateMenuPathInAnswer('请打开【库存】→【库存统计】查看月末库存金额。'),
+    '库存统计位于【统计】模块下，不能从【库存】进入',
+  );
   assert.equal(
     validateMenuPathInAnswer('请打开【库存】→【库存设置】修改效期预警周期。'),
     '库存设置位于【管理】模块下，不能从【库存】进入',
@@ -335,4 +346,7 @@ test('正式知识库已成功接入 18 张已审代码事实卡并支持盲区�
     assert.equal(item.isFaq, false);
     assert.doesNotMatch(item.content, /ServiceImpl|\.java\b|\.tsx\b/);
   }
+  const statsCard = approvedItems.find((item) => item.id === 'code:stats:date-range-and-monthly-report-limits');
+  assert.ok(statsCard, '应包含统计报表日期范围与财务报表自然月边界卡');
+  assert.match(statsCard!.content, /【统计】→【库存统计】→【进销存统计】.*完整自然月/s);
 });

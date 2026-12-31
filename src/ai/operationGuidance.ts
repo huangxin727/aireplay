@@ -101,7 +101,9 @@ function stockImport(t: string, last: string | undefined, v?: VisionAnalysis) {
   if (v?.page === '采购入库' && /编码未匹配/.test(fields) && /更换药品/.test(v.popupErrorText || v.errorText) &&
       !v.disabledOrMissingControls?.some(s=>s.includes('更换药品')) && /入库|保存|匹配/.test(t))
     return step('入库编码匹配',
-      '图里这条药品编码还没匹配。点提示里的【更换药品】，按药名、厂家和规格选已有档案。其他未匹配的行也要逐条核对，不用重新录整张单。',
+      /点击对应.{0,3}药品名称/.test(fields)
+        ? '点“未匹配”行的【药品名称】，在下拉列表里找已有档案。按名称、规格和厂家逐项核对，一致后再关联，先不要重复建档。'
+        : '图里这条药品编码还没匹配。点提示里的【更换药品】，按药名、厂家和规格选已有档案。其他未匹配的行也要逐条核对，不用重新录整张单。',
       '入库匹配','选药档案','订单空表');
   if (/不在(?:本次)?盘点范围/.test(fields + t))
     return step(

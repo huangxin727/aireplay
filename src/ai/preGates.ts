@@ -1,6 +1,6 @@
 import type { AppConfig } from '../config/env.js';
 import { renewalRequest } from './confirmedGuidance.js';
-import { settlementImport } from './serviceScope.js';
+import { rejectedOnboarding, settlementImport } from './serviceScope.js';
 import { serviceRules } from '../domain/confirmedRules.js';
 import { billingFacts } from '../domain/billingProgress.js';
 import { traceFacts } from '../domain/traceProgress.js';
@@ -609,6 +609,12 @@ export async function runPreGates(input: PreGatesInput): Promise<PreGatesResult>
     return {decision:handoff('历史结算数据导入范围需要单独核实',[],undefined,{
       replyText:'历史结算数据需要单独核实能否导入，我帮您转人工确认。请先不要在群里发送结算表、病历或患者信息。',
     }),confirmedRemoval};
+  }
+  // R68 已驳回的申请先查失败原因，不能再次触发首次入驻收料。
+  if (rejectedOnboarding(ctx.inputUserText, !topicReset && activeCollectFlow?.id === 'mashang_onboarding_assist')) {
+    if (activeCollectFlow && !deferState) store.mergeDiagnosisState?.(sessionId, { collectHandoffId: undefined });
+    const {reason,notice}=serviceRules.R68;
+    return {decision:handoff(reason,[],undefined,{replyText:notice}),confirmedRemoval};
   }
   // 前置收料转人工流程
   if (!subCall && collectFlows.length) {

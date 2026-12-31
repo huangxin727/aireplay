@@ -44,6 +44,9 @@ export function customerGoalConflict(current: string, recent: readonly string[],
   if (goal.includes('货位') && /药品名称|药品名|药名/.test(answer) &&
       /(?:货位|存放位置).{0,18}(?:填|写|加|放|录).{0,8}(?:药品名|药名)|(?:药品名|药名).{0,10}(?:填|写|加|放|录).{0,8}货位/.test(answer))
     return '不能建议把货位写入药品名称，货位管理入口需核实';
+  if (/(?:医疗)?器械/.test(goal) && /入库/.test(goal) && !/诊疗项目/.test(goal) &&
+      answer.includes('诊疗项目') && !/(?:不要|不能|不是|并非|不在)[^，,。！？]{0,14}诊疗项目/.test(answer))
+    return '医疗器械入库需在库存模块按物资建档，不能引导到诊疗项目新增';
   if (current.includes('未对码') && !/标识码|前七位|前7位/.test(current)) {
     if (/前7位|前七位|标识码/.test(answer)) return '未对码不是修改追溯码前缀的依据';
     if (!/医保|追溯码采集|采集追溯码|采码弹窗/.test(current) && /医保对码|医保编码/.test(answer))
@@ -160,6 +163,9 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
     return '采购入库在库存下，不能从药房进入';
   const menuPathError = validateMenuPathInAnswer(affirmative);
   if (menuPathError) return menuPathError;
+  if (/(?:医疗)?器械/.test(question) && /入库/.test(question) && !/诊疗项目/.test(question) &&
+      affirmative.replace(/(?:不是|并非|不在)[^，,。！？]{0,20}诊疗项目/g, '').includes('诊疗项目'))
+    return '医疗器械入库需在库存模块按物资建档，不能引导到诊疗项目新增';
   // R01 界面数字不是设置依据。未确认采集条件时不得引导绕过拦截。
   if (affirmative.includes('强制拦截') && ['取消','关闭','去掉','不勾选'].some(action=>affirmative.includes(action)))
     return '缺少允许关闭采集拦截的操作依据，请保留原设置';

@@ -3,9 +3,13 @@ import { billingFacts } from '../src/domain/billingProgress.js';
 import { checkAnswer } from '../src/ai/answerCheck.js';
 import { startsNewTask } from '../src/ai/conversation.js';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import test from 'node:test';
 import { confirmedGuidance, renewalRequest } from '../src/ai/confirmedGuidance.js';
+import { ruleInstructions } from '../src/domain/supportPolicy.js';
+import { loadCollectHandoffFlows, matchCollectHandoffFlow } from '../src/kb/collectHandoff.js';
 import { ReplyOrchestrator } from '../src/ai/orchestrator.js';
+import { operationGuidance } from '../src/ai/operationGuidance.js';
 import { stockScreenGuide } from '../src/ai/stockScreenGuide.js';
 import type { VisionAnalysis } from '../src/ai/vision.js';
 import { openingQuestion } from '../src/ai/turnBoundary.js';
@@ -66,6 +70,220 @@ function conversation(previous?: [string, string], observeVision?: (text?:string
     return d;
   };
 }
+
+test('R66 采购单同药按批次分行，赠品进价为零，不要求退货或重复建档',async()=>{
+  const ask=conversation();
+  const d=await ask('采购入库单同一种药有两个批次，能添加两行吗？');
+  assert.match(d.replyText,/多次添加.*每行对应一个批次.*批号.*进价.*数量/);
+  assert.doesNotMatch(d.replyText,/退货|填 0/);
+  const gift=await ask('那买赠的呢？');
+  assert.match(gift.replyText,/赠品另加一行.*进价填 0/);
+  const mixed=await conversation()('一张单子上两个一样的药，另一个不能入库，买赠怎么录？');
+  assert.match(mixed.replyText,/同一张采购入库单.*不用重复建档.*同批次.*赠品.*进价填 0/);
+  assert.doesNotMatch(mixed.replyText,/退货|作废/);
+  for(const text of ['不同药品有两行怎么入库','另一个单子赠品进价如何填写','赠品已经入库了进价填错了','同一药品两行入库后如何退货','销售买赠怎么收费','同一种药分两行开处方'])
+    assert.notEqual(confirmedGuidance({text})?.id,'R66');
+});
+
+test('R67 手机码上放心直接勾选发货单，不能跨端重复入库',async()=>{
+  const ask=conversation(['有没有简单的入库方法','请问是哪种方式呢']);
+  const d=await ask('手机入库可以对接马上放心平台一件入库吗');
+  assert.match(d.replyText,/App【库存】→【码上放心入库】.*勾选.*发货单.*【导入选中订单】.*不要重复/);
+  assert.doesNotMatch(d.replyText,/电脑|先手动|不支持|拍单入库/);
+  assert.equal(confirmedGuidance({text:'码上放心发货单怎么导入',image:screen({terminal:'手机',page:'采购入库'})})?.id,'R67');
+  assert.equal(confirmedGuidance({text:'手机端呢',state:{workflowId:'R33',updatedAt:1}})?.id,'R67');
+  for(const text of ['电脑码上放心入库怎么导入发货单','手机码上放心入库找不到发货单','手机上已手动入库还要导入码上放心发货单吗','手机码上放心入库上传失败','手机药师帮发货单怎么导入'])
+    assert.notEqual(confirmedGuidance({text})?.id,'R67');
+});
+
+test('R68 码上放心审核驳回先查失败原因并转人工，不重新收集资料',async()=>{
+  const d=await conversation()('老师，码上放心的审核没有通过，能帮忙吗？');
+  assert.equal(d.action,'handoff');
+  assert.match(d.replyText!,/先查看.*失败原因.*转人工/);
+  assert.doesNotMatch(d.replyText!,/请提供|发给我|营业执照|等待审核/);
+  const s=await conversation()('这个怎么处理',screen({page:'码上放心',state:'码上放心入驻审核被驳回'}));
+  assert.equal(s.action,'handoff');
+  assert.match(s.replyText!,/失败原因.*转人工/);
+  for(const text of ['码上放心还在等待审核','码上放心审核中还没通过','码上放心入驻怎么申请','码上放心绑定失败','码上放心入驻后绑定失败','码上放心审核通过后登录失败','药师帮审核被驳回','码上放心上传失败','码上放心入驻审核已经通过'])
+    assert.notEqual(confirmedGuidance({text})?.id,'R68');
+});
+
+test('R68 已启动码上放心入驻收料，客户补充驳回状态后停止收料',async()=>{
+  const config=loadConfig();
+  config.kb.enabled=true;
+  const store=new InMemorySessionStore();
+  const bot=new ReplyOrchestrator({
+    config,store,kbRetriever:new KnowledgeBaseRetriever([]),
+    collectHandoffFlows:[{
+      id:'mashang_onboarding_assist',title:'码上放心协助入驻',module:'码上放心',
+      triggerKeywords:['申请入驻码上放心'],excludeKeywords:[],requiredMaterials:['证件','手机号'],
+      collectPrompt:'申请入驻请提供资料',handoffConfirmReply:'已收',materialSignals:['证件'],
+    }],
+    replyGenerator:{async generateReply(){throw new Error('不应触发生成')}},
+  });
+  const input={sessionId:'review',uid:'u1',userText:'帮忙申请入驻码上放心'};
+  const start=await bot.decide(input);
+  assert.ok(start.action==='reply' && start.collectHandoffId==='mashang_onboarding_assist');
+  bot.recordExchange('review',input.userText,start.replyText,undefined,false,undefined,{clarification:true,collectHandoffId:start.collectHandoffId});
+  const d=await bot.decide({...input,userText:'已经申请了，现在审核被驳回了，能帮忙吗'});
+  assert.equal(d.action,'handoff');
+  assert.match(d.replyText!,/查看.*失败原因.*转人工/);
+  assert.equal(store.getDiagnosisState('review')?.collectHandoffId,undefined);
+});
+
+test('R62 期末库存可选日期导出，不能引导走其他报表',async()=>{
+  const d=await conversation()('希望导出10月末库存数量和金额');
+  assert.match(d.replyText,/统计】.*库存统计.*进销存统计.*筛选日期.*导出/);
+  assert.doesNotMatch(d.replyText,/财务报表|完整自然月/);
+  assert.notEqual(confirmedGuidance({text:'怎么导入盘点模板'} )?.id,'R62');
+});
+test('R63 零售不能选近效期批次，不能扩展到采购',async()=>{
+  const d=await conversation()('零售收费扫码有两个批号怎么选近效期的');
+  assert.match(d.replyText,/不能手动选择.*默认优先出库近效期/);
+  assert.notEqual(confirmedGuidance({text:'采购入库怎么选择批号'})?.id,'R63');
+});
+test('R64 盘点采码的完整及裁切提示只核对实物批次',async()=>{
+  for(const end of ['盘','盘点']){
+    const d=await conversation()('这里如何添加追溯码',screen({page:'未知',popupErrorText:'如需采集追溯码，请指定批次'+end}));
+    assert.match(d.replyText,/盘点.*实物.*批次.*采集.*不用重新入库/);
+  }
+  assert.notEqual(confirmedGuidance({text:'如何采集',image:screen({state:'未录入'})})?.id,'R64');
+});
+test('R65 手机药房旧图不能用来判断当前版本未开放',async()=>{
+  const d=await conversation()('这个药房的功能为啥用不了？手机版的',screen({terminal:'手机',state:'药房显示敬请期待'}));
+  assert.match(d.replyText,/当前版本.*App.*药房.*版本/);
+  assert.doesNotMatch(d.replyText,/未开放|不支持|同时发药/);
+  assert.match((await conversation()('App药房入口在哪')).replyText,/点【药房】/);
+});
+test('R65 未提供截图时不复述旧版药房的画面',async()=>{
+  const d=await conversation()('手机APP 药房界面看不到');
+  assert.match(d.replyText,/点【药房】.*版本/);
+  assert.doesNotMatch(d.replyText,/敬请期待|图里|灰色|已收费/);
+  assert.notEqual(confirmedGuidance({text:'手机药房看不到发药记录'})?.id,'R65');
+});
+test('R19 发货单已导入未提交与客户说已入库并存时先查变动',async()=>{
+  const image=screen({page:'未知',state:'发货单已完成导入，但暂未提交入库'});
+  const d=await conversation()('已经入库了怎么还提示这个',image);
+  assert.match(d.replyText,/别再次提交.*变动记录.*日期.*批号.*数量/);
+  assert.doesNotMatch(d.replyText,/已手动入库|去录入/);
+});
+test('R59 编码未匹配的提示指向药品名称时不虚构更换药品按钮',()=>{
+  const image=screen({page:'采购入库',state:'多行编码未匹配，追溯码已采集',errorText:'存在未匹配编码，请点击对应【药品名称】进行更换药品。'});
+  const d=operationGuidance('怎么入库不了',undefined,image);
+  assert.ok(d);
+  assert.match(d.text,/药品名称.*档案/);
+  assert.doesNotMatch(d.text,/【更换药品】/);
+});
+test('R05 退药提示按实际数量办理，不能因付数录错且正处在收费页就退费',async()=>{
+  const refund=await conversation()('退费怎么退',screen({page:'零售收费',terminal:'未知',errorText:'请先退药后再进行退费'}));
+  assert.match(refund.replyText,/药房.*实际退回.*收费.*不要重复/);
+  assert.doesNotMatch(refund.replyText,/顶部|右下角|肯定成功/);
+  const qty=await conversation()('在收费页面，误把五付药打成一付药，怎么调整',screen({page:'未知',state:'多行单价和克数'}));
+  assert.match(qty.replyText,/先别退费.*待收.*部分收费.*已收/);
+});
+test('R01 R37 药房要隐藏价格先分清界面与打印，待发单只处理待发药品',async()=>{
+  assert.match((await conversation()('抓药的药房那里价格能去掉吗')).replyText,/发药页面.*打印/);
+  assert.match((await conversation()('药房显示待发这个怎么发药')).replyText,/待发单.*核对.*已发过的不要再发/);
+});
+test('R38 R54 截图有效期空白和空白码列表保留正确操作入口',async()=>{
+  const d=await conversation()('有效期怎么补上',screen({page:'库存信息',state:'部分行有效期为空'}));
+  assert.match(d.replyText,/采购入库.*核对批次.*修改有效期/);
+  const trace=await conversation()('每盒追溯码在哪里查询',screen({pageTitle:'追溯码',state:'全部 0，在库 0，已出库 0'}));
+  assert.match(trace.replyText,/搜索.*选中.*在库/);
+});
+test('R28 R33 区分单位与平台核验、数量录入和逐盒采集，找不到发货单先核对筛选',async()=>{
+  assert.match((await conversation()('码上放心担心率不达标或者异常，我按照支使用出库的')).replyText,/不能判断.*出库自验证率/);
+  assert.match((await conversation()('每盒药都要手动入库吗')).replyText,/同一批次.*逐盒采码/);
+  assert.match((await conversation()('不是药师帮的货，一键导入追溯码怎么操作')).replyText,/绑定.*发货单导入.*核对/);
+  assert.match((await conversation()('码上放心点开没有进货信息呢')).replyText,/绑定.*日期.*供应商/);
+});
+test('R01 入库编码不匹配优先于已采集状态，避免跟视频问法走通用追问',()=>{
+  const image=screen({page:'采购入库',state:'不匹配编码，请点击对应药品名称进行更换药品。已采集',formAnomaly:'编码不匹配'});
+  const text='为什么入库不了，按视频操作的';
+  assert.equal(confirmedGuidance({text,image}),undefined);
+  const d=stockScreenGuide(text,undefined,image);
+  assert.ok(d&&'text'in d&&/药品名称.*规格和厂家/.test(d.text));
+});
+
+test('R59 手动入库先搜索再新增，分店不显示新增入口',async()=>{
+  const ask=conversation();
+  const d=await ask('手动入库怎么自行添加商品',screen({page:'采购入库',terminal:'电脑',state:'列表暂无数据'}));
+  assert.match(d.replyText,/搜索框.*已有档案.*没有对应档案.*下拉.*【新增】.*分店不显示/);
+  const branch=await ask('我们是分店');
+  assert.match(branch.replyText,/分店.*不显示.*【新增】/);
+  assert.doesNotMatch(branch.replyText,/点.*新增/);
+  for(const text of ['手机手动入库怎么新增商品','手动入库怎么添加商品追溯码','拍单怎么新增药品','手动入库添加商品没有权限'])
+    assert.notEqual(confirmedGuidance({text})?.id,'R59');
+});
+
+test('R60 单盒识别为中包装，询问采码窗口还是数量栏，续答按实际位置处理',async()=>{
+  for(const answer of ['追溯码','数量单位填错了']){
+    const ask=conversation();
+    const d=await ask('单盒识别成中包装，入不了库',screen({page:'采购入库',state:'数量2441支，已采集'}));
+    assert.match(d.replyText,/采集窗口.*数量单位栏/);
+    assert.doesNotMatch(d.replyText,/切换|改为|改成|下拉|补扫/);
+    const next=await ask(answer);
+    if(answer==='追溯码'){
+      assert.equal(next.action,'handoff');
+      assert.match(next.replyText,/保留原包装.*遮住完整码/);
+    }else assert.match(next.replyText,/实物.*采购入库.*不要重复扫/);
+  }
+  assert.notEqual(confirmedGuidance({text:'销售发药时把单盒识别为中包装'})?.id,'R60');
+  assert.notEqual(confirmedGuidance({text:'数量单位填错了'})?.id,'R60');
+});
+
+test('R61 开方医师与药房审核调配分开，每位患者独立设置',async()=>{
+  const ask=conversation();
+  const d=await ask('请问开方和发药在哪里更改签字人');
+  assert.match(d.replyText,/接诊人.*开这张处方的医生.*审核和调配.*药房.*当前患者.*重新设置/);
+  assert.doesNotMatch(d.replyText,/永久生效|自动沿用|修改接诊人/);
+  for(const text of ['怎么代签医师签名','电子签章证书失败','历史处方签字人改成别人','检验报告每个患者都要设置审核人吗'])
+    assert.notEqual(confirmedGuidance({text})?.id,'R61');
+});
+
+test('R05 未收费是对同一处方的更正，不能沿用坐席退费建议或引导退号',async()=>{
+  const previous='处方开好后患者不输液了，怎么删除';
+  const d=await conversation([previous,'您先退药退费再点重新收费'])('还没有收费');
+  assert.match(d.replyText,/不用退费.*已执行.*执行详情.*撤销.*未执行.*跳过.*问诊.*修改原处方/);
+  assert.doesNotMatch(d.replyText,/退号|重新收费|全部删除|清空/);
+  for(const prior of ['挂号记录怎么删除','已收费的处方如何修改','这个处方模板怎么删除','怎么修改打印的处方']){
+    assert.notEqual(confirmedGuidance({text:'还没收费',previous:prior})?.id,'R05');
+  }
+});
+
+test('R01 R03 发药数量截图不能当作已发药，也不预设一定有弹窗',async()=>{
+  const d=await conversation()('有库存也收了费，但是发不了药',screen({page:'未知',module:'药房',state:'发药数量可见',issueType:'need_more_info'}));
+  assert.match(d.replyText,/勾选.*整单.*有弹窗/);
+  assert.doesNotMatch(d.replyText,/直接补足|已发药|重新收费/);
+  const shown=confirmedGuidance({text:'有库存发不了药',image:screen({page:'药房',errorText:'该发药单已关闭'})});
+  assert.ok(shown&&'text'in shown&&shown.text.includes('已关闭'));
+});
+
+test('R01 已采集局部截图不能臆造未匹配，明确错误仍留给专项排障',async()=>{
+  const text='怎么没办法入库，要求视频教会我';
+  const image=screen({page:'采购入库',terminal:'电脑',state:'已采集，入库后可编辑'});
+  const d=await conversation()(text,image);
+  assert.match(d.replyText,/已采集.*教程.*灰色.*有提示/);
+  assert.doesNotMatch(d.replyText,/未匹配|建档|https/);
+  assert.notEqual(confirmedGuidance({text,image:{...image,formAnomaly:'编码未匹配'}})?.id,'R01');
+});
+
+test('R01 统筹和个账同时可见或识别冲突时只答入口，不推断选中或已结算',async()=>{
+  const text='要如何进行医保收费，是选择医保统筹吗？';
+  const image=screen({page:'零售收费',module:'收费与药房',terminal:'电脑',state:'应收100，实收100，选中医保(统筹)'});
+  const d=await conversation()(text,image);
+  assert.match(d.replyText,/统筹结算入口.*核对页面实际选中.*别重复提交/);
+  assert.doesNotMatch(d.replyText,/身份证|返回顶部|已结算成功/);
+  for(const state of ['医保(统筹)','未选中医保(统筹)','选中医保(统筹)和医保(个账)','医保(个账)与医保(统筹)可见，无法确认选中状态，会员卡与欠费置灰']){
+    const x=confirmedGuidance({text,image:{...image,state}});
+    assert.ok(x&&'text'in x&&x.text.includes('统筹结算入口'));
+    assert.doesNotMatch(x.text,/图中选中|已选中|已经选好|同时选中|点【完成收费】/);
+  }
+  for(const state of ['已支付，选中医保(统筹)','选中医保(统筹)，处理中','医保(统筹)灰色','医保(统筹)按钮置灰','已扣款，医保(统筹)']){
+    const x=confirmedGuidance({text,image:{...image,state}});
+    if(x&&'text'in x)assert.doesNotMatch(x.text,/统筹结算入口/);
+  }
+});
 
 test('R01 R19 R28 拍单查重看变动记录，厂商纠正不套用改入库单位，低验证率先看明细',async()=>{
   const d=await conversation()('怎么知道有没有入过库，拍出来不显示');
@@ -1070,4 +1288,100 @@ test('R58 手输完整追溯码无需追问终端，只有序列号时不能拼�
   assert.match(incomplete.replyText!,/别自行拼码.*保留.*照片/);
   for(const text of ['已售漏扫追溯码能不能手动补采','药品条码扫不出可以手动输吗','追溯码手动输入后上传失败'])
     assert.notEqual(confirmedGuidance({text})?.id,'R58');
+});
+
+test('R68 码上放心入驻驳回与跨系统冲突咨询不触发首次入驻收料，采购入库注入阶段与端别约束', async () => {
+  const flows = loadCollectHandoffFlows(path.resolve('knowledge'));
+  assert.equal(
+    matchCollectHandoffFlow('之前在其他系统入驻码上放心了，现在绑定云诊会有冲突或有影响吗？', flows),
+    null,
+  );
+  assert.equal(
+    matchCollectHandoffFlow('申请入驻码上放心审核没通过被驳回了怎么办', flows),
+    null,
+  );
+  assert.equal(
+    matchCollectHandoffFlow('老师帮我申请入驻码上放心', flows)?.id,
+    'mashang_onboarding_assist',
+  );
+
+  const rejected = await conversation()('我们提交的码上放心入驻审核被驳回了怎么处理');
+  assert.equal(rejected.action, 'handoff');
+  assert.match(rejected.replyText!, /失败原因.*不用发送证件或手机号/);
+
+  const purchaseGuards = ruleInstructions('采购入库同一张单子怎么加赠品和导入发货单').join('\n');
+  assert.match(purchaseGuards, /正在录入.*已提交入库.*导入选中订单.*变动记录/);
+  assert.equal(
+    ruleInstructions('患者挂号费怎么退费').some((s) => s.includes('导入选中订单')),
+    false,
+  );
+});
+
+test('R69 医疗器械采购入库与物资类别建档，分店续答隐藏新增，不误指诊疗项目或干扰耗材采码与货位', async () => {
+  const ask = conversation(['我的意思是这些药品里面没有器械', '这个需要拍单入库呢']);
+  const first = await ask('器械只能拍单入库吗？');
+  assert.equal(first.action, 'reply');
+  assert.match(first.replyText!, /不是只能拍单入库.*【手动入库】.*【物资】.*不在【诊疗项目】.*【库存信息】/);
+
+  const branchReply = await ask('我们是分店，没有新增');
+  assert.equal(branchReply.action, 'reply');
+  assert.match(branchReply.replyText!, /分店.*不显示【新增】.*【物资】.*不要建到【诊疗项目】/);
+
+  assert.match(
+    checkAnswer(
+      '没建档的器械请先在电脑端【管理】→【诊疗项目】里新增后再手动入库。',
+      ['手动入库可搜索已建档商品，也可在诊疗项目新增收费项目。'],
+      [],
+      '器械只能拍单入库吗？',
+    ) ?? '',
+    /医疗器械入库需在库存模块按物资建档/,
+  );
+  assert.equal(
+    checkAnswer(
+      '未建档的医疗器械不要在【诊疗项目】建档，请在【库存】→【库存信息】点【新增】→【物资】新增后再入库。',
+      ['未建档的医疗器械请在库存信息点新增选物资建档后再入库，不要在诊疗项目建档。'],
+      [],
+      '器械只能拍单入库吗？',
+    ),
+    undefined,
+  );
+
+  // 相近但不适用：耗材扫追溯码走 R34、物资货位走 R45、普通诊疗项目收费走 R39
+  assert.notEqual(confirmedGuidance({ text: '注射器医疗器械有追溯码怎么采集' })?.id, 'R69');
+  assert.notEqual(confirmedGuidance({ text: '医疗器械可以设置货位吗' })?.id, 'R69');
+  assert.equal(confirmedGuidance({ text: '针灸项目收费怎么加上' })?.id, 'R39');
+});
+
+test('R70 中药加工费与代煎项目并列先核对收款状态，再按待收取消加工或已收单项退费分流', async () => {
+  const outpatientImg = screen({
+    module: '收费与药房',
+    page: '问诊',
+    pageTitle: '问诊',
+    terminal: '电脑',
+    state: '加工行¥3.00；代煎中药7剂¥6共¥42.00',
+    summary: '问诊页同时出现加工费3元与代煎中药42元',
+  });
+  const ask = conversation();
+  const checkFirst = await ask(
+    '怎么多了三块钱收费，下面代煎中药已经收了42块钱了，上面又出现了一栏加工栏收三块钱呢？',
+    outpatientImg,
+  );
+  assert.equal(checkFirst.action, 'reply');
+  assert.match(checkFirst.replyText!, /开启【加工】.*另外添加.*先看这张单当前是“待收（未收费）”还是“已收”.*先别直接取消勾选或退费/);
+
+  const unpaidNext = await ask('还没收费呢');
+  assert.equal(unpaidNext.action, 'reply');
+  assert.match(unpaidNext.replyText!, /取消勾选【加工】.*【代加工】弹窗.*无需加工.*删除该代煎项目/);
+
+  const askPaid = conversation();
+  await askPaid('上面有加工费下面又有代煎中药两项重复了怎么处理');
+  const paidNext = await askPaid('已经收费了');
+  assert.equal(paidNext.action, 'reply');
+  assert.match(paidNext.replyText!, /不能直接取消勾选【加工】.*【收费】.*已收原单点【退费】.*只勾选需要退掉的那一项/);
+
+  // 已知待收单可直接给调整入口；相近但不适用：医保退费、打印小票或配置规则不走 R70
+  const directUnpaid = await conversation()('待收单里同时有加工费和代煎中药怎么去掉一个');
+  assert.match(directUnpaid.replyText!, /取消勾选【加工】.*【代加工】/);
+  assert.notEqual(confirmedGuidance({ text: '医保单的加工费和代煎费怎么退费' })?.id, 'R70');
+  assert.notEqual(confirmedGuidance({ text: '收费小票怎么不打印加工和代煎明细' })?.id, 'R70');
 });

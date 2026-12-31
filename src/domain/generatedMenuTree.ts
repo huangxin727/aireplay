@@ -145,7 +145,11 @@ export const PC_FIRST_LEVEL_MENUS: readonly ExtractedMenuNode[] = [
     route: '/business-statistics',
     permissionCode: 'MENU_BUSINESS_STATISTICS',
     terminals: ['pc', 'rn_app'],
-    keyControls: ['门诊日志', '业绩统计', '利润统计', '进销存统计', '收费统计'],
+    keyControls: [
+      '经营统计', '业绩统计', '库存统计', '营销统计', '提成报表',
+      '经营概况', '收费明细', '利润统计', '收费概况', '收费日报', '财务报表', '门诊日志',
+      '进销存统计', '拆零销售记录', '供应商统计', '收费统计',
+    ],
   },
   {
     label: '管理',
@@ -340,6 +344,52 @@ export const ADMIN_SECOND_LEVEL_MENUS: readonly ExtractedMenuNode[] = [
   },
 ] as const;
 
+/** 【统计】模块 5 个二级页签（按 `apps/cms-clinic-web/src/pages/index/business-statistics.tsx`） */
+export const STATISTICS_SECOND_LEVEL_MENUS: readonly ExtractedMenuNode[] = [
+  {
+    label: '经营统计',
+    route: '/business-statistics/business-operational-statistics',
+    parentLabel: '统计',
+    exclusiveParents: ['统计'],
+    permissionCode: 'MENU_BUSINESS_OPERATIONAL_STATISTICS',
+    terminals: ['pc'],
+    keyControls: ['经营概况', '收费明细', '利润统计', '收费概况', '收费日报', '财务报表', '门诊日志'],
+  },
+  {
+    label: '业绩统计',
+    route: '/business-statistics/achievement-statistics',
+    parentLabel: '统计',
+    exclusiveParents: ['统计'],
+    permissionCode: 'MENU_ACHIEVEMENT_STATISTICS',
+    terminals: ['pc'],
+  },
+  {
+    label: '库存统计',
+    route: '/business-statistics/stock-statistics',
+    parentLabel: '统计',
+    exclusiveParents: ['统计'],
+    permissionCode: 'MENU_STOCK_STATISTICS',
+    terminals: ['pc'],
+    keyControls: ['进销存统计', '拆零销售记录', '供应商统计'],
+  },
+  {
+    label: '营销统计',
+    route: '/business-statistics/marketing-statistics',
+    parentLabel: '统计',
+    exclusiveParents: ['统计'],
+    permissionCode: 'MENU_MARKETING_STATISTICS',
+    terminals: ['pc'],
+  },
+  {
+    label: '提成报表',
+    route: '/business-statistics/commission-statistics',
+    parentLabel: '统计',
+    exclusiveParents: ['统计'],
+    permissionCode: 'MENU_COMMISSION_STATISTICS',
+    terminals: ['pc'],
+  },
+] as const;
+
 /** 移动端 App 首页（`cms-clinic-rn/src/app/(tabs)/index.tsx`）快捷入口与独立能力名 */
 export const MOBILE_RN_QUICK_ENTRIES: readonly string[] = [
   '一键接诊',
@@ -353,6 +403,7 @@ export const ALL_EXTRACTED_MENU_NODES: readonly ExtractedMenuNode[] = [
   ...PC_FIRST_LEVEL_MENUS,
   ...STOCK_SECOND_LEVEL_MENUS,
   ...ADMIN_SECOND_LEVEL_MENUS,
+  ...STATISTICS_SECOND_LEVEL_MENUS,
 ];
 
 /**
@@ -369,13 +420,16 @@ export const VERIFIED_CLINIC_UI_TERMS: ReadonlySet<string> = (() => {
     '科室设置', '连锁管理', '库存设置', '追溯码设置', '叫号设置', '操作日志', '产品服务',
     '接诊', '复诊', 'AI助手', '成药处方', '输注处方', '输液处方',
     '中药处方', '外治处方', '处方模板', '问诊收费', '零售收费', '挂单', '组合收费', '退费', '重新收费',
-    '收费看板', '发药记录', '退药', '门诊日志', '业绩统计', '利润统计', '进销存统计', '收费统计',
+    '收费看板', '发药记录', '退药', '经营统计', '库存统计', '营销统计', '提成报表',
+    '经营概况', '收费明细', '收费概况', '收费日报', '财务报表', '门诊日志', '业绩统计', '利润统计',
+    '进销存统计', '拆零销售记录', '供应商统计', '收费统计',
     '会员设置', '积分规则', '卡项管理', '批次信息', '变动记录', '库存详情', '手动入库', '拍单入库',
-    'Excel入库', '码上放心入库', '发货单导入', '采购退货', '医保对码', '同时发药', '退费同时退药',
+    'Excel入库', '码上放心入库', '发货单导入', '导入选中订单', '采购退货', '医保对码', '同时发药', '退费同时退药',
     '允许欠费', '追溯码', '条形码', '追溯码标识码', '检查检验单', '保存', '确定', '取消', '修改',
     '编辑', '查看', '打印', '设置', '搜索', '新增', '新增采购入库', '绑定', '同步', '导出',
     '操作指引', '验证码登录', '密码登录', '预警周期', '多个处方打印一张',
-    '在库', '已出库', '去绑定', '省内异地刷卡退费',
+    '在库', '已出库', '去绑定', '省内异地刷卡退费', '执行详情', '医保（统筹）', '医保（个账）',
+    '药品', '物资', '商品', '加工', '代加工',
     ...MOBILE_RN_QUICK_ENTRIES,
   ]);
   for (const node of ALL_EXTRACTED_MENU_NODES) {
@@ -396,7 +450,7 @@ const FIRST_LEVEL_LABEL_SET: ReadonlySet<string> = (() => {
 
 const EXCLUSIVE_CHILD_TO_PARENTS: ReadonlyMap<string, { canonicalParent: string; allowed: ReadonlySet<string> }> = (() => {
   const map = new Map<string, { canonicalParent: string; allowed: ReadonlySet<string> }>();
-  for (const node of [...STOCK_SECOND_LEVEL_MENUS, ...ADMIN_SECOND_LEVEL_MENUS]) {
+  for (const node of [...STOCK_SECOND_LEVEL_MENUS, ...ADMIN_SECOND_LEVEL_MENUS, ...STATISTICS_SECOND_LEVEL_MENUS]) {
     if (!node.exclusiveParents?.length || !node.parentLabel) continue;
     const entry = {
       canonicalParent: node.parentLabel,

@@ -1,7 +1,64 @@
 import { deliveryRules, serviceRules } from '../domain/confirmedRules.js';
 import type { Advice, Turn } from './confirmedGuidance.js';
 
-const { R03, R19, R57, R58 } = serviceRules;
+const { R03, R19, R57, R58, R59, R60, R69 } = serviceRules;
+
+function purchaseEntry(turn: Turn): Advice | undefined {
+  const {text:t,image,state} = turn;
+  if (image?.hasErrorPopup || image?.popupErrorText || image?.errorText ||
+      /已完成入库|已入库|退货|销售|作废|已出库|上传失败|已发药|补录|删除|报错|无权限/.test(t + (image?.state ?? ''))) return;
+  if (image?.page && !['采购入库','未知'].includes(image.page)) return;
+  const onReceipt = t.includes('入库') || image?.page === '采购入库';
+  const details = t + ' ' + (image?.state ?? '');
+  const completed = /已(?:经)?(?:手动|拍单|扫码|全部|部分)?(?:入库|导入|提交)|入过库|入库后|入库了|已完成|已销售|已卖|改错|填错|录错|重复入库|退回|冲销|未匹配|编码不匹配/.test(details);
+  const mobile = /手机|app/.test(t) || (!/电脑|网页|平板/.test(t) && /手机|app/.test(image?.terminal ?? state?.terminal ?? ''));
+  const platform = /[码马]上放心|码上方入库/.test(t);
+  if (mobile && !completed && !/电脑|网页版|平板|药师帮|上传|同步|怎么绑定|未绑定|没有绑定|绑定失败|未对接|没对接|找不到|没有数据|看不到|不显示|点不了|无法导入|导入不了|失败|异常|空白|退货|删除|部分入库|追溯码/.test(details) &&
+      ((platform && /入库|导入|发货单/.test(t)) || /发货单.{0,8}导入|导入.{0,8}发货单/.test(t) ||
+        (state?.workflowId === 'R33' && /^(?:那)?(?:手机|app)(?:上|端)?(?:呢|怎么导入|怎么操作)[?？]?$/.test(t))))
+    return {id:'R67',text:serviceRules.R67.mobile};
+
+  const gift = /买赠|赠品|赠药|赠送|买[一二三四五六七八九十两0-9]+送[一二三四五六七八九十两0-9]+/.test(t);
+  const repeated = /(?<!不)同一?(?:种|个|款)?药(?:品)?|一样的药|相同的药|(?<!不)同品种/.test(t) &&
+    /[两二2多][行个次条种批]|分行|再加|重复添加|不同.{0,3}(?:批次|批号|进价)|批号不同|批次不同|进价不同/.test(t);
+  if ((gift || repeated) && (onReceipt || /采购单/.test(t) || state?.workflowId === 'R66') &&
+      !completed && !/销售|零售|出库|发药|处方|收费|漏扫|追溯码|平台|退货|退药|补录|删除|建档失败|库存不对|入重|多入|多录/.test(details))
+    return {id:'R66',text:serviceRules.R66.rows + (gift ? serviceRules.R66.gift : '')};
+
+  if (state?.workflowId === 'R60' && state.lastReply === R60.locate && !image) {
+    if (/^(?:在|是)?(?:追溯码|采集窗口|采码窗口|扫追溯码时)(?:那里|上|里|显示的)?[。！!]*$/.test(t))
+      return {id:'R60',reason:'核实追溯码包装层级与实物不符',notice:R60.trace};
+    if (/^(?:是|在)?(?:入库单的?)?数量单位(?:栏)?(?:录错了|填错了|选错了)[。！!]*$/.test(t))
+      return {id:'R60',text:R60.quantity};
+  }
+  if (onReceipt && /中包装/.test(t) && /识别|单盒|小包装|一盒/.test(t)) {
+    if (/追溯码.{0,6}(?:识别|显示).{0,3}中包装/.test(t) || /追溯码包装层级[：:为是]*中包装/.test(image?.state ?? ''))
+      return {id:'R60',reason:'核实追溯码包装层级与实物不符',notice:R60.trace};
+    return {id:'R60',text:R60.locate,slot:'purchaseGoal'};
+  }
+  const branchFollowUp = /^(?:我是|我们是|这是)?(?:(?:分店|分院|分支机构)(?:[，,\s]*(?:没有|找不到|看不到)?新增(?:按钮|入口)?)?|(?:没有|找不到|看不到)新增(?:按钮|入口)?|搜不到)[。？?!！]*$/;
+  const prior = turn.previous ?? '';
+  if (!completed && !image && !/追溯码|货位|柜号|医保|对码|退货|退费|销售|收费|处方|盘点|领用|报损|删除|停用|报错|失败|无权限|注射器|输液器|试剂|检测|poct/i.test(t) &&
+      ((/(?:医疗)?器械/.test(t + (onReceipt ? ' ' + prior : '')) &&
+        (/入库|建档|新增|新建|添加|搜不到|没有器械/.test(t) || (/没有器械/.test(prior) && /拍单|手动|入库/.test(t)))) ||
+       (state?.workflowId === 'R69' && branchFollowUp.test(t)))) {
+    if (/分店|分院|分支机构/.test(t) && !/不是分|非分/.test(t)) return {id:'R69',text:R69.branch};
+    return {id:'R69',text:R69.entry};
+  }
+  if (/手机|平板|移动端|app|扫码入库|拍单|批量导入|excel/.test(t + (image?.terminal ?? state?.terminal ?? ''))) return;
+  const manual = /手动入库/.test(t + (image?.pageTitle ?? ''));
+  if ((manual && !/追溯码|供应商|批号|有效期|价格|单位|建档失败|没有权限|重复入库/.test(t) &&
+       /添加商品|添加药品|新增商品|新增药品|新建商品|新建药品|建档|怎么加商品|怎么加药|搜不到|找不到新增/.test(t)) ||
+      (state?.workflowId === 'R59' && !image && branchFollowUp.test(t))) {
+    if (/分店|分院|分支机构/.test(t) && !/不是分|非分/.test(t)) return {id:'R59',text:R59.branch};
+    return {id:'R59',text:R59.search+R59.add};
+  }
+  if (image?.page === '采购入库' && /没办法入库|入库不了|不能入库|无法入库|入不了库/.test(t) &&
+      /已采集/.test(image.state ?? '') && !/未匹配|不匹配|更换药品|必填|标红|报错|异常|高亮|不足|已提交|未采集/.test([t,image.state,image.formAnomaly,image.summary].join(' ')) &&
+      !image.disabledOrMissingControls?.length)
+    return {id:'R01',slot:'purchaseGoal',text:'图里“已采集”只说明采码状态，还看不出入库卡在哪里。'+
+      (/视频/.test(t)?'为方便按您当前这一步找对应教程，':'')+'请看【入库】按钮是灰色点不了，还是点了有提示？有提示的话发提示原文即可，先别重复提交。'};
+}
 
 // 只计算客户明确给出的同单位销售量。不同单位、多个余量或示例不推算。
 function splitSale(t: string): Advice | undefined {
@@ -31,6 +88,10 @@ function purchase(t: string, error: string, turn: Turn): Advice | undefined {
       return {id:'R19', reason:'码上放心同单有明细，云诊导入仍报药品明细为空', notice:R19.mismatch};
     if (empty) return {id:'R19', text:R19.empty};
   }
+  if (image && !error && !image.hasErrorPopup && !image.conflict &&
+      /发货单.*已.*导入.*未提交入库/.test(image.state ?? '') &&
+      /已经?入库了/.test(t) && !/退货|部分|撤销|删除|另一|上传|作废|追溯码/.test(t))
+    return {id:'R19', text:'提示说的是这张发货单已导入、尚未提交。您提到已经入库，先别再次提交。请在【库存信息】点药品名，打开【变动记录】，核对日期、批号和数量，看同一笔货是否已从其他入口入库。'};
   // 上一轮的建议不能证明入库失败。即便历史坐席提过删除，也先核对实际流水。
   const context = (turn.previous ?? '') + ' ' + t;
   if (!error && !image?.hasErrorPopup && /入库/.test(context) &&
@@ -60,7 +121,20 @@ function purchase(t: string, error: string, turn: Turn): Advice | undefined {
 export function stockOrderGuidance(turn: Turn): Advice | undefined {
   const {text:t, image, state} = turn;
   const error = [image?.popupErrorText, image?.errorText].filter(Boolean).join(' ');
-  if (/换单|另一(?:张|笔|个)|别的药|换个问题|医保|退费|退药|支付|收款|欠费|撤销|投诉|代扫|权限/.test(t + error)) return;
+  if (/换单|另一(?:张|笔)|别的药|换个问题|医保|退费|退药|支付|收款|欠费|撤销|投诉|代扫|权限/.test(t + error)) return;
+  if (/另一个/.test(t+error)) {
+    // 同一张单的另一个药品行，不继承跨单操作。
+    const sameOrder = /(?:一张|同一|这张).{0,5}单/.test(t) && /一样的药|相同的药|同一种药/.test(t);
+    const row = sameOrder ? purchaseEntry(turn) : undefined;
+    return row?.id === 'R66' ? row : undefined;
+  }
+  const current = [image?.pageTitle,image?.state,...(image?.disabledOrMissingControls ?? [])].join(' ');
+  if (/如需采集追溯码[，,]?请指定批次盘/.test((error+' '+current+' '+t).replace(/\s/g,'')) &&
+      !/销售|收费|退货|已完成盘点|撤销|删除|作废|入库单/.test(t+current) &&
+      (!image?.page || /^(未知|盘点|库存信息)$/.test(image.page)))
+    return {id:'R64',text:serviceRules.R64.collect};
+  const entry = purchaseEntry(turn);
+  if (entry) return entry;
   const receipt = purchase(t, error, turn);
   if (receipt) return receipt;
   const pharmacy = !image || image.page === '药房' || (image.page === '未知' && image.module === '药房');
@@ -69,6 +143,20 @@ export function stockOrderGuidance(turn: Turn): Advice | undefined {
     return {id:'R03', text:R03.closed};
   if (error || image?.hasErrorPopup) return;
   const status = image?.state ?? '';
+  if (!/已完成|失败|报错|异常|已出库|已退|已发药|补录|重复|删除|修改|撤回/.test(t)) {
+    if (desktop && /库存|进销存/.test(t) && /导出|导一下|导个|导出来/.test(t) &&
+        /月末|月底|期末|季度末|库存数量.{0,6}金额/.test(t) && !/盘点|模板|采购明细|追溯|导入/.test(t))
+      return {id:'R62',text:serviceRules.R62.export};
+    if (/零售/.test(t+(image?.page ?? '')) && /批号|批次/.test(t) && /挑|选|近效期|先出|顺序/.test(t) &&
+        !/入库|盘点|追溯码|退货|库存不足|过期|锁定|查询记录|怎么查/.test(t))
+      return {id:'R63',text:serviceRules.R63.retail};
+    const missingPharmacy = /药房(?:界面|页面|入口)?(?:找不到|看不到|没看到)$|(?:找不到|看不到|没看到)药房(?:界面|页面|入口)?$/.test(t.replace(/[。？?!！]+$/, ''));
+    if (!desktop && /手机|app/.test(t+(image?.terminal ?? state?.terminal ?? '')) && /药房/.test(t+current) &&
+        (missingPharmacy || /敬请期待|入口|哪里|在哪|怎么进|怎么打开|没有药房|用不了|进不去/.test(t+current)) &&
+        !/签字|打印|价格|隐藏|人员|待发|审核|调配|记录|不能发药/.test(t) &&
+        (!image || /药房/.test(current) || !image.page || image.page==='未知'))
+      return {id:'R65',text:serviceRules.R65.entry+(/敬请期待/.test(current)?serviceRules.R65.oldScreen:missingPharmacy?serviceRules.R65.locate:'')};
+  }
   if (!image && /旧库存|以前的库存/.test(t) && /能开|开处方/.test(t) && !/已开|开不了|已发药/.test(t))
     return {id:'R01',slot:'actionGoal',text:'先别把旧库存重新入库。在【库存信息】能查到对应规格和厂家的药品档案吗？还要区分是开方时选不到药，还是收费后发不了药。'};
   if (!image && /按发药|点发药/.test(t) && /成本价|进价|来货价/.test(t) && /看不到|才能看/.test(t))
@@ -100,6 +188,10 @@ export function stockOrderGuidance(turn: Turn): Advice | undefined {
     return {id:'R01',slot:'actionGoal',text:'您是要把进货退给供应商，还是患者把已买的药退回来了？这两种情况处理的单据不同。'};
   if (!image && /盘点(?:已|已经)?完成.{0,6}发药/.test(t) && !/不足|已发药|发不了|失败/.test(t))
     return {id:'R37',text:'盘点完成后不用再建盘点单。到【药房】搜索患者，打开原单核对发药状态，只处理仍待发的药品和数量，已发的不要再发。'};
+  if (desktop && /药房/.test(t+(image?.page ?? '')) && /待发/.test(t) && /怎么发药|如何发药|怎么操作/.test(t) &&
+      (!image || ['未知','药房'].includes(image.page ?? '未知')) && !image?.disabledOrMissingControls?.length &&
+      !/已发药|已出库|已交付|已关闭|不足|不够|退药|退费|无法|不了|灰色|不能|已发过|自动|未收费|欠费|漏扫|追溯码/.test(t+status))
+    return {id:'R37',text:'在【药房】搜索患者，打开对应的待发单。核对药品和数量，只勾选这次要发的待发药品，点【发药】。已发过的不要再发。'};
   const dispensing = pharmacy && /发药|药房/.test(t + (image?.page ?? ''));
   if (pharmacy && !image && state?.workflowId === 'R03' && state.lastReply?.includes('整单的【发药】按钮') &&
       !/已发药|已出库|已交付|已关闭|退|换药|库存不足|其他|另一/.test(t)) {
@@ -108,7 +200,9 @@ export function stockOrderGuidance(turn: Turn): Advice | undefined {
     if (/勾选|勾不|那一行|复选框/.test(t))
       return {id:'R03',text:'已有库存先别重复入库。请核对待发药品和库存档案的规格、厂家是否一致，再看这款药的可售数量够不够。'};
   }
-  if (!image && /库存(?:有量|有货|充足|足够)|有库存/.test(t) && /发不了药|无法发药|不能发药/.test(t) &&
+  if ((!image || (['药房','未知'].includes(image.page ?? '未知') && !image.disabledOrMissingControls?.length &&
+      !/已发药|已出库|已关闭|库存不足|已退药|勾选|置灰|灰色/.test(status + (image.formAnomaly ?? '')))) &&
+      /库存(?:有量|有货|充足|足够)|有库存/.test(t) && /发不了药|无法发药|不能发药/.test(t) &&
       !/已发药|勾选|按钮|灰色|报错|追溯|不足/.test(t))
     return {id:'R03',slot:'actionGoal',text:'先别重复入库。是待发药品那一行勾选不了，还是整单的【发药】按钮点不了？有弹窗的话，告诉我提示原文就行。'};
   if (desktop && !image && /收费/.test(t) && /自动发药吗|会自动发药/.test(t) && !/已发药|异常|未扣|库存|怎么设置|关闭|取消|开启|追溯/.test(t))
@@ -154,6 +248,10 @@ export function stockOrderGuidance(turn: Turn): Advice | undefined {
     if (/手输|手动输|手动录|手填|键盘|完整.{0,5}(?:码|数字)/.test(t))
       return {id:'R58', text:R58.manual};
   }
+  if (desktop && image?.pageTitle === '追溯码' && /追[溯朔索]码/.test(t) && /查|在哪|哪里看/.test(t) &&
+      /在库\s*0(?!\d)|搜索并选择药品|暂无数据/.test(status) &&
+      !/已选择|已选中|搜不到|筛选不了|批次|补录|移除|删除|上传|验证率|已售/.test(t+status))
+    return {id:'R54',text:'在当前【追溯码】页，先在上方搜索并选中具体药品，再看下方每盒的记录。只查还没卖出的码就点【在库】。'};
   const lookup = state?.workflowId === 'R54' || /未售出|在库追溯码/.test(t);
   const emptyList = /^(?:这里|这个|上面|列表|页面)?(?:是空的|空的|没有数据|没数据|什么都没有)[。？?]*$/.test(t);
   const selectDrug = status.includes('请在上方搜索并选择药品后查询');

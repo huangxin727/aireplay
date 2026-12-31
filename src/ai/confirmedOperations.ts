@@ -114,8 +114,13 @@ export function confirmedRefund({ text: t, state, image, previous }: Turn): Advi
   return answer('R05', R05.remaining);
 }
 
-function stockExpiry({ text: t, state }: Turn): Advice | undefined {
+function stockExpiry({ text: t, state, image }: Turn): Advice | undefined {
   if (mentions(t, ['预警', '提醒', '如何入库', '软件', '会员', '追溯码', '价格', '更换', '账号', '批量'])) return;
+  if (image && ['库存信息','未知'].includes(image.page ?? '未知') &&
+      /有效期|效期/.test(t) && /补录|补上|填上|加上|补填/.test(t) &&
+      /有效期.{0,8}(?:空|没填|缺失)|(?:库存列表|库存信息).{0,15}有效期/.test([image.state,image.summary].join(' ')) &&
+      !/批号不匹配|供应商|药师帮|入库单|删除|停用|报错|保存不了/.test(t))
+    return answer('R38',R38.change);
   const follow = state?.workflowId === 'R38';
   if (follow && mentions(t, ['最小包装', '停用后', '停用了', '出库记录'])) return answer('R38', R38.disabled);
   const stalled = mentions(t, ['改不了', '不能改', '无法修改', '保存不了', '不让改', '不能修改']);
@@ -282,6 +287,64 @@ function printer({ text: t, previous = '', state }: Turn): Advice | undefined {
 export function confirmedOperations(turn: Turn): Advice | undefined {
   const { text: t, image: v, state } = turn;
   const screen = [v?.page, v?.pageTitle, v?.state, v?.summary].join(' ');
+  if (state?.workflowId === 'R70' && state.lastReply?.includes(serviceRules.R70.verifyFirst) &&
+      !v && !/医保|异常|失败|报错|部分收费|欠费|扣款不一致/.test(t)) {
+    if (/^(?:这张|这单|这个|原单|现在|还是)?(?:还)?(?:未|没|没有)(?:收费|收款|付款|结账)|^(?:是|显示)?待收(?:费|款|单)?(?:呢|的|状态)?[。！!]*$/.test(t))
+      return answer('R70', serviceRules.R70.unpaidAdjust);
+    if (/^(?:这张|这单|这个|原单|现在|已经)?(?:已|已经)(?:收费|收款|收钱|结账|付了|收过了)(?:了|呢|的)?[。！!]*$/.test(t))
+      return answer('R70', serviceRules.R70.paidRefund);
+  }
+  const processAndDecoct =
+    !v?.hasErrorPopup && !v?.conflict &&
+    (!v?.page || ['未知','问诊','收费单'].includes(v.page)) &&
+    /加工/.test(t + ' ' + screen) && /代煎|煎药/.test(t + ' ' + screen) &&
+    /多.{0,6}(?:收|出|了|一)|重复|两(?:项|栏|笔|个|次)|并列|同时|又出现|怎么调|怎么改|怎么去掉|取消|删掉|为什么|怎么回事/.test(t + ' ' + screen) &&
+    !/医保|欠费|部分收费|挂单|退费失败|报错|异常|打印|小票|模板|怎么设置规则|怎么配置|怎么开启|历史数据/.test(t);
+  if (processAndDecoct) {
+    const explicitUnpaid =
+      v?.bill?.payment === '待收' ||
+      /(?:还)?(?:未|没|没有)(?:收费|收款|收钱|结账)|待收(?:单|状态)/.test(t + ' ' + (v?.state ?? ''));
+    const explicitPaid =
+      v?.bill?.payment === '已收' ||
+      /整单已收|(?:已|已经)(?:完成收费|收费完成|结完账|结算完成)/.test(t + ' ' + (v?.state ?? ''));
+    if (explicitUnpaid && !explicitPaid)
+      return answer('R70', serviceRules.R70.source + serviceRules.R70.unpaidAdjust);
+    if (explicitPaid && !explicitUnpaid)
+      return answer('R70', serviceRules.R70.source + serviceRules.R70.paidRefund);
+    return { id: 'R70', slot: 'billRows', text: serviceRules.R70.source + serviceRules.R70.verifyFirst };
+  }
+  // 进入收费界面不等于已收款。只确认软件单据状态，不替客户改变处方付数。
+  if (v && ['未知','收费单','问诊'].includes(v.page ?? '未知') && /收费|收银/.test(t) &&
+      /[付副剂]药|[付副剂]数/.test(t) && /误|错|改成|调整|变成/.test(t) &&
+      !/已收|收过|收了|收完|未收|没收|待收|结清|收费完成|完成收费了|部分收费|欠费|退费|退药|扣款|支付|已发药|已执行|挂单|医保|剂量|怎么吃|用法/.test(t+(v.state ?? '')) &&
+      !state?.billing?.payment && (!v.bill || v.bill.payment==='未知'))
+    return {id:'R01',slot:'billRows',text:'图里能看到药品明细，还看不出是否已收款。先别退费或重复收费。请看原单状态，显示待收、部分收费还是已收？'};
+  if (!v && /药房|抓药|发药/.test(t) && /价格|金额|单价/.test(t) && /去掉|隐藏|不显示|不让看/.test(t) &&
+      !/成本|进价|权限|打印|小票|处方笺|发药单上|屏幕|界面|退费/.test(t))
+    return {id:'R01',slot:'displayTarget',text:'您想隐藏的是【药房】发药页面上的价格，还是打印出来的发药单或处方笺上的价格？'};
+  // 同一位客户补充未收费时，沿用客户要改处方的目标，不继承上一条坐席的退款建议。
+  const prior = turn.previous?.replace(/\s+/g,'') ?? '';
+  if (!v && /^(?:这张|这单|这个|患者|病人)?还?(?:未|没|没有)(?:收费|收钱|收款)(?:呢|啊|的)?[。！!]*$/.test(t) &&
+      /处方/.test(prior) && /修改|删除|去掉|改处方|不输液|不要了/.test(prior) &&
+      !/已收|已付|已发药|已退|部分收费|欠费|挂单|医保|扣款|支付|退号|换单|撤销不了|无权限|失败|作废|代办|处方模板|打印|签名|历史/.test(prior) &&
+      (!state?.billing?.payment || state.billing.payment==='unpaid') &&
+      state?.billing?.medicine!=='issued' && !state?.askedSlots?.includes('paymentResult'))
+    return answer('R05',R05.unpaidEdit);
+  if (!v && !/手机|平板|移动端|权限|历史|代签|补签|冒签|电子签|签章|证书|删除|失败|报错|密码|已发药|已收费|退款|退费|转诊|更换医生|修改接诊|发票|发货|采购|医保|检验|报告|离职/.test(t) &&
+      (/签字人|签名人|谁签字|谁签名/.test(t) && /开方|处方|医师|调配|审核|发药/.test(t) ||
+       /审核人|调配人|药房审核|审核和调配/.test(t) && /其他患者|换个患者|每个患者|所有患者|每次都|一直生效/.test(t) ||
+       state?.workflowId==='R61' && /下一个患者|别的患者|换人|每次都|一直生效|永久/.test(t)))
+    return answer('R61',serviceRules.R61.doctor+serviceRules.R61.pharmacy);
+  // R01 已在收费弹窗，只回答入口。选中支付方式不代表结算成功。
+  if (v && ['收费单','零售收费'].includes(v.page ?? '') && v.terminal==='电脑' &&
+      /医保.{0,3}统筹/.test(t) && /收费|选/.test(t) && !/个账|区别|哪个好|报销多少|比例|适用|能否报销/.test(t) &&
+      /医保[（(]?统筹/.test([v.state,...(v.visibleActions ?? [])].join(' ')) &&
+      !/异常|失败|重复|退费|已收费|已收款|已结算|处理中|欠费|部分收费|已支付|已完成|无法|禁用|灰色|报错|不成功|没反应|不能|不对|收过|扣|支付|付过|已付|付了|收了|多收|流水|交易|点过|点了|不确定|不同|差额|到账|金额|怎么退|点不了|撤销|撤回|不一致|结算了|收款了/.test(t) &&
+      !/异常|失败|已收费|已收款|已支付|已结算|已扣|扣款|交易|处理中|部分收费|退费|已欠费|欠费金额|医保[（(]?统筹[）)]?(?:按钮|选项)?(?:灰色|禁用|置灰|不可用)/.test(v.state ?? '') &&
+      !state?.askedSlots?.some(s=>s==='paymentResult'||s==='paymentLedger') &&
+      (!state?.billing?.payment || state.billing.payment==='unpaid') &&
+      !v.disabledOrMissingControls?.some(s=>/医保|统筹|完成收费/.test(s)) && !v.hasErrorPopup)
+    return {id:'R01',text:'是的，当前收费弹窗里的【医保（统筹）】就是统筹结算入口。本次走统筹的话，请先核对页面实际选中的方式，再按读卡或扫码提示核对金额。已收过款或结果不清时先别重复提交。'};
   const project =
     state?.workflowId === 'R39' ||
     (turn.previous?.includes('项目') && mentions(turn.previous, ['收费', '添加', '新增', '加上']));
