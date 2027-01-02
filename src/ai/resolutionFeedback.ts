@@ -42,6 +42,7 @@ export function classifyResolutionFeedback(text: string): ResolutionFeedbackKind
   if (EXPLICIT_CONFIRMED_RE.test(cleaned) || TOPIC_SWITCH_CONFIRMED_RE.test(cleaned)) {
     return 'explicit_confirmed';
   }
+  if (/我(?:已经|现在|刚刚)?找到了[，,。].{0,25}(?:可以|能)(?:弹出来)?(?:删除|修改|打印|操作)了[，,。 ]*(?:谢谢|感谢)(?:老师|您)?[。！!]*$/.test(cleaned) && !/怎么|为什么|不行|不能|还没找到|但是|[?？]/.test(cleaned)) return 'ack_thanks';
   if (ACK_THANKS_RE.test(cleaned)) return 'ack_thanks';
   // 仅完整的理解反馈可静默，保留“学到了，还有个问题”等新诉求。
   const acknowledgment = cleaned.replace(/\[握手\]|\[抱拳\]|🤝|[，,。！!\s]/gu, '');

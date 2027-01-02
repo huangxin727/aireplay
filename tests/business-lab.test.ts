@@ -679,12 +679,12 @@ test('R07 已售原药拿走后禁止同批代扫，原码无法核实再升级'
  assert.doesNotMatch(stop.replyText,/重新收费/);
 });
 
-test('R07 入库漏扫时先回答能否补，再按客户理解程度分步引导',async()=>{
+test('R82 入库漏扫时先回答能否补，再按客户理解程度分步引导',async()=>{
  const ask=serviceConversation();
  await ask('ib','我入库忘扫追溯码了');
  assert.match((await ask('ib','不用退货直接补录可以吗')).replyText,/可以.*还在库.*不用退货/);
  assert.match((await ask('ib','啥意思，不能补录吗')).replyText,/可以补.*先做一步/);
- assert.match((await ask('ib','手动录入的')).replyText,/手动.*批次信息.*保存/);
+ assert.match((await ask('ib','手动录入的')).replyText,/手动.*采购入库.*修改.*保存/);
  const end=await ask('ib','不需要');
  assert.equal(end.action,'silent');
  assert.ok(!end.resolved);
@@ -984,14 +984,14 @@ test('R08 追溯码未上传与扫码不存在分流，追问能接住短答',as
  assert.match((await ask('scan','提示不存在')).replyText,/标识码.*前 7 位/);
  assert.match((await ask('scan','一致')).reason,/核对.*一致/);
 });
-test('漏采先区分在库和已销售，在库给出批次入口，已售不指导重复发药',async()=>{
+test('R82 漏采先区分在库和已销售，在库给出采购原单入口，已售不指导重复发药',async()=>{
  const ask=serviceConversation();
  for(const id of ['sold','batch']) assert.match((await ask(id,'入库忘扫追溯码')).replyText,/在库.*出库/);
  assert.match((await ask('sold','已售出')).replyText,/退费.*退药.*重新收费.*追溯码.*发药出库/);
- assert.match((await ask('batch','还在库里')).replyText,/库存信息.*批次信息.*追溯码/);
+ assert.match((await ask('batch','还在库里')).replyText,/采购入库.*修改.*实物药盒码/);
  assert.match((await ask('batch','还是不行')).reason,/批次/);
  await ask('unsold','入库漏扫追溯码');
- assert.match((await ask('unsold','还未售出')).replyText,/批次信息/);
+ assert.match((await ask('unsold','还未售出')).replyText,/原采购入库单/);
  assert.equal((await ask('mixed','追溯码漏扫了，部分已售出部分还在库')).action,'handoff');
  assert.equal((await ask('deleted','药卖出去了追溯码没有扫码，怎么把追溯码删掉')).action,'handoff');
 });
@@ -1021,17 +1021,18 @@ test('信息不足时问业务分歧，不猜具体原因，也不默认索要�
  }
 });
 
-test('重复办理采购与单张填多数值分别走退货、修改原单',async()=>{
+test('R19 R75 同笔重复办理先核对变动，单张填多核对修改原单',async()=>{
  const ask=serviceConversation();
  for(const [sid,a,id] of [['one','数量多填了','采购入库纠错'],['two','同一笔做了两次','重复入库退货']]){
   const q=await ask(sid,'这笔采购入库多录了怎么办');
   assert.equal(q.action,'reply');assert.equal(q.source,'clarify');
-  const d=await ask(sid,a);assert.equal(d.action,'reply');assert.deepEqual(d.workflowIds,[id]);
-  assert.match(d.replyText,sid==='one'?/修改.*数量/:/采购入库.*右下角.*退货/);
+  const d=await ask(sid,a);assert.equal(d.action,'reply',d.reason);assert.deepEqual(d.workflowIds,[id]);
+  assert.match(d.replyText,sid==='one'?/修改.*数量/:/采购入库.*变动记录.*两张已完成/);
   assert.doesNotMatch(d.replyText,/盘点|删除档案/);
  }
  const d=await ask('three','这批重复入库了，咋删掉多出来的呀');
- assert.equal(d.action,'reply');assert.match(d.replyText,/采购入库.*退货/);
+ assert.equal(d.action,'reply');assert.match(d.replyText,/采购入库.*变动记录/);
+ assert.doesNotMatch(d.replyText,/点.*【退货】|选择退货/);
  assert.doesNotMatch(d.replyText,/直接删|盘点/);
 });
 

@@ -2,6 +2,7 @@ import {
   deliveryRules, heldOrderRules, identifierRule, receiptCashier, registrationTicket,
   regulatorSetting, saleUpload, uploadSetting, zeroItemRefund,
 } from '../domain/confirmedRules.js';
+import { matchesConfirmedTopic } from '../kb/confirmedTopics.js';
 import { procedures, scopedReferences } from '../domain/supportPolicy.js';
 import { progressTool, type progressSnapshot } from './taskAgent.js';
 import { tokenize, type KnowledgeBaseRetriever, type KnowledgeHit } from '../kb/retriever.js';
@@ -62,9 +63,9 @@ function distinctChapters(query: string, hits: KnowledgeHit[], seen: Set<string>
     if (!seen.has(title) && !byTitle.has(title)) byTitle.set(title, hit);
   }
   const candidates = [...byTitle].map(([title,hit])=>({
-    title, hit, coverage:terms.filter(term=>title.includes(term)).length,
+    title, hit, scoped:matchesConfirmedTopic(hit.item.id,query), coverage:terms.filter(term=>title.includes(term)).length,
   }));
-  return candidates.sort((a,b)=>b.coverage-a.coverage || b.hit.score-a.hit.score)
+  return candidates.sort((a,b)=>Number(b.scoped)-Number(a.scoped) || b.coverage-a.coverage || b.hit.score-a.hit.score)
     .slice(0,4).map(({title,hit})=>{seen.add(title);return hit;});
 }
 

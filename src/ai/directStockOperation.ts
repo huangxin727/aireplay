@@ -1,3 +1,4 @@
+import { serviceRules as confirmed } from '../domain/confirmedRules.js';
 import { identifierTerms, mentions, pendingTraceAction } from '../domain/supportPolicy.js';
 import { deliveryRules, identifierRule, rebuildPack } from '../domain/confirmedRules.js';
 import { identifierField, uploadCounts } from './screenEvidence.js';
@@ -88,7 +89,7 @@ const record =
   '打开【码上放心】查看上传记录，按业务日期找这笔单。平台变动记录中，入库看“商品盘存”，销售看“商品销售”。';
 const traceStep = (id: string, text: string) => step(id, text, '码上放心同步设置', '追溯上传记录');
 const failureHelp =
-  '打开【码上放心】找到上传失败的那一行，先看失败原因。再到【管理】→【诊所设置】的码上放心设置，入库看“追溯码入库”，销售看“销售发药”。不要重复入库或发药。';
+  '打开【码上放心】找到上传失败的那一行，先看失败原因。再到【管理】→【诊所设置】的码上放心设置，入库按原单来源核对采购入库选项，销售看“销售发药”。不要重复入库或发药。';
 
 export function directStockOperation(text: string, state?: SessionDiagnosisState, image?: VisionAnalysis) {
   const t = text.replace(/\s/g, '').replace(/追[朔索]码/g, '追溯码');
@@ -205,7 +206,8 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
         '包装修改',
       );
     if (
-      /退货出库|整单退货|采购退货|采购入库.*退货|入库入错.*退货/.test(t) &&
+      /退货出库|整单退货|采购退货|采购入库.*退货/.test(t) &&
+      !/入错|录错|填错|输错|数量不对|盒数不对|识别错/.test(t) &&
       !/患者|零售|重复入库|供应商.*退款|已售|已卖|卖了|销售|已出库|已拆|已退|退过|退不了|已用|取消|审核|锁定|负数|失败|报错|找不到|没有|权限|同步|是否成功/.test(
         q,
       ) &&
@@ -262,7 +264,7 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
       /之前|以前|旧单|原来|漏传|补传|补上/.test(t) && !/入库|重复|失败|未绑定/.test(q))
     return traceStep('平台上传旧单', '之前的单据先到【码上放心】按原收费日期查上传记录。重新打开开关不能证明旧单已经上传，先别重复发药或提交。');
   const disabled = /(?:销售发药|自动上传|自动同步)(?:的?开关|设置|功能|选项)?[：:（( ]*(?:已?关(?:闭)?了?|未开[启]?|没开[启]?|没勾选|未勾选|取消勾选)|(?:关闭|关掉|关了|取消勾选|没开|未开启).{0,6}(?:销售发药|自动上传|自动同步)/;
-  if (salesSetting && (disabled.test(t) || disabled.test(image?.state?.replace(/追溯码入库[^，,。；;]*/g, '') ?? '') ||
+  if (salesSetting && (disabled.test(t) || disabled.test(image?.state?.replace(/(?:追溯码入库|码上放心入库|其他类型的采购入库)[^，,。；;]*/g, '') ?? '') ||
     (syncing && /^(?:那|如果)?(?:关了|关闭了?|已关闭|没勾选|没开)(?:还会(?:上传|传|同步)吗|呢|怎么办)?[。！!？?]*$/.test(t))))
     return traceStep('平台上传关闭', '关闭“销售发药”后不会自动上传。要恢复，到【管理】→【诊所设置】→【码上放心设置】，勾选“销售发药”并保存。之前的单据先查上传记录，不要重复发药。');
   if (salesSetting && !err && /默认|绑定后|绑定之后|绑定就|开关|怎么开启|怎么打开/.test(t) &&
@@ -355,13 +357,13 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
         '提示供应商名称不符，就对照随货单上的全称。提示未绑定，就到【管理】→【诊所设置】完成绑定。如果只有“上传失败”几个字，请保留原单时间和提示，方便查回执，不用重做出入库。',
       );
     if (image && /采购入库/.test(screen) && !/发药出库|销售发药/.test(screen))
-      return traceStep('平台上传失败', '图里是采购入库上传失败。到【管理】→【诊所设置】→【码上放心设置】，看“追溯码入库”是否勾选。已勾选就点开失败记录看原因，别重复入库。');
+      return traceStep('平台上传失败', '图里是采购入库上传失败。到【管理】→【诊所设置】→【码上放心设置】，核对原单来源对应的采购入库选项。点开失败记录看原因，别重复入库。');
     return traceStep('平台上传失败', failureHelp);
   }
   if (syncing && image && !t && !err && !/已上传|上传成功/.test(screen))
     return traceStep(
       '平台上传明细',
-      '这一步看对应单据的上传结果。云诊里入库看“追溯码入库”，销售看“销售发药”。到码上放心按同一天和药品查变动记录，验证数量一栏不能代替上传结果。',
+      '这一步看对应单据的上传结果。云诊里入库按来源核对采购入库选项，销售看“销售发药”。到码上放心按同一天和药品查变动记录，验证数量一栏不能代替上传结果。',
     );
   if (trace && /未验证|部分验证|入库自验证/.test(q) && !/不让勾选/.test(t)) {
     if (/部分验证/.test(t))
@@ -452,7 +454,7 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
   if (last === '销售扫码操作' && /入库.*没用|没用.*入库|入库.*没扫/.test(t))
     return step(
       '销售扫码入库',
-      '之前入库漏采的，仍在库时可到【库存信息】打开药品，在批次信息里选对应批次，按原药盒补采。销售时仍要采集实际售出药盒的码，不要重复入库。',
+      confirmed.R82.amend+'销售时仍要采集实际售出药盒的码。',
       '追溯批次补录',
       '拆零入库',
       '收费前采集',
@@ -460,7 +462,7 @@ export function directStockOperation(text: string, state?: SessionDiagnosisState
   if (last === '销售扫码入库' && /找不到单|没.*单据/.test(t))
     return step(
       '销售扫码批次',
-      '仍在库的药可以从【库存信息】找到药品，进入批次信息，点该批次的追溯码数量。对应批次和原盒都能找到时再补采，批次不明不要填到其他单上。',
+      confirmed.R82.blocked,
       '追溯批次补录',
       '拆零入库',
     );

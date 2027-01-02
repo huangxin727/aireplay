@@ -1,3 +1,4 @@
+import { serviceRules as confirmed } from '../domain/confirmedRules.js';
 import type { SupportStep } from './stockSupport.js';
 import type { VisionAnalysis } from './vision.js';
 
@@ -297,6 +298,11 @@ const guides = {
     question: false,
     text: '确认库存中确实没有该药档案且有建档权限后，点击未匹配行的【药品名称】，在下拉列表底部点【+ 新增】。按药盒核对名称、规格和厂家，建档关联后看编码列是否变成数字。有同款档案就直接选已有档案。',
   },
+  checkoutIdentity: {
+    ...trace,
+    question: true,
+    text: confirmed.R87.verify,
+  },
   identify: {
     ...trace,
     question: true,
@@ -305,7 +311,7 @@ const guides = {
   each: {
     ...trace,
     question: false,
-    text: '维护档案时，同一药品的标识码只核对前 7 位，无需逐盒填进档案。要采集每盒的完整追溯码，请在【采购入库】或【批次信息】核对每盒的记录，已经采集的不要重复扫。',
+    text: '维护档案时，同一药品的标识码只核对前 7 位，无需逐盒填进档案。在【批次信息】可核对每盒采集记录。仍在库的漏采码只能修改原采购入库单补采，已经采集的不要重复扫。',
   },
   locateCode: {
     ...trace,
@@ -326,7 +332,7 @@ const guides = {
   collect: {
     id: '入库追溯码',
     question: false,
-    text: '正在【采购入库】时，点药品行右侧的追溯码图标。已经入库且仍在库的药，进【库存信息】→药品→【批次信息】，点对应批次【追溯码】的数字。核对已采集记录，只对缺少的码选择包装层级，扫码或输入后回车，核对后保存。',
+    text: '正在【采购入库】时，点药品行右侧的追溯码图标。'+confirmed.R82.amend,
   },
   records: {
     ...platform,
@@ -337,7 +343,7 @@ const guides = {
   uploads: {
     ...platform,
     question: false,
-    text: '在码上放心模块先核对日期范围、业务类型和上传状态筛选，再查这笔采购入库。若仍查不到，请核实云诊原单有没有采集追溯码，并请管理员核对【诊所设置】里的“追溯码入库”自动上传选项。先不要重复入库。',
+    text: '在码上放心模块先核对日期范围、业务类型和上传状态筛选，再查这笔采购入库。若仍查不到，请核实云诊原单有没有采集追溯码，并请管理员核对【诊所设置】里对应入库方式的自动上传选项。先不要重复入库。',
   },
   source: {
     ...platform,
@@ -352,7 +358,7 @@ const guides = {
   bound: {
     ...platform,
     question: false,
-    text: '请管理员在电脑端【管理】→【诊所设置】→码上放心设置里核对“追溯码入库”自动上传选项。再看这笔入库单是否采集了追溯码，最后到平台核对记录。仅凭绑定成功还不能确定这笔已上传。',
+    text: '请管理员在电脑端【管理】→【诊所设置】→码上放心设置里核对原单来源对应的采购入库自动上传选项。再看这笔入库单是否采集了追溯码，最后到平台核对记录。仅凭绑定成功还不能确定这笔已上传。',
   },
 } satisfies Record<string, Guide>;
 const sent = new Map(Object.entries(guides).map(([key, g]) => [g.text, key]));
@@ -651,13 +657,22 @@ export function stockScreenGuide(text: string, prior = '', v?: VisionAnalysis): 
   )
     return guides.match;
   if (!emptyRows && (last === 'match' || last === 'select')) {
+    if (/分店/.test(t+note) && /新增|怎么建档|如何建档|没有档案|找不到档案/.test(t)) return {...match,question:false,text:confirmed.R86.branch};
     if (/怎么建档|如何建档|没有档案|^没有$|找不到档案/.test(t)) return guides.create;
     if (/^(有的?|有档案|已建档|找到了|能找到)$/.test(t)) return guides.select;
     if (/不一样|不一致|匹配不了|还是不行/.test(t))
       return { reason: '药品档案无法准确匹配，需核对名称、规格和厂家' };
   }
-  if (/(?:追溯码|条形码).{0,8}未绑定(?:商品|药品)档案/.test(note)) return guides.identify;
-  if (last === 'identify') {
+  if (/(?:追溯码|条形码).{0,8}未绑定(?:商品|药品)档案/.test(note)) {
+    if (v?.terminal==='电脑' && /收费|零售/.test((v.page ?? '')+note) && !/器械|医保/.test(t+note)) return guides.checkoutIdentity;
+    return guides.identify;
+  }
+  if (last==='checkoutIdentity') {
+    if (/条形码.{0,4}(?:空|没有)/.test(t)) return {...trace,question:false,text:'先核对同名、同规格、同厂家，确认档案已启用且允许销售，条形码确实为空才补商品条形码，不要填追溯码前 7 位。'};
+    if (/^(?:是)?空的?$/.test(t)) return {...guides.checkoutIdentity,text:'先核对是条形码还是追溯码标识码为空。条形码对照商品条码，药品追溯码标识码看前 7 位。您扫的是哪种码？'};
+    if (/一致|一样|报错|还是不行|对不上/.test(t)) return {reason:'核对药品档案与原提示，不能覆盖编码或重复入库'};
+  }
+  if (last === 'identify' || last==='checkoutIdentity') {
     if (/不一致|不一样|不是同|不相符|对不上/.test(t))
       return { reason: '药品档案与药盒不符，不能覆盖标识码，请核对对应档案' };
     if (/每.*盒|逐盒/.test(t)) return guides.each;

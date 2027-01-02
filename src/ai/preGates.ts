@@ -616,6 +616,20 @@ export async function runPreGates(input: PreGatesInput): Promise<PreGatesResult>
     const {reason,notice}=serviceRules.R68;
     return {decision:handoff(reason,[],undefined,{replyText:notice}),confirmedRemoval};
   }
+  // R99 首次咨询给平台申请指引，明确代办直接转人工。历史在途附件仍保留交接摘要。
+  const msText=ctx.inputUserText.replace(/\s/g,'');
+  if (/[码马]上放心/.test(msText) && /你们.{0,5}系统|软件服务费/.test(msText) && /申请退款|要求退款/.test(msText) &&
+      !/患者|退药|收费单|医保|扣款/.test(msText) && !activeCollectFlow && !expectedImages && !images?.length)
+    return {decision:handoff('软件服务退款申请需人工核实',[],undefined,{sendHandoffReply:true,replyText:'您提出的软件服务退款申请和码上放心对接问题，我帮您转人工核实。退款结果由人工核实后答复，请先保留现有记录。'}),confirmedRemoval};
+  const firstMs=/[码马]上放心/.test(msText) && /申请(?:入驻|注册|开通|[码马]上放心)|[码马]上放心(?:平台)?(?:怎么|如何|需要)?申请|(?:怎么|如何|需要|想|帮忙|帮我|代办|协助).{0,10}(?:入驻|入住|注册|加入)|(?:入驻|注册)流程/.test(msText) &&
+    !/退款|退费|退钱|投诉|付款|扣款|才申请|申请的|已入|已注册|已申请|申请了|好了|没有|是否|没通过|通过了|已开通|提交|审核|驳回|退回|进度|等待|绑定|发货单|已通过|冲突|失败|怎么改|其他系统|换系统|收费|药监|医保|登录|验证码|授权|资料已|注销|营业执照|企业名称|迁移/.test(msText);
+  if (/^(?:请|麻烦)?(?:帮忙|帮我|给我)?(?:把)?[码马]上放心给?对接好[啊吧呀，,。！!]*(?:今天)?$/.test(msText) && !activeCollectFlow && !expectedImages && !images?.length)
+    return {decision:handoff('客户要求协助对接码上放心',[],undefined,{sendHandoffReply:true,replyText:'我帮您转人工核对入驻进度和绑定状态，请勿在群里发送证件、密钥或验证码。'}),confirmedRemoval};
+  if (firstMs && !activeCollectFlow && !expectedImages && !images?.length) {
+    if (/帮忙|帮我|协助|代办|帮着|帮客户/.test(msText))
+      return {decision:handoff('码上放心入驻代办需人工确认资料交接渠道',[],undefined,{sendHandoffReply:true,replyText:'我帮您转人工确认入驻资料的交接渠道，群里请勿发送证件、手机号或验证码。'}),confirmedRemoval};
+    return {decision:{action:'reply',source:'kb_faq_direct',workflowIds:['R99'],hits:[],replyText:serviceRules.R99.guidance},confirmedRemoval};
+  }
   // 前置收料转人工流程
   if (!subCall && collectFlows.length) {
     const switched = activeCollectFlow && isUnrelatedTopicDuringCollect(ctx.inputUserText, activeCollectFlow, collectFlows);
@@ -634,6 +648,10 @@ export async function runPreGates(input: PreGatesInput): Promise<PreGatesResult>
       const complete = data.missing.length === 0 && !data.pending;
       const refusal = continuing && COLLECT_REFUSAL_RE.test(ctx.inputUserText);
       const stuck = continuing && exhaustedClarifications && data.fields.length <= (prevDiagnosis?.collectedFields?.length ?? 0);
+      if (flow.id==='mashang_onboarding_assist' && !complete && !data.pending) {
+        if (!deferState) store.mergeDiagnosisState?.(sessionId,{collectHandoffId:undefined});
+        return {decision:handoff('入驻资料交接渠道需人工确认',[],undefined,{sendHandoffReply:true,replyText:'我帮您转人工核对入驻申请和资料交接渠道，请勿在群里发送证件、手机号或验证码。'}),confirmedRemoval};
+      }
       if (complete || data.pending || refusal || stuck) {
         if (!deferState) store.mergeDiagnosisState?.(sessionId, { collectHandoffId: undefined });
         const reason = complete

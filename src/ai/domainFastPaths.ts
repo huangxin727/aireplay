@@ -829,12 +829,14 @@ function runConfirmedGuidance(ctx: DomainSharedContext, vision?: VisionAnalysis)
     text:ctx.inputUserText, image:vision,
     state:sameTask ? ctx.prevDiagnosis : undefined,
     previous:sameTask ? ctx.previous?.content : undefined,
+    recentUsers:sameTask ? recentCustomerTurns(ctx.history,ctx.currentSpeaker,Date.now()-FOLLOW_UP_WINDOW_MS,3) : undefined,
   });
   if (!step) return;
   if ('reason' in step) return ctx.handoff(step.reason, [], vision, {replyText:step.notice});
   if (step.slot) ctx.recordClarifySlot(step.slot);
   else if (!ctx.deferState) ctx.store.resetClarificationCount?.(ctx.sessionId);
-  return {action:'reply', source:step.slot ? 'clarify' : 'kb_faq_direct', replyText:step.text,
+  const guide = step.id==='R96' ? resolveWorkflowGuideLink(ctx.kbRetriever,getAllWorkflows().find(r=>r.id==='码上放心对接流程')) : undefined;
+  return {action:'reply', source:step.slot ? 'clarify' : 'kb_faq_direct', replyText:step.text+(guide?'\n码上放心绑定文档 '+guide.url:''),
     askedSlot:step.slot, workflowIds:[step.id], hits:[], vision};
 }
 

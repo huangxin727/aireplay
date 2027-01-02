@@ -1,3 +1,4 @@
+import { serviceRules as confirmed } from '../domain/confirmedRules.js';
 import { pendingTraceAction, mentions } from '../domain/supportPolicy.js';
 import { notIssued, uploadSetting } from '../domain/confirmedRules.js';
 import { traceFacts, traceTaskChanged, type TraceProgress } from '../domain/traceProgress.js';
@@ -56,11 +57,11 @@ const prompts = {
   traceScreenAgain:
     '这张图仍是【码上放心】页面，平台设置不能证明原单已采集。先不要改设置。请在云诊【药房】找到这笔单，看【发药记录】。如果找不到，只截原单状态，遮住姓名和完整追溯码即可。',
   traceInStore:
-    '可以直接补，前提是药还在库、没有卖出，这种情况不用退货。请在【库存信息】点开药品，找到【批次信息】，能看到对应批次吗？',
+    '可以补，前提是药还在库、不用退货。电脑端到【库存】→【采购入库】，能找到这批药的原采购入库单吗？',
   traceSimplify:
-    '可以补。只要这批药还在库、没卖出去，就不用退货。咱们先做一步，打开【库存信息】，点一下药品名称。您看到【批次信息】了吗？',
+    '可以补。药还在库的话，先做一步，在【库存】→【采购入库】找到原单。',
   traceManual:
-    '手动入库的也可以。如果药还在库，点【批次信息】里对应批次的【追溯码】数字，先核对已有记录。只补缺少的码，选择包装层级，扫码或手动输入后按回车，核对后点【保存】。',
+    '手动入库的也可以。'+confirmed.R82.amend,
   traceStockAndFix:
     '正常发药出库后，库存会按实际出库数量减少，漏扫追溯码不影响正常出入库。如需补采，先确认能取得原药盒的追溯码。若原单已经收费并发药，先办理原单退费和退药。两项都完成后点【重新收费】→【追溯码】，采集对应药盒的码，核对后完成收费和发药出库。',
   traceConfirmed:
@@ -93,7 +94,7 @@ const prompts = {
   supplierName: '请核对云诊里这张单的供应商名称，和码上放心平台显示的名称完全一致吗？',
   batch: '先确认一下漏扫发生在哪一步。这批药还在库里，还是已经销售或发药出库了？',
   batchCheck:
-    '在电脑端打开【库存】→【库存信息】，点药品名称，在【批次信息】找到对应批次，点【追溯码】列的数字（0 也能点）。选择包装层级，扫药盒完整追溯码或手动输入后按回车，核对数量再点【保存】。',
+    confirmed.R82.amend,
   imported: '请先打开对应的采购入库单，核对是否已经完成入库，还是只导入了发货单？先不要重复入库。',
   stockStage: '请问您是已经完成收费或发药后库存没变，还是做了采购入库后库存没有增加？',
   connection: '扫码枪是有线、无线接收器还是蓝牙连接？',
@@ -242,7 +243,7 @@ export function traceContinuation(text: string, prior?: TraceProgress): SupportS
   if (prior.task === 'batch' && /采过|已经采|已扫|有记录|已经录/.test(t) && /再扫|重复|还要|还需要/.test(t))
     return explain(
       batch,
-      '已采过的同一盒不用再扫。请在【批次信息】核对该批次【追溯码】的记录，只补仍在库且确实缺少的码。',
+      '已采过的同一盒不用再扫。'+confirmed.R82.amend,
     );
   if (prior.task !== 'sale') return;
   if (!prior.refunded && !prior.returned) {
@@ -851,7 +852,7 @@ export function stockSupport(
         break;
       case 'batchCheck':
         if (failure.test(t) || /不符|对不上|找不到|没变化|差一|少了/.test(t))
-          return transfer('已检查库存批次追溯码，数量仍不符或无法采集，需核对该批次采集明细');
+          return transfer('原采购入库单补采受阻，需核对该批次采集明细');
         break;
       case 'scanStage':
         if (/入库|出库|收费|发药|销售/.test(t)) return ask(/入库/.test(t) ? batch : scan, 'scanResult');
@@ -984,7 +985,7 @@ export function stockSupport(
   if (trace && /批量补录|批量补扫/.test(t) && !wasSold && !/已收费|出库/.test(t))
     return explain(
       batch,
-      '目前能确认的是按批次补录，不能确认支持整批一键补齐。药品仍在库时，打开【库存信息】→药品→【批次信息】，点对应批次的【追溯码】数字，选择包装层级，扫码或输入后回车，核对数量并保存。',
+      '不能确认支持整批一键补齐，先别整批重复采集。'+confirmed.R82.amend,
       '追溯批次补录',
     );
   if (
@@ -1067,7 +1068,7 @@ export function stockSupport(
     if (/前[7七]位|全码|标识码/.test(t))
       return explain(
         batch,
-        '标识码是追溯码的前 7 位，用于识别药品。补录时请打开【库存信息】中对应药品的【批次信息】，在【追溯码】中采集药盒上的完整追溯码。',
+        '标识码只用于识别药品。'+confirmed.R82.amend,
       );
     if (inStore.test(t) || /有库存|库存中|原有的货/.test(t)) return ask(batch, 'batchCheck');
     if (platform && /上传|同步|数据|平台/.test(t))

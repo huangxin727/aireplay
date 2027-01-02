@@ -697,6 +697,7 @@ export function diagnosticFollowUp({
     );
   if (
     v &&
+    !(/登[录陆]进来了|已登[录陆]|登[录陆]成功/.test(t) && /码上放心/.test(t) && /对接|绑定/.test(t)) &&
     /登录|登陆|登不|进不去/.test(t + prev) &&
     /登录|加载|登不/.test(observations + t) &&
     !(/怎么登[录陆]|如何登[录陆]|在哪.*登[录陆]|从哪.*登[录陆]/.test(t) && !/登不|进不去|加载|失败|错误/.test(t + observations))

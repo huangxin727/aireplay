@@ -15,7 +15,11 @@ import {
   VERIFIED_CLINIC_UI_TERMS,
   validateMenuPathInAnswer,
 } from '../src/domain/generatedMenuTree.js';
-import { loadApprovedCodeFacts, validateCodeFactCard } from '../src/kb/codeFacts.js';
+import { confirmedFive } from '../scripts/code-kb/confirmed-five.js';
+import { mergeCards } from '../scripts/code-kb/sync-confirmed.js';
+import { KnowledgeBaseRetriever } from '../src/kb/retriever.js';
+import { matchesConfirmedTopic } from '../src/kb/confirmedTopics.js';
+import { codeFactToKnowledgeItem, loadApprovedCodeFacts, validateCodeFactCard } from '../src/kb/codeFacts.js';
 import { extractJavaExceptionsFromSource, runJavaScan } from '../scripts/code-kb/scan-java.js';
 import { extractWebFactsFromSource, runWebScan } from '../scripts/code-kb/scan-web.js';
 import { auditReleaseSources, exportCodeFactsReviewExcel, importCodeFactsReviewExcel } from '../scripts/code-kb/review-workflow.js';
@@ -332,7 +336,7 @@ test('离线前后端源码提取器与 Excel 批审往返闭环验证', async (
   }
 });
 
-test('正式知识库已成功接入 18 张已审代码事实卡并支持盲区报错精准命中', async () => {
+test('正式知识库保留首批已审代码事实卡并支持盲区报错精准命中', async () => {
   const kbDir = path.resolve('knowledge');
   const exists = await fs
     .stat(path.join(kbDir, '.code-facts.approved.json'))
@@ -349,4 +353,46 @@ test('正式知识库已成功接入 18 张已审代码事实卡并支持盲区�
   const statsCard = approvedItems.find((item) => item.id === 'code:stats:date-range-and-monthly-report-limits');
   assert.ok(statsCard, '应包含统计报表日期范围与财务报表自然月边界卡');
   assert.match(statsCard!.content, /【统计】→【库存统计】→【进销存统计】.*完整自然月/s);
+});
+
+test('五模块源码卡绑定已确认规则，脱敏、幂等且不覆盖已审核内容', async()=>{
+  const records=confirmedFive.map(x=>x.record);
+  const docs=await fs.readFile('docs/光谱云诊客服业务规则.md','utf8');
+  assert.equal(new Set(records.map(x=>x.id)).size,records.length);
+  for(const card of records){
+    assert.ok(docs.includes('### '+card.alignedRuleId+'　'));
+    const valid=validateCodeFactCard(card,{requireApproved:true});
+    assert.ok(valid.ok,card.id);
+    const item=codeFactToKnowledgeItem(valid.record);
+    assert.equal(item.isFaq,false);
+    assert.doesNotMatch(JSON.stringify(item),/cms-clinic|cms-asset|cms-charge|sourceTrace|undefined|ServiceImpl|\.tsx?\b|\.java\b/);
+  }
+  const saved=JSON.parse(JSON.stringify(records));
+  assert.deepEqual(mergeCards(saved,records),saved);
+  assert.throws(()=>mergeCards([{...records[0],approved:false}],records),/人工核对/);
+});
+
+test('R24 R64 R67 R71–R79 检索优先识别场景，不能用相似词覆盖精确问答',async()=>{
+  const items=confirmedFive.map(c=>codeFactToKnowledgeItem(c.record));
+  const kb=new KnowledgeBaseRetriever(items);
+  for(const [q,id] of [
+    ['手机零售条形码追溯码都要扫吗','24'],['盘点时提示指定批次才能采码','64'],
+    ['手机码上放心一键入库','67'],['药师帮订单没带追溯码怎么补码','71'],
+    ['器械标识码要输几位','72'],['报损提示采集数量和实物不一致','73'],
+    ['发药单和明细对不上','74'],['采购只退一项怎么退货','75'],
+    ['该采购单已入库完成不可重复入库','19:repeat'],
+    ['码上放心上传失败提示追溯码已销售','78:sold'],['码上放心上传限流','79'],
+    ['新增支付方式抖音','76'],['普通收费能分两次支付吗','77'],
+  ]){
+    const expected='code:confirmed:r'+id;
+    assert.equal(kb.search(q,1)[0]?.item.id,expected,q);
+    assert.equal((await kb.searchAsync(q,1))[0]?.item.id,expected,q);
+  }
+  for(const [q,id] of [
+    ['器械档案的标识码','13'],['电脑零售扫描追溯码','24'],['手机码上放心发货单导入','33'],
+    ['电脑导入发货单','67'],['药师帮已入库追溯码漏扫怎么补','71'],
+    ['医保分两种方式支付','77'],['两种支付方式扣款结果不明','77'],['普通自费欠费分两种支付方式','77'],
+  ]) assert.equal(matchesConfirmedTopic('code:confirmed:r'+id,q),false,q);
+  const exact={id:'exact',isFaq:true,question:'发药单明细和发药单不匹配',source:'专门答复',answer:'请核对原单',content:'请核对原单'};
+  assert.equal(new KnowledgeBaseRetriever([...items,exact]).search(exact.question)[0].item.id,exact.id);
 });

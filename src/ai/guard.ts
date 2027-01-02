@@ -203,6 +203,9 @@ export function evaluateMessageGuard(
     /(?:打印|模板|显示|不显示|看不到|隐藏|字段|设置|配置|调整|修改|排版|字体|格式|勾选|表头|预览|导出|默认|下拉|选项|维护|录入|带不出|自动带出)/.test(compact);
 
   for (const kw of keywords) {
+    // R100 追溯码「可用量」是库存字段，保留其他用量词及自定义转人工词。
+    if (kw==='用量' && !extraKeywords.includes(kw) && /追[溯朔塑索]码/.test(compact) &&
+        /盘点|在库|库存|可用量查询/.test(compact) && !/用量|用法|用药|服用|患者|剂量/.test(compact.replace(/可用量/g,''))) continue;
     if (kw === '退款' && isClinicRefundOperation) {
       continue;
     }

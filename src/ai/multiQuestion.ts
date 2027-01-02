@@ -94,6 +94,12 @@ function isSubstantiveQuestion(seg: string): boolean {
 export function splitMultiQuestions(text: string): string[] {
   const trimmed = text.trim();
   if (trimmed.length < 12) return [trimmed];
+  // R81 第二问的“开通这个”仍指上文平台，切开会丢失采集与上传的区别。
+  if (/[码马]上放心.{0,6}[?？]\s*(?:如果)?开通.{0,13}自动扫描追[溯朔]码[吗呢?？。]*$/.test(trimmed) &&
+      !/另外|顺便|还有|退货|失败|报错|医保|退款|\n/.test(trimmed)) return [trimmed];
+  // R93 “不用扫吗？会自动带码吗？”是同一张发货单的连续追问。
+  if (/[码马]上放心.{0,8}入库.{0,8}(?:不用|不需要)扫.{0,5}[?？].{0,4}自动(?:有|带出|带入)追溯码(?:吗|呢)?[?？。]*$/.test(trimmed) &&
+      !/另外|顺便|还有|退货|销售|出库|补采|收费|失败|报错|\n/.test(trimmed)) return [trimmed];
   if (correctedOrder(trimmed)) return [trimmed];
   if (rejectsScreenshot(trimmed)) return [trimmed];
 
@@ -120,6 +126,9 @@ export function splitMultiQuestions(text: string): string[] {
 
   // 3. 再次按换行或多问号拆分（需严格要求属于不同业务域）
   if (rawParts.length < 2) {
+    // 发药扫码与紧随其后的自动匹配问题共用发药场景，拆开会误答成入库绑定。
+    if (/发药.{0,12}扫(?:码|追溯码).{0,5}[?？]\s*(?:能不能|能否|可以|是否|会不会)?自动(?:匹配|带出|关联)追溯码(?:吗|呢)?[?？。]*$/.test(trimmed))
+      return [trimmed];
     const lineOrQSplit = trimmed
       .split(/(?:\n+|(?<=[？?])\s*)/)
       .map((s) => s.trim())

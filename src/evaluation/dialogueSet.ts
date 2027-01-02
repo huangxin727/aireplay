@@ -12,7 +12,7 @@ const quantity=()=>turn('不是重复入库，是数量填多了','answer',/修�
 export const DIALOGUE_SCENARIOS:LongDialogScenario[]=[
   {id:'revise-quantity',title:'否定重复入库，确认数量',category:'correction',turns:[stock(),quantity()]},
   {id:'revise-duplicate',title:'否定数量，确认重复入库',category:'correction',turns:[stock(),
-    turn('不是数量填错了，是同一笔做了两次','answer',/采购入库.*退货/,/盘点|修改数量/,'重复入库退货'),
+    turn('不是数量填错了，是同一笔做了两次','answer',/采购入库.*变动记录.*两张已完成/,/盘点|修改数量|选择退货|点.*【退货】/,'重复入库退货'),
     turn('说错了，只有一张单，数量填错了','answer',/修改.*数量/,/盘点|退货/,'采购入库纠错')]},
   {id:'revise-expiry',title:'分两次补充入库字段',category:'long_memory',turns:[stock(),
     turn('不是重复入库','clarify',/哪个信息/,/退货|截图/),

@@ -17,9 +17,9 @@ import {
 } from './taskProgress.js';
 
 // 复核短句需要客户原本的目标。只保留相邻的同一发言人，绝不从客服建议推断目标。
-export function recentCustomerTurns(history: readonly ChatMessage[], speaker?: string, since = 0) {
+export function recentCustomerTurns(history: readonly ChatMessage[], speaker?: string, since = 0, limit = 2) {
   const turns: string[] = [];
-  for (let i = history.length - 1; i >= 0 && turns.length < 2; i--) {
+  for (let i = history.length - 1; i >= 0 && turns.length < limit; i--) {
     const message = history[i];
     if (message.role !== 'user') continue;
     if (message.speaker !== speaker || message.timestamp < since) break;

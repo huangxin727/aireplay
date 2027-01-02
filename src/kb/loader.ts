@@ -1,3 +1,4 @@
+import { currentTraceGuidance } from './currentTraceGuidance.js';
 import {manualFile,type ManualSection,type ManualStep} from './manual.js';
 import { loadApprovedCodeFacts } from './codeFacts.js';
 import {disabledCases} from '../learning/caseBatches.js';
@@ -666,7 +667,7 @@ export async function loadKnowledgeDirectory(kbDir: string,corrections?:readonly
     if(row.enabled)allItems.push({exchangeKey:row.context?reviewKey(row.question,row.context):undefined,id:'correction:'+reviewKey(row.question,row.context),source:'控制台审核口径',correction:true,isFaq:true,
       question:row.question,answer:row.answer,content:row.answer});
   }
-  return allItems;
+  return allItems.map(currentTraceGuidance);
 }
 
 /** 仅加载 `.reviewed-cases` 下已生效的审核案例（免重复解压 Word/Excel，供发布复测秒级调用） */

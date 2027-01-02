@@ -1,3 +1,4 @@
+import { traceUploadIssue } from '../domain/traceUpload.js';
 import { deliveryRules, serviceRules } from '../domain/confirmedRules.js';
 import type { Advice, Turn } from './confirmedGuidance.js';
 
@@ -10,7 +11,7 @@ function purchaseEntry(turn: Turn): Advice | undefined {
   if (image?.page && !['采购入库','未知'].includes(image.page)) return;
   const onReceipt = t.includes('入库') || image?.page === '采购入库';
   const details = t + ' ' + (image?.state ?? '');
-  const completed = /已(?:经)?(?:手动|拍单|扫码|全部|部分)?(?:入库|导入|提交)|入过库|入库后|入库了|已完成|已销售|已卖|改错|填错|录错|重复入库|退回|冲销|未匹配|编码不匹配/.test(details);
+  const completed = /提交完入库|已提交入库|未验证|验证率|已(?:经)?(?:手动|拍单|扫码|全部|部分)?(?:入库|导入|提交)|入过库|入库后|入库了|已完成|已销售|已卖|改错|填错|录错|重复入库|退回|冲销|未匹配|编码不匹配/.test(details);
   const mobile = /手机|app/.test(t) || (!/电脑|网页|平板/.test(t) && /手机|app/.test(image?.terminal ?? state?.terminal ?? ''));
   const platform = /[码马]上放心|码上方入库/.test(t);
   if (mobile && !completed && !/电脑|网页版|平板|药师帮|上传|同步|怎么绑定|未绑定|没有绑定|绑定失败|未对接|没对接|找不到|没有数据|看不到|不显示|点不了|无法导入|导入不了|失败|异常|空白|退货|删除|部分入库|追溯码/.test(details) &&
@@ -80,6 +81,8 @@ function splitSale(t: string): Advice | undefined {
 function purchase(t: string, error: string, turn: Turn): Advice | undefined {
   const { image, state } = turn;
   if (image?.page && !['采购入库', '库存信息', '未知'].includes(image.page)) return;
+  if (/采购单已入库完成[，,。]?不可重复入库/.test((t+' '+error+' '+(image?.state ?? '')).replace(/\s/g,'')))
+    return {id:'R19',text:R19.blocked};
   const empty = /码上放心单据药品明细为空/.test(t + ' ' + error);
   const checking = state?.lastReply === R19.empty;
   if (empty || checking) {
@@ -118,10 +121,61 @@ function purchase(t: string, error: string, turn: Turn): Advice | undefined {
       '先别直接入库。到【库存信息】点药品名，打开【变动记录】，按日期、批号和数量核对这笔货是否已经入库。只看到待入库不能确定要再入一次。'};
 }
 
+// 只用本轮事实判断。核对后的简短续答须来自同一任务。
+function stockExceptions({text:t,image,state}:Turn, error:string):Advice|undefined {
+  const {R71,R72,R73,R74}=serviceRules;
+  const current=[t,error,image?.state,image?.pageTitle].join(' ').replace(/\s/g,'');
+  if (!error && !image?.hasErrorPopup && !/手机|平板|app|已(?:经)?(?:售|卖|出库|退)|卖了|售出|退过|重复入库|退不了|退货失败|作废|取消|患者|销售|零售|负数|撤回|报错|同步|重复提交/.test(current+(image?.terminal ?? state?.terminal ?? ''))) {
+    if (state?.workflowId==='R75' && state.lastReply===serviceRules.R75.verify &&
+        /^(?:是|确实|确实是|真的|实际)?(?:要|有货)?退(?:货|回)?给供应商[。！!]*$/.test(t))
+      return {id:'R75',text:serviceRules.R75.actual};
+    if (/入库|采购单|采购退货/.test(current) && /退货|退给供应商/.test(t)) {
+      if (/数量不对|盒数不对|数量错|录错|填错|输错|入错|入多|识别错|拍错|没[有]?退货/.test(t))
+        return {id:'R75',text:serviceRules.R75.verify,slot:'purchaseGoal'};
+      if (/单个|单项|单独|只退|一项|一种|退给供应商/.test(t))
+        return {id:'R75',text:serviceRules.R75.actual};
+    }
+  }
+  const {R78,R79}=serviceRules;
+  const issue=traceUploadIssue(current);
+  const unresolved=/^(?:我)?(?:已经?)?(?:稍后|后来|刚刚|重新)?(?:核对|核实|检查|确认|查|看)?(?:了原单|过了?|完了?|了)?[，,]?(?:结果)?(?:还是|仍然?|依然|还)(?:不明确|没有结果|没结果|不清楚|查不到|没出来|没有最终结果|这个提示)[。？！!？?]*$/.test(t);
+  if (state?.workflowId==='R79' && state.lastReply===R79.check && unresolved && (!image || issue==='pending'))
+    return {id:'R79',reason:R79.reason,notice:R79.notice};
+  if (issue==='pending') return {id:'R79',text:R79.check};
+  if (issue) return {id:'R78',text:R78[issue]+R78.caution};
+  const loss=/追溯码采集数量[与和]报损数量不一致|报损数量[与和]追溯码采集数量不一致/.test(current);
+  const mismatch=/发药单明细[和与]发药单不匹配/.test(current);
+  const checked=/核[对实](?:过|了|完)|确认过|检查过|查过了/.test(t);
+  const still=/仍然?|还是|依然|还不|对不上|无法核对/.test(t);
+  const short=!image && /^(?:我)?(?:已经?)?(?:核对|核实|检查|确认|查)?(?:过了?|完了?|了)?[，,]?(?:结果)?(?:还是|依然|仍然?|还)?(?:不一致|对不上|不匹配|一样报错|同样提示|这个提示)[。？！!？?]*$/.test(t);
+  for(const id of ['R73','R74'] as const) {
+    const rule=id==='R73'?R73:R74;
+    const prompt=id==='R73'?loss:mismatch;
+    const follow=state?.workflowId===id && state.lastReply===rule.check;
+    if ((prompt && ((checked && still) || (follow && still))) || (follow && short))
+      return {id,reason:rule.reason,notice:rule.notice};
+    if (prompt) return {id,text:rule.check};
+  }
+  if (/器械/.test(current) && /标识码|前[七7]位|14位/.test(current) &&
+      !error && !image?.hasErrorPopup && !/已绑定|换绑|重复|占用|冲突|报错|匹配失败|拼接|序列号|删除/.test(current))
+    return {id:'R72',text:R72.device};
+  const supplement=/从码上放心补齐追溯码|请先完成所有商品的库存匹配.*从码上放心补齐/.test(t+error) ||
+    (/从码上放心补齐追溯码/.test(current) && /补齐|补码|没带码|怎么补/.test(t)) ||
+    (/药[师事]帮/.test(current) && /入库|导入|订单/.test(current) && /追[溯朔]码|补码/.test(current) &&
+      /补齐|补码|没带|没有带|没[有带]码|怎么补|补充/.test(t));
+  if (supplement && !/手机|平板|app|已入库|已经入库|入库后|上传|出库|退货|报错|绑定失败|供货方|已提交|已作废/.test(current+(image?.terminal ?? state?.terminal ?? '')) &&
+      (!error || error.includes('请先完成所有商品的库存匹配'))) {
+    const unavailable=/(?<!非)(?<!不是)总部|未开[启通]|没开[启通]|找不到|看不到|未绑定|已完成/.test(current);
+    return {id:'R71',text:unavailable?R71.scope+'先核对本单状态，不要另建入库单。':R71.scope+R71.steps};
+  }
+}
+
 export function stockOrderGuidance(turn: Turn): Advice | undefined {
   const {text:t, image, state} = turn;
   const error = [image?.popupErrorText, image?.errorText].filter(Boolean).join(' ');
   if (/换单|另一(?:张|笔)|别的药|换个问题|医保|退费|退药|支付|收款|欠费|撤销|投诉|代扫|权限/.test(t + error)) return;
+  const exception=stockExceptions(turn,error);
+  if (exception) return exception;
   if (/另一个/.test(t+error)) {
     // 同一张单的另一个药品行，不继承跨单操作。
     const sameOrder = /(?:一张|同一|这张).{0,5}单/.test(t) && /一样的药|相同的药|同一种药/.test(t);

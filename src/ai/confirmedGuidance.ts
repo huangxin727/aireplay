@@ -6,9 +6,12 @@ import type { VisionAnalysis } from './vision.js';
 import { episodeGuidance } from './episodeGuidance.js';
 import { confirmedEscalation, deviceFault, scopedOperation } from './serviceScope.js';
 import { confirmedOperations, insuranceReturn, matching } from './confirmedOperations.js';
+import { traceStatusGuidance } from './traceStatusGuidance.js';
+import { purchaseTraceGuidance } from './purchaseTraceGuidance.js';
+import { orderStatusGuidance } from './orderStatusGuidance.js';
 import { stockOrderGuidance } from './stockOrderGuidance.js';
 
-type Rule = keyof typeof serviceRules | 'R07';
+type Rule = keyof typeof serviceRules | 'R02' | 'R04' | 'R07' | 'R11';
 type Clarification = 'traceDeletePage' | 'actionGoal' | 'labLocation' | 'billRows' | 'templateKind' |
   'supplyGoal' | 'purchaseGoal' | 'registrationGoal' | 'accessGoal' | 'displayTarget';
 export type Advice = { id: Rule | 'R01'; text: string; slot?: Clarification } | { id: Rule | 'R01'; reason: string; notice: string };
@@ -73,6 +76,7 @@ export function renewalRequest(t: string) {
 }
 
 export interface Turn {
+  recentUsers?: string[];
   text: string;
   previous?: string;
   state?: SessionDiagnosisState;
@@ -249,6 +253,9 @@ function retail(t: string, previous: string, state?: SessionDiagnosisState, imag
     matches(t, '入库', '采购', '批次', '扫不上', '扫不出', '绑定', '删除', '重复', '未上传', '已售', '拆零', '退货')
   )
     return;
+  if (!desktop && (mobile || state?.terminal==='手机') && (t.includes('追溯码') || state?.workflowId==='R24') &&
+      /带出|带入|回填|还要扫|再扫|重扫|要扫两次|已采明细/.test(t))
+    return answer('R24',serviceRules.R24.mobile);
   const both = matches(t, '条形码', '条码', '商品码') && t.includes('追溯码');
   if (both || (mobile && t.includes('追溯码') && matches(t, '扫码', '扫追溯码', '回填', '怎么扫', '先扫', '直接扫'))) {
     return answer('R24', desktop ? serviceRules.R24.identify : serviceRules.R24.mobile);
@@ -369,11 +376,12 @@ function stock(turn: Turn) {
     '实际少',
     '实际库存少',
     '账多实少',
+    '账多货少',
     '库存比实物多',
     '库存比实货多',
     '实物比系统少',
   );
-  if (shortage && matches(t, '中药', '饮片', '库存', '盘点', '报损') && !matches(t, '丢失', '被盗', '多录', '系统少了'))
+  if (shortage && matches(t, '中药', '饮片', '库存', '盘点', '报损') && !matches(t, '丢失', '被盗', '多录', '系统少了', '已盘点', '已经盘点', '盘点过', '盘点后', '刚盘点', '报损过', '报损后', '已调减', '已经报损'))
     return answer('R27', serviceRules.R27.loss);
 }
 
@@ -531,10 +539,10 @@ function lookupGuide(t:string, previous:string, state?:SessionDiagnosisState, im
     return {id:'R29',text:R29.action,slot:'actionGoal'};
 }
 
-export function confirmedGuidance({ text, previous = '', state, image }: Turn): Advice | undefined {
+export function confirmedGuidance({ text, previous = '', state, image, recentUsers }: Turn): Advice | undefined {
   if (image?.conflict || image?.stepTransition === 'unrelated') return;
   const t = text.trim().toLowerCase().replace(/\s+/g, '');
-  const turn = {text:t, previous, state:state?.fromStaff ? undefined : state, image};
+  const turn = {text:t, previous, recentUsers, state:state?.fromStaff ? undefined : state, image};
   const insurance = insuranceReturn(turn) ?? confirmedEscalation(turn);
   if (insurance) return insurance;
   if (matches(t, '权限不足', '扣款', '不到账', '投诉', '退款', '转人工', '密码', '验证码', '帮我操作')) return;
@@ -545,7 +553,7 @@ export function confirmedGuidance({ text, previous = '', state, image }: Turn): 
       !image.bill?.rows.some(r=>r.medicine==='已退药'||r.medicine==='未发药') &&
       (!image.bill || ['未知','已收'].includes(image.bill.payment)))
     return answer('R05',serviceRules.R05.returnFirst);
-  const stockOrder = stockOrderGuidance(turn);
+  const stockOrder = traceStatusGuidance(turn) ?? purchaseTraceGuidance(turn) ?? orderStatusGuidance(turn) ?? stockOrderGuidance(turn);
   if (stockOrder) return stockOrder;
   const scanStatus = image?.errorText?.trim();
   if (scanStatus && image?.pageTitle?.includes('追溯码采集') && image.terminal === '手机' &&
@@ -558,6 +566,12 @@ export function confirmedGuidance({ text, previous = '', state, image }: Turn): 
   if (fault) return fault;
   if (image?.hasErrorPopup || image?.popupErrorText || image?.errorText) {
     const errors = [image.popupErrorText, image.errorText].filter(Boolean);
+    // 问诊截图可能夹带桌面清理通知。仅放行 R70 的收费状态核对，不放行任何改单步骤。
+    if (image.page==='问诊' && !image.hasErrorPopup && !image.popupErrorText &&
+        /^检测到\s*\d+\s*个无用大文件[，,]\s*占用大量磁盘空间[。！!]?$/.test(image.errorText?.trim() ?? '')) {
+      const advice=confirmedOperations(turn);
+      if (advice?.id==='R70' && 'slot' in advice && advice.slot==='billRows') return advice;
+    }
     if (errors.length && errors.every(error => error?.trim() === '未对码')) return matching(turn);
     return;
   }

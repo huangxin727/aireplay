@@ -1,3 +1,4 @@
+import { matchesConfirmedTopic } from './confirmedTopics.js';
 import type { KnowledgeHit } from './retriever.js';
 import { normalizeClinicTypos } from './synonyms.js';
 
@@ -52,6 +53,7 @@ export function rankCandidates(text:string, hits:KnowledgeHit[], limit:number): 
     const focus = /退药/.test(q) && /退药/.test(title) ? 0.23 : 0;
     const narrow = ['部分','历史','批量','找不到','不显示','无法'].some(t=>title.includes(t)&&!q.includes(t)) ? 0.09 : 0;
     const rank=hit.score*0.40 + coverage(title)*0.20 + coverage(body)*0.08 + overlap*0.32 - mismatch + focus - narrow
+      + (matchesConfirmedTopic(hit.item.id,text)?0.20:0)
       + (device && full.includes(device)?0.16:0) + (exactQuestion(text,hit)?1:0);
     return {hit,rank,conflict,key:(hit.item.answer || hit.item.content).replace(/\s+/g,'')};
   });

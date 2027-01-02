@@ -1,4 +1,5 @@
 import { paymentBoundary } from './turnBoundary.js';
+import { confirmedGuidance } from './confirmedGuidance.js';
 import { confirmedEscalation } from './serviceScope.js';
 import type { AppConfig } from '../config/env.js';
 import type { MatchedWorkflowException, WorkflowProcessSpec } from '../domain/workflowSpecs.js';
@@ -320,7 +321,8 @@ export class ReplyOrchestrator {
         messages.some((m) => m.role === 'assistant' && m.clarification && normalizeReplyForRepeatCheck(m.content) === normalized);
       if (
         (!patch.module || !saved?.module || patch.module === saved.module) &&
-        (repeated || needsDifferentQuestion(decision.replyText, decision.source === 'clarify', state, progress))
+        (repeated || (!(decision.workflowIds?.includes('R07') && decision.replyText.includes('原追溯码吗')) &&
+          needsDifferentQuestion(decision.replyText, decision.source === 'clarify', state, progress)))
       ) {
         const next = nextProgressQuestion(state, progress);
         if (next) {
@@ -593,6 +595,10 @@ export class ReplyOrchestrator {
       syncTelemetry,
     });
     if (preGateRes.decision) return preGateRes.decision;
+    if (config.kb.enabled && !images?.length && !input.expectedImages && /盘点|盘亏|盘盈/.test(input.userText)) {
+      const count=confirmedGuidance({text:input.userText});
+      if (count?.id==='R100' && 'text' in count) return {action:'reply',source:'kb_faq_direct',replyText:count.text,workflowIds:['R100'],hits:[]};
+    }
     const dispute = paymentBoundary(input.userText, !topicReset && !prevDiagnosis?.fromStaff ? lastStaff?.content : undefined);
     if (dispute) {
       if (dispute.reason) return handoff(dispute.reason, [], undefined, {replyText:dispute.notice});

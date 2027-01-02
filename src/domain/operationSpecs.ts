@@ -38,7 +38,7 @@ export const operationSpecs: readonly WorkflowProcessSpec[] = [
   {
     workflowId:'重复入库退货', module:'库存管理',
     preconditions:['确认同一到货有两张入库单，分清应保留和多录的单据。'],
-    steps:['在采购入库搜索对应药品，打开多录的单据。','核对后在右下角选择退货。'],
+    steps:['在采购入库搜索对应药品，核对两张原单。','对照批次、单位和变动记录，未确认前先不要退货。'],
     exceptions:[{symptom:/一张单|数量.{0,4}错/,label:'单张单据数量错误',guidance:'仅一张原单数量填错时，核实原单修改入口，避免误退货。'}],
   },
   {

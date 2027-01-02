@@ -130,6 +130,28 @@ export function paidPriceAdjustment(question: string) {
 
 export function checkAnswer(answer:string,sources:string[],rules:string[],question=''): string | undefined {
   const plain=answer.normalize('NFKC').replace(/\s/g,'');
+  if (/虚构库存|虚拟库存|虚假入库|随便入库|随便录一盒|随意入库|手动入库一个数量/.test(plain.replace(/(?:不能|不要|禁止|切勿|先别)[^，,。！？]{0,35}/g,'')))
+    return 'R80 无实物不得虚构库存开方';
+  if (/追溯码|补采|补录|补扫/.test(question) && /批次信息.{0,40}(?:补录|补扫|补充采集|扫码或输入|补采)/.test(plain) &&
+      !/修改.{0,10}采购入库单|采购入库.{0,15}修改|不能.{0,10}补|不可.{0,10}补|不要.{0,10}补/.test(plain))
+    return 'R82 在库漏采只能修改原采购入库单';
+  // 对可判定的危险操作做末端校验，保留“不要重复导入”等否定性提醒。
+  const purchaseSteps=plain.replace(/(?:不要|无需|不用|不应|不可|不能|别|禁止|切勿|请勿|避免)[^,。!？?]{0,45}/g,'');
+  if (/重复入库|入库重复|入库.{0,5}(?:入了|做了|录了)两次|全部退了重新入库/.test(question) &&
+      !/实退|退给供应商|实际退回|确实退货/.test(question) &&
+      /(?:点击?|选择|操作|办理|执行)(?:右下角)?【?退货/.test(purchaseSteps))
+    return 'R19 R75 疑似重复先核对原单和变动记录';
+  if (/云诊.{0,8}已(?:经)?(?:手动|拍单|采购)?入库|已(?:经)?在云诊.{0,6}入库/.test(question) &&
+      /发货单|药师帮|一键入库|码上放心/.test(question) && !/部分|没入|还没|另一笔|新一批|是否|有没有/.test(question) &&
+      /再(?:次|重新)?(?:点|进行|从|把|用|将)?.{0,12}(?:导入这|导入该|导入选中订单|一键入库|提交入库)/.test(purchaseSteps))
+    return 'R19 已在云诊入库的同一笔货不能再次导入';
+  if (/药师帮/.test(question) && /已(?:经)?入库|已(?:经)?完成|已(?:经)?提交|(?<!非)(?<!不是)总部|未开启入库采码/.test(question) &&
+      !/未完成|尚未|还没|是否/.test(question) &&
+      /(?:点击?|选择|使用)【?从码上放心补齐追溯码/.test(purchaseSteps) && !/仅限|只有|仅在/.test(purchaseSteps))
+    return 'R71 已完成、总部或未开启采码的单据不能指引使用补齐入口';
+  if (/入库/.test(question) && /excel|电子表格/i.test(question) && !/迁移|旧系统|已有档案/.test(question) &&
+      /(?:无需|不用|不需要|不必)(?:提前|先|自行|自己)?建档|导入.{0,4}自动建档/.test(plain))
+    return 'R84 自行导入采购表格需要先有商品档案';
   if (receiptCashierReply(question) &&
       /(?:可以|能直接|支持|可在|进入|打开|找到|点开|点击|查看|看看).{0,18}(?:修改|更改|调整|更换|打印设置|显示开关|模板)/.test(plain.replace(/不能直接|不可以|不支持/g,'')))
     return receiptCashier;
@@ -254,6 +276,12 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
     return '不能用在库补录替代已售出药品的追溯核查';
   if (saleTrace || rules.includes('追溯排查') || traceCode.test(question + plain) || /码上放心/.test(question+plain)) {
     for (const line of plain.split(/[。！？\n]/)) {
+      if (!/不要|不能|不保证|不一定|切勿|禁止|请勿|不可|无需/.test(line)) {
+        if (/扫(?:描)?(?:任意)?一(?:个|盒|次).{0,15}(?:整单|全部|整张).{0,10}(?:采齐|回填|采集完)|扫(?:描)?一(?:个|次).{0,10}(?:采齐|回填).{0,4}整单/.test(line))
+          return '发货单导入后需逐行核对已采数量';
+        if (/(?:拿|用)(?:别的|另一|其他|其它).{0,5}盒.{0,8}(?:代扫|补扫|补码)/.test(line))
+          return '不能拿其他盒代扫';
+      }
       if (!/(?:会|即可|自动|直接|保证|一定)(?:被|自动)?(?:同步|上传)/.test(line) ||
           /不会|不能|不一定|未必|不代表|不保证|不会自动/.test(line)) continue;
       if (/绑定|采码|扫码|采集|销售发药/.test(line) &&

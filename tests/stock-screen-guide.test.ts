@@ -131,7 +131,7 @@ test('库存修改先区分原单和账实差异，避免旁边的对码提示�
   assert.ok('reason' in stockScreenGuide('保存后还是没变', verify)!);
   assert.equal(stockScreenGuide('已经报损错了要撤销', '', page), undefined);
 });
-test('采集与档案标识分开核实，错绑及已售不能按在库补录', () => {
+test('R82 采集与档案标识分开核实，错绑及已售不能按在库补录', () => {
   const first = prompt('扫不出来', '', {
     ...page,
     page: '零售收费',
@@ -142,7 +142,7 @@ test('采集与档案标识分开核实，错绑及已售不能按在库补录',
   assert.match(prompt('空的', first), /先核对.*前 7 位/);
   const q = prompt('追溯码在哪里看');
   const d = prompt('只显示一盒', q, { ...page, page: '库存信息' });
-  assert.match(prompt('追溯码如何采集', d), /仍在库.*只对缺少/);
+  assert.match(prompt('追溯码如何采集', d), /仍在库.*修改原采购入库单.*只补缺少/);
   assert.equal(stockScreenGuide('已销售追溯码如何采集', d), undefined);
 });
 test('待入库和上传记录都不能证明库存情况，确认绑定后仍要检查开关与采集', () => {

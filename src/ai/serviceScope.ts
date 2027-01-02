@@ -20,6 +20,8 @@ export function settlementImport(text:string) {
 export function rejectedOnboarding(text:string, priorPlatform = false) {
   const t = text.replace(/\s/g,'');
   if (!priorPlatform && !/[码马]上放心/.test(t)) return false;
+  if (/(?:注册|入驻)(?:码上放心)?(?:申请|审核)?(?:被|已)?退回/.test(t) &&
+      !/医保|药师帮|处方|支付|发货单|销售|退货|审核中|待审核|已通过|如果|假如/.test(t)) return true;
   if (/医保|药师帮|处方|支付|上传|发货单|销售|退货|审核中|等待审核|待审核|重新提交中|已(?:经)?(?:审核)?通过|如果|假如/.test(t)) return false;
   return /(?:入驻|注册|审核|审批)(?:申请|结果|状态|显示|提示|又|还是|一直|已|被|为|[:：，,]){0,4}(?:驳回|未(?:能)?通过|没(?:有)?通过|没过|未过|不通过|失败)|(?:被?驳回|未通过|没通过)(?:了)?(?:入驻|审核)/.test(t);
 }
@@ -35,7 +37,7 @@ export function confirmedEscalation({text,previous='',image}:Turn):Extract<Advic
       has(text,['整年','全年','一年','年度','去年','今年','年的医保','年的结算']) &&
       !has(text,['单笔','一笔','小票','退费','退款','某位患者','那笔']))
     return {id:'R52',...R52};
-  if (has(text,['供应商','供货方','供货商']) && has(text,['不一样','不符','不一致','对不上','不同']) &&
+  if (has(text,['供应商','供货方','供货商']) && has(text,['不一样','不符','不一致','对不上','不同','入错供应商','入错供货方']) &&
       has(text+previous+screen,['药师帮','码上放心','发货单','随货同行单']) &&
       !has(text,['数量','批号','效期','日期','价格','单位','规格']))
     return {id:'R48',...R48};
@@ -79,8 +81,8 @@ export function scopedOperation({text:t,previous='',image:v,state}:Turn):Advice 
     return {id:'R01',text:state?.lastReply===webShortcut ?
       '可以，就用您已经打开的官网首页。创建时把名称填成方便记住的名字，以后双击桌面图标就能打开。' : webShortcut};
   }
-  const traceReturn = has(t,['退回','退费','退药']) && has(t,['追溯码','码没','没有码','码不见']) &&
-    has(t,['没回','没有回','没有码','不见','没有了','没了','恢复','可用量','哪里','在哪','查到','怎么看']);
+  const traceReturn = has(t,['退回','退费','退药']) && has(t,['追溯码','码没','没有码','码不见','没退码']) &&
+    has(t,['没退码','自动退回','会退回','没回','没有回','没有码','不见','没有了','没了','恢复','可用量','哪里','在哪','查到','怎么看']);
   const continuing = follow==='R49' && (has(t,['追溯码','可用量','药在','药回来了','药退了','已退药','码没有了']) ||
     ['哪里看','在哪里查','在哪查','怎么看','还是用不了','用不了'].includes(t));
   if ((traceReturn || continuing) && !has(t,['医保','上传','码上放心','采购','退货','重复扣','退款','失败','补采','删除','改价','重收','重新发药','撤销','支付','扣款','换绑','漏扫'])) {
@@ -88,7 +90,7 @@ export function scopedOperation({text:t,previous='',image:v,state}:Turn):Advice 
       return {id:'R49',reason:'需核对追溯码实际可用量',notice:R49.stillBlocked};
     if (has(t,['哪里','在哪','查到','怎么看'])) return {id:'R49',text:(follow==='R49'?'':R49.available)+R49.check+R49.limit};
     if (follow==='R49' && has(t,['药在','药回来了','药退了','已退药','码没有了'])) return {id:'R49',text:R49.returned};
-    if (traceReturn) return {id:'R49',text:R49.available};
+    if (traceReturn) return {id:'R49',text:R49.available+(t.includes('没退码')?R49.check+R49.limit:'')};
   }
   if ((state?.billing?.task==='kind' || (previous.includes('退货') && previous.includes('退款'))) &&
       has(t,['机器','仪器','设备','试剂','试纸','耗材']) && !has(t,['采购入库','库存','患者','退药','上传']))
@@ -105,7 +107,7 @@ export function scopedOperation({text:t,previous='',image:v,state}:Turn):Advice 
       !has(t, ['进销存', '上传失败', '已撤销', '撤销成功', '失败', '报错', '扣款', '多扣']))
     return {id:'R55',text:R55.sync + R55.gzyd + R55.mobileOrExternal};
   if (has(t,['删除','退费','退药','扣款','换绑','付款','授权','退款','支付','投诉','重收'])) return;
-  if (!v && has(t, ['追溯码', '溯源码']) && has(t, ['未售出', '没卖出', '还没卖', '未销售', '在库追溯码']) &&
+  if (!v && has(t, ['追溯码', '溯源码']) && has(t, ['未售出', '没卖出', '还没卖', '未销售', '在库追溯码','库存里每','库存中每']) &&
       has(t, ['在哪', '哪里', '怎么看', '怎么查', '筛选', '查看']) &&
       !has(t, ['漏扫', '补采', '补录', '上传失败', '报错', '手机', '移动端', '平板', 'app']))
     return {id:'R54',text:R54.entry};

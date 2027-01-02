@@ -77,7 +77,7 @@ function createTestConfig() {
 const DUMMY_IMG =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0ioAAAAASUVORK5CYII=';
 
-test('场景1：码上放心协助入驻两轮收料 → 收到证件图/手机号即带交接单秒转人工（sendHandoffReply=true）', async () => {
+test('R99 码上放心代办转人工，历史会话附件保留脱敏交接单', async () => {
   const config = createTestConfig();
   const flows = getTestCollectFlows(config.kb.dir);
   assert.ok(flows.some((f) => f.id === 'mashang_onboarding_assist'), '应加载码上放心协助入驻流程');
@@ -98,23 +98,15 @@ test('场景1：码上放心协助入驻两轮收料 → 收到证件图/手机�
     },
   });
 
-  // 第 1 轮：仅提出协助入驻，未附带资料 -> 引导发齐证件与手机号
-  const r1 = await bot.decide({
-    sessionId: 'collect-ms-1',
-    uid: 'u1',
-    userText: '老师你好，可以帮忙申请入驻码上放心吗？',
+  // R99 新申请直接转人工，不再向客户索要资料。
+  const r1 = await bot.decide({sessionId:'ms-new',uid:'u1',userText:'老师你好，可以帮忙申请入驻码上放心吗？'});
+  assert.equal(r1.action,'handoff');
+  assert.match(r1.replyText!,/转人工.*交接渠道.*请勿/);
+  assert.equal(store.getDiagnosisState('ms-new')?.collectHandoffId,undefined);
+  // 兼容上线前已启动的会话，主动提交的附件仍须脱敏交接。
+  bot.recordExchange('collect-ms-1','申请入驻码上放心','正在办理',undefined,false,undefined,{
+    clarification:true,collectHandoffId:'mashang_onboarding_assist',
   });
-  assert.equal(r1.action, 'reply');
-  if (r1.action !== 'reply') return;
-  assert.equal(r1.source, 'clarify');
-  assert.equal(r1.collectHandoffId, 'mashang_onboarding_assist');
-  assert.equal(store.getDiagnosisState('collect-ms-1')?.collectHandoffId, 'mashang_onboarding_assist');
-  bot.recordExchange('collect-ms-1', '老师你好，可以帮忙申请入驻码上放心吗？', r1.replyText, undefined, false, undefined, {
-    clarification: true,
-    collectHandoffId: r1.collectHandoffId,
-  });
-
-  // 第 2 轮：客户发证件图片 + 手机号 -> 立即秒转人工并显式发送确认话术 + 附交接单
   const r2 = await bot.decide({
     sessionId: 'collect-ms-1',
     uid: 'u1',

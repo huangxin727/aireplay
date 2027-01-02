@@ -21,6 +21,7 @@ export {
   type ComplexVisionModule,
 };
 
+import { mergeTraceEvidence, parseTraceEvidence, traceSchema, type TraceEvidence } from '../domain/traceEvidence.js';
 import { conflictingBills, parseBill, type BillEvidence } from '../domain/billEvidence.js';
 export type ClinicIssueType = 'user_operation' | 'system_bug' | 'need_more_info' | 'unknown';
 
@@ -50,6 +51,7 @@ export interface VisionInput {
 }
 
 export interface VisionAnalysis {
+  trace?: TraceEvidence;
   bill?: BillEvidence;
   page?: typeof pages[number];
   /** 开放式页面标题/面包屑（不受 12 页面白名单限制，完整保留真实界面名） */
@@ -178,7 +180,8 @@ export const VISION_JSON_SCHEMA_PROMPT = [
   '  "terminal": "只选截图中可确认的终端：' + terminals.join('、') + '",',
   '  "hasErrorPopup": false,',
   '  "state": "页面可见的单据状态或当前步骤，看不清留空",',
-  '  "bill": "仅收费单有退费行、退费诉求或空白草稿时输出对象，其他图省略。payment 仅整单：草稿/待收/已收/部分收费/欠费/已退费/退费中/未知；empty、paidListVisible 为布尔值，分别表示当前明细空白、左侧可见已收列表。rows 按行输出对象，每项 kind 为药品/项目/未知，refund 为已退费/未见标记/未退费/未知，medicine 为已发药/已退药/未发药/未知。无标签填未见标记。不要名称、金额或单号。",',
+  '  "trace": "仅追溯相关截图输出对象。只读当前单、明确选中行或仅有的一行。'+traceSchema+'。未知字段省略，不填完整码、姓名、企业或单号。",',
+  '  "bill": "仅收费单有退费行、退费诉求、追溯采集或空白草稿时输出对象，其他图省略。payment 仅整单：草稿/待收/已收/部分收费/欠费/已退费/退费中/未知；empty、paidListVisible 为布尔值，分别表示当前明细空白、左侧可见已收列表。rows 按行输出对象，每项 kind 为药品/项目/未知，refund 为已退费/未见标记/未退费/未知，medicine 为已发药/已退药/未发药/未知。无标签填未见标记。不要名称、金额或单号。",',
   '  "focus": "红框、箭头等明确标记所指控件，无标记留空",',
   '  "difference": "多张图按顺序描述可见差异，不推断因果，单张留空",',
   '  "conflict": false,',
@@ -305,7 +308,7 @@ export function shouldRunStage2Vision(
 /** 安全合并 Stage 1 轻定位与 Stage 2 模块精读结果；若 Stage 2 解析为空则无损回退到 Stage 1 */
 export function mergeVisionStageResults(stage1: VisionAnalysis, stage2: VisionAnalysis): VisionAnalysis {
   const stage2HasPayload = Boolean(
-    stage2.bill || stage2.summary ||
+    stage2.trace || stage2.bill || stage2.summary ||
       stage2.state ||
       stage2.errorText ||
       stage2.popupErrorText ||
@@ -322,13 +325,16 @@ export function mergeVisionStageResults(stage1: VisionAnalysis, stage2: VisionAn
   const mergedDisabled = Array.from(
     new Set([...(stage2.disabledOrMissingControls ?? []), ...(stage1.disabledOrMissingControls ?? [])]),
   ).slice(0, 8);
+  const traces = mergeTraceEvidence(stage1.trace,stage2.trace);
   const pageTitle = stage2.pageTitle || stage1.pageTitle;
+  const trace = visibleTrace(traces.trace, stage2.state || stage1.state || '', stage2.errorText || stage1.errorText || '',pageTitle);
   const popupErrorText = stage2.popupErrorText || stage1.popupErrorText;
   const formAnomaly = stage2.formAnomaly || stage1.formAnomaly;
   const stepTransition = stage2.stepTransition || stage1.stepTransition;
   const hasErrorPopup = stage2.hasErrorPopup ?? stage1.hasErrorPopup;
 
   return {
+    ...(trace ? {trace} : {}),
     ...(stage2.bill || stage1.bill ? {bill:stage2.bill ?? stage1.bill} : {}),
     issueType: stage2.issueType !== 'unknown' ? stage2.issueType : stage1.issueType,
     page: stage2.page && stage2.page !== '未知' ? stage2.page : stage1.page,
@@ -338,7 +344,7 @@ export function mergeVisionStageResults(stage1: VisionAnalysis, stage2: VisionAn
     state: stage2.state || stage1.state,
     focus: stage2.focus || stage1.focus,
     difference: stage2.difference || stage1.difference,
-    conflict: Boolean(stage2.conflict || stage1.conflict || conflictingBills(stage1.bill,stage2.bill)),
+    conflict: Boolean(stage2.conflict || stage1.conflict || traces.conflict || conflictingBills(stage1.bill,stage2.bill)),
     ...(mergedActions.length ? { visibleActions: mergedActions } : {}),
     ...(popupErrorText ? { popupErrorText } : {}),
     ...(mergedDisabled.length ? { disabledOrMissingControls: mergedDisabled } : {}),
@@ -574,9 +580,31 @@ export function formatImageSummary(v: VisionAnalysis): string {
     v.disabledOrMissingControls?.length ? `灰置/缺失控件:${v.disabledOrMissingControls.join('、')}` : '',
     v.formAnomaly ? `表单异常:${v.formAnomaly}` : '',
     v.visibleActions?.length ? `可见按钮:${v.visibleActions.join('、')}` : '',
+    v.trace ? `追溯字段:${Object.values(v.trace).join('、')}` : '',
     v.summary ? `现象:${v.summary}` : '',
   ].filter(Boolean);
   return parts.join(' | ');
+}
+
+function visibleTrace(raw:unknown,state:string,errorText:string,pageTitle?:string) {
+  const parsed = parseTraceEvidence(raw);
+  if (!parsed) return;
+  const evidence = {...parsed};
+  if (/未验证|验证率|比例.{0,18}达标|合规率/.test(state) && !/上传成功|上传失败|处理中|最终处理结果/.test(state + errorText)) delete evidence.upload;
+  if (/勾选|开关/.test(state) && !/已绑定|未绑定/.test(state)) delete evidence.binding;
+  // 避免日期、批次、整零数量或相邻两行被误配成应采和已采。
+  if (evidence.collection?.startsWith('应采')) {
+    const amount=/^(?:追溯码[：:]?\s*)?应采(?:集)?(?:数量)?[：:\s]*(\d+(?:\.\d+)?)\s*(盒|支|片|瓶|袋|个)?[，,、\s]+已采(?:集)?(?:数量)?[：:\s]*(\d+(?:\.\d+)?)\s*(盒|支|片|瓶|袋|个)?[。]?$/.exec(state.trim());
+    if (!amount || amount[2]!==amount[4] || (Number(amount[1])===Number(amount[3]))!==(evidence.collection==='应采已采一致')) delete evidence.collection;
+  }
+  if (evidence.upload && /自验证结果|筛选条件|查询条件/.test((pageTitle??'')+state) && !/上传成功|上传失败|处理中|最终处理结果/.test(errorText)) delete evidence.upload;
+  if (evidence.upload && /处理中/.test(state) && /上传成功/.test(state)) delete evidence.upload;
+  if (evidence.collection==='未录入' && !/未录入|未采集/.test(state+errorText)) delete evidence.collection;
+  if (evidence.view==='发货单导入' && /^新增采购入库单?$/.test(pageTitle ?? '')) {
+    delete evidence.view;
+    delete evidence.list;
+  }
+  return Object.keys(evidence).length ? evidence : undefined;
 }
 
 export function parseVision(raw: string, count = 1): VisionAnalysis {
@@ -619,8 +647,11 @@ export function parseVision(raw: string, count = 1): VisionAnalysis {
   const errorText = field('errorText', 180) || popupErrorText || '';
   const stepTransition = stepTransitions.find((t) => t === data.stepTransition);
   const hasErrorPopup = typeof data.hasErrorPopup === 'boolean' ? data.hasErrorPopup : undefined;
+  const state = field('state',100);
+  const trace = visibleTrace(data.trace,state,errorText,pageTitle);
   const bill = parseBill(data.bill);
   return {
+    ...(trace ? {trace} : {}),
     ...(bill ? {bill} : {}),
     issueType,
     page: matchedPage,
@@ -628,7 +659,7 @@ export function parseVision(raw: string, count = 1): VisionAnalysis {
     terminal: terminals.find(t=>t===data.terminal) ?? '未知',
     ...(hasErrorPopup !== undefined ? { hasErrorPopup } : {}),
     // 录屏常先描述选中行，再写处方状态，40 字容易把“已退费”或后面的例外截断。
-    state: field('state',100), focus: field('focus',40),
+    state, focus: field('focus',40),
     difference: count > 1 ? field('difference') : '',
     conflict: data.conflict !== undefined && data.conflict !== false,
     ...(visibleActions.length ? { visibleActions } : {}),

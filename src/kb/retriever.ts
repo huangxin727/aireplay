@@ -11,6 +11,7 @@ import {
   type EmbeddingProvider,
 } from './embeddings.js';
 import type { KnowledgeItem } from './loader.js';
+import { matchesConfirmedTopic } from './confirmedTopics.js';
 import { expandColloquialQuery, normalizeClinicTypos } from './synonyms.js';
 
 export interface KnowledgeHit {
@@ -21,6 +22,15 @@ export interface KnowledgeHit {
 
 /** 兼容契约别名（供云端目录直选路由与编排器复用） */
 export type KbSearchHit = KnowledgeHit;
+
+// 多份资料得分触顶时，精确 FAQ 优先，其次为满足场景条件的已确认卡，其他保持原序。
+function compareHits(query:string) {
+  const priority = ({item}:KnowledgeHit) => {
+    if (item.isFaq && item.question?.trim().toLowerCase()===query) return 2;
+    return matchesConfirmedTopic(item.id,query) ? 1 : 0;
+  };
+  return (a:KnowledgeHit,b:KnowledgeHit) => b.score-a.score || priority(b)-priority(a);
+}
 
 const STOP_CHARS = new Set([
   '的', '了', '吗', '呢', '啊', '吧', '呀', '哦', '嗯', '哈', '是', '在', '有',
@@ -582,7 +592,7 @@ export class KnowledgeBaseRetriever {
       }
     }
 
-    scored.sort((a, b) => b.score - a.score);
+    scored.sort(compareHits(corrected.trim().toLowerCase()));
     return scored.slice(0, topK);
   }
 
@@ -613,11 +623,8 @@ export class KnowledgeBaseRetriever {
     }
 
     const normQuery = corrected.trim().toLowerCase();
-    const isExactFaq = (h: KnowledgeHit): number =>
-      h.item.isFaq && h.item.question?.trim().toLowerCase() === normQuery ? 1 : 0;
-
     return Array.from(merged.values())
-      .sort((a, b) => b.score - a.score || isExactFaq(b) - isExactFaq(a))
+      .sort(compareHits(normQuery))
       .slice(0, topK);
   }
 
@@ -661,12 +668,18 @@ export class KnowledgeBaseRetriever {
 
       // 3. 关键词精准加权（仅针对官方 FAQ 表格的「关键词」列，不含 .similar-questions）
       let keywordBoost = 0;
-      if (doc.item.keywords && doc.item.keywords.length > 0) {
+      if (!doc.item.id.startsWith('code:confirmed:') && doc.item.keywords && doc.item.keywords.length > 0) {
         for (const kw of doc.item.keywords) {
           if (kw && kw.length >= 2 && normalizedQuery.includes(kw.toLowerCase())) {
             keywordBoost = Math.max(keywordBoost, 0.28);
           }
         }
+      }
+
+      // 源码卡里的模块名（例如“收费”）不能单独加分。优先匹配受终端和业务状态约束的场景。
+      if (doc.item.id.startsWith('code:confirmed:')) {
+        const inScope=matchesConfirmedTopic(doc.item.id,normalizedQuery);
+        keywordBoost=inScope ? 0.42 : doc.item.keywords?.slice(1).some(kw=>normalizedQuery.includes(kw.toLowerCase())) ? 0.16 : 0;
       }
 
       // 3b. 清洗后口语相似问仅提供温和低权重辅助分（最高 +0.08，且要求较高词元重叠，杜绝泛句投毒）
@@ -703,9 +716,7 @@ export class KnowledgeBaseRetriever {
       }
     }
 
-    const isExactFaq = (h: KnowledgeHit): number =>
-      h.item.isFaq && h.item.question?.trim().toLowerCase() === normalizedQuery ? 1 : 0;
-    scored.sort((a, b) => b.score - a.score || isExactFaq(b) - isExactFaq(a));
+    scored.sort(compareHits(normalizedQuery));
     return scored;
   }
 }

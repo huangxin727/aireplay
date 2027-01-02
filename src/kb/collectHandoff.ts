@@ -153,7 +153,7 @@ export function loadCollectHandoffFlows(kbDir: string): CollectHandoffFlow[] {
 
 const BUILTIN_FLOW_EXCLUSIONS: Readonly<Record<string, RegExp>> = {
   mashang_onboarding_assist:
-    /驳回|未通过|没通过|不通过|审核失败|入驻失败|冲突|有影响|会影响|其他系统|别的系统|其他软件|别的软件|换系统/,
+    /驳回|注册.{0,8}退回|入驻.{0,6}退回|未通过|没通过|不通过|审核失败|入驻失败|冲突|有影响|会影响|其他系统|别的系统|其他软件|别的软件|换系统/,
 };
 
 /**
@@ -165,6 +165,9 @@ export function matchCollectHandoffFlow(text: string, flows: CollectHandoffFlow[
 
   for (const flow of flows) {
     if (!flow || !Array.isArray(flow.triggerKeywords)) continue;
+    // R01 对接概念咨询不能触发卫健资料收集。
+    if (/追[溯塑朔索]码/.test(normalized) && /卫健/.test(normalized) && /是不是|是.{0,6}吗|区别/.test(normalized)) continue;
+    if (flow.id==='mashang_onboarding_assist' && /^(?:请问|您好|你好)?[，,]?(?:需要)?申请[码马]上放心[。?？]*$/.test(normalized)) continue;
     if (BUILTIN_FLOW_EXCLUSIONS[flow.id]?.test(normalized)) continue;
     const excluded = (flow.excludeKeywords ?? []).some((kw) => {
       const k = kw.trim().toLowerCase();

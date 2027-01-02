@@ -82,6 +82,11 @@ export function interpretScreenshot(text: string, vision: VisionAnalysis, count:
       [text, effectivePage, effectiveError, vision.state, vision.summary, vision.reason].filter(Boolean).join(' '),
     );
   const effectiveVisionConflict = Boolean(vision.conflict) && !deviceLinkContext;
+  // R07 冲突时不认定已发药，也不从空表推断漏采。先确认同笔原单。
+  if (effectiveVisionConflict && count===1 && !differentTask && !differentTerminal && !effectiveError &&
+      vision.stepTransition!=='unrelated' && /销售历史追溯码/.test(vision.pageTitle??'') &&
+      /扫码|采集|补扫/.test(text) && !/退费|退药|医保|支付|投诉/.test(text))
+    return {conflict:true,question:'先别点扫码。历史列表为空不能证明漏采，请核对原单的药品和已采记录。对应这一行是已发药还是待发药？已发药的先保留原单和原盒码，不要直接补扫。',routingText:text};
   if (effectiveVisionConflict || differentTask || differentTerminal) {
     return {conflict:true,question:'看截图和描述好像不太对应同一个操作，麻烦确认一下您现在要处理的是哪个页面、哪个终端上的问题呀？',routingText:text};
   }

@@ -130,7 +130,8 @@ function stockExpiry({ text: t, state, image }: Turn): Advice | undefined {
     return answer('R38', state.lastReply === R38.stuck || t.includes('入库单') ? R38.blocked : R38.stuck);
   }
   if (
-    mentions(t, ['最近有效期', '最近效期', '最近的有效期', '最早有效期']) &&
+    (mentions(t, ['最近有效期', '最近效期', '最近的有效期', '最早有效期']) ||
+      (!image && /库存/.test(t) && !/入库|采购/.test(t) && /有效期|效期/.test(t) && /错误|填错|录错|输错/.test(t) && !/改不了|不能改|失败|报错|不能修改|药师帮|手机|退货/.test(t))) &&
     mentions(t, ['改', '怎么', '哪里', '什么', '哪一批', '哪个批'])
   )
     return answer('R38', R38.change);
@@ -287,6 +288,18 @@ function printer({ text: t, previous = '', state }: Turn): Advice | undefined {
 export function confirmedOperations(turn: Turn): Advice | undefined {
   const { text: t, image: v, state } = turn;
   const screen = [v?.page, v?.pageTitle, v?.state, v?.summary].join(' ');
+  const billingContext = t + ' ' + screen + (v?.terminal ?? state?.terminal ?? '');
+  if (!v?.hasErrorPopup && !v?.errorText && !v?.popupErrorText &&
+      !/手机|平板|app|退款|退费|医保|报错|失败|异常|已(?:经)?(?:扣|支付|付款|付过|收费|结清|收款)|扣了|扣款|扣钱|到账|不确定|不清楚|不明|不知道|处理中|超时|未返回|没反应|权限/.test(billingContext)) {
+    const split = /两种|二种|2种|组合支付|混合支付|分两次/.test(t) && /付款|支付|收款|收费/.test(t);
+    if (split && !/欠费|议价|优惠|打折|改价|退药|还款|预收|挂单|会员卡|余额不足|不一致/.test(billingContext) &&
+        (!state?.billing?.payment || state.billing.payment==='unpaid') && (!v?.bill || ['待收','部分收费','未知'].includes(v.bill.payment)))
+      return answer('R77', v?.bill?.payment==='部分收费' || /部分收费|第一笔已|已经收了|收过一笔/.test(billingContext)
+        ? serviceRules.R77.rest : serviceRules.R77.first+serviceRules.R77.rest);
+    if (!split && /收费方式|付款方式|支付方式|收款方式/.test(t) && /新增|增加|添加|自定义|加个|加一个/.test(t) &&
+        !/对接|收款码|商户|开通|自动到账|手续费/.test(t))
+      return answer('R76',serviceRules.R76.custom);
+  }
   if (state?.workflowId === 'R70' && state.lastReply?.includes(serviceRules.R70.verifyFirst) &&
       !v && !/医保|异常|失败|报错|部分收费|欠费|扣款不一致/.test(t)) {
     if (/^(?:这张|这单|这个|原单|现在|还是)?(?:还)?(?:未|没|没有)(?:收费|收款|付款|结账)|^(?:是|显示)?待收(?:费|款|单)?(?:呢|的|状态)?[。！!]*$/.test(t))
@@ -331,7 +344,8 @@ export function confirmedOperations(turn: Turn): Advice | undefined {
       state?.billing?.medicine!=='issued' && !state?.askedSlots?.includes('paymentResult'))
     return answer('R05',R05.unpaidEdit);
   if (!v && !/手机|平板|移动端|权限|历史|代签|补签|冒签|电子签|签章|证书|删除|失败|报错|密码|已发药|已收费|退款|退费|转诊|更换医生|修改接诊|发票|发货|采购|医保|检验|报告|离职/.test(t) &&
-      (/签字人|签名人|谁签字|谁签名/.test(t) && /开方|处方|医师|调配|审核|发药/.test(t) ||
+      (/处方/.test(t) && /审核.{0,3}调配/.test(t) && /怎么加|怎么设|在哪设/.test(t) ||
+       /签字人|签名人|谁签字|谁签名/.test(t) && /开方|处方|医师|调配|审核|发药/.test(t) ||
        /审核人|调配人|药房审核|审核和调配/.test(t) && /其他患者|换个患者|每个患者|所有患者|每次都|一直生效/.test(t) ||
        state?.workflowId==='R61' && /下一个患者|别的患者|换人|每次都|一直生效|永久/.test(t)))
     return answer('R61',serviceRules.R61.doctor+serviceRules.R61.pharmacy);

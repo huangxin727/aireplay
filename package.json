@@ -17,6 +17,8 @@
     "playbooks:export": "tsx scripts/export-playbooks-review.ts",
     "playbooks:import": "tsx scripts/import-playbooks-review.ts",
     "playbooks:finalize": "tsx scripts/finalize-approved-playbooks.ts",
+    "codekb:probe": "tsx scripts/code-kb/probe-confirmed.ts",
+    "codekb:confirmed": "tsx scripts/code-kb/sync-confirmed.ts",
     "codekb:scan-web": "tsx scripts/code-kb/scan-web.ts",
     "codekb:scan-java": "tsx scripts/code-kb/scan-java.ts",
     "codekb:export": "tsx scripts/code-kb/review-workflow.ts export",

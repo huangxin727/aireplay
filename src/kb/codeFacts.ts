@@ -37,7 +37,7 @@ export interface CodeFactRecord {
   actionRisk?: CodeFactActionRisk;
   /** 何时必须停止自助排查并转人工 */
   handoffCondition?: string;
-  /** 若与现有 R01–R53 对应，标注规则编号以便发版回归对齐 */
+  /** 若与已确认业务规则对应，标注规则编号以便发版回归对齐 */
   alignedRuleId?: string;
   /** 仅用于离线工程溯源与发版 Git Diff 比对，严禁拼入给大模型的正文 */
   sourceTrace?: CodeFactSourceTrace;
