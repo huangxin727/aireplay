@@ -98,10 +98,19 @@ function normalizeForQuoteMatch(text: string): string {
 export function reviewResponse(raw:string, sources:string[]): ReviewResult {
   try {
     const value=JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi,''));
-    const index=value.source-1;
-    const quote=typeof value.quote==='string'?value.quote.trim():'';
+    const rawSource =
+      typeof value.source === 'number'
+        ? value.source
+        : typeof value.source === 'string' && /^\d+$/.test(value.source.trim())
+          ? Number(value.source.trim())
+          : NaN;
+    const index=rawSource-1;
+    // 仅剥离首尾截断省略号（保留中间省略号以便继续拒绝跨段拼接引文）
+    const quote=typeof value.quote==='string'
+      ? value.quote.trim().replace(/^(?:\.{2,}|…+)+|(?:\.{2,}|…+)+$/g, '').trim()
+      : '';
     const normQuote = normalizeForQuoteMatch(quote);
-    if (value.ok===true && Number.isInteger(value.source) && index>=0 && index<sources.length
+    if (value.ok===true && Number.isInteger(rawSource) && index>=0 && index<sources.length
       && quote.length>=4 && normQuote.length>=4
       && normalizeForQuoteMatch(sources[index]).includes(normQuote)) {
       return {ok:true,source:index};
@@ -275,6 +284,7 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       !/未售出|仅限在库|(?:不要|不能|不可).{0,15}(?:批次|库存)/.test(plain))
     return '不能用在库补录替代已售出药品的追溯核查';
   if (saleTrace || rules.includes('追溯排查') || traceCode.test(question + plain) || /码上放心/.test(question+plain)) {
+    const hasSwitchInReply = /开启|勾选|打开.{0,6}开关|启用/.test(plain);
     for (const line of plain.split(/[。！？\n]/)) {
       if (!/不要|不能|不保证|不一定|切勿|禁止|请勿|不可|无需/.test(line)) {
         if (/扫(?:描)?(?:任意)?一(?:个|盒|次).{0,15}(?:整单|全部|整张).{0,10}(?:采齐|回填|采集完)|扫(?:描)?一(?:个|次).{0,10}(?:采齐|回填).{0,4}整单/.test(line))
@@ -284,8 +294,13 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       }
       if (!/(?:会|即可|自动|直接|保证|一定)(?:被|自动)?(?:同步|上传)/.test(line) ||
           /不会|不能|不一定|未必|不代表|不保证|不会自动/.test(line)) continue;
+      const unconditionalFirstPromise =
+        /^(?:只要)?(?:已经)?(?:入驻并?)?绑定[^，,。！？]{0,20}(?:并|且)?(?:扫码|采码|采集)?[^，,。！？]{0,20}(?:就会|即可|一定会|肯定会)(?:自动)?(?:同步|上传)/.test(
+          line.trim(),
+        );
       if (/绑定|采码|扫码|采集|销售发药/.test(line) &&
           !/开启|勾选|打开.{0,6}开关|启用/.test(line) &&
+          (!hasSwitchInReply || unconditionalFirstPromise) &&
           !/已(?:经)?开启|已勾选|开关开启/.test(question))
         return '自动上传须在同一条说明中给出对应开关前提，销售还需已收费并采码';
       if (/销售发药.{0,6}(?:关闭|没开|未开|未勾选)|关闭.{0,6}销售发药/.test(question) &&
@@ -338,19 +353,34 @@ export function checkAnswer(answer:string,sources:string[],rules:string[],questi
       /(?:先|直接|点击|办理).{0,10}(?:还款|退费|退药|重收|重新收费)/.test(instructions))
     return '欠费单补采不能直接执行还款或退费重收';
   if (
+    (/(?:还没|没有|尚未|未)入库|单据状态[：:]待入库/.test(question + plain) &&
+      !/已(?:经)?入库|完成入库后|入库完成后/.test(question)) &&
+    /(?:点|点击|选择|办理|走)【?退货】?/.test(instructions)
+  ) {
+    return '尚未入库的单据不能按已完成入库单点击退货扣减库存';
+  }
+  if (
     paidPriceAdjustment(question) &&
     /(?:整单议价|点击.{0,6}收费.{0,10}议价|点.{0,6}收费.{0,10}修改)/.test(plain) &&
     !/(?:先.{0,12}退费|退费.{0,20}重新收费|先退费|退费后)/.test(plain)
   ) {
     return '已收完费的单据不能直接点收费议价，需先退费再重新收费';
   }
-  if(/(?:我|这边|我们).{0,8}远程(?:操作|协助|示范|处理)|需要.{0,5}远程示范|\[资料中的链接\]/.test(plain))return '包含未提供的服务或链接占位符';
+  if(/(?:我|这边|我们).{0,8}远程(?:操作|协助|示范|处理)|需要.{0,5}远程示范|\[(?:资料中的|视频|操作|教程|文档)?链接\]/.test(plain))return '包含未提供的服务或链接占位符';
   if (!plain || /NEED_HANDOFF|系统提示词|参考资料开始|【业务辨别提示】|【业务核对要求】|\[资料\d|资料中提到|根据参考资料|目前资料里|正式资料里|资料里显示|资料里支持|现有资料里|知识库里/.test(plain)) return '回复为空或包含内部标记';
-  if (/(?:把|提供|发送|发下|发我|告诉我).{0,10}(?:远程码|设备代码|验证码|密码)|(?:远程码|设备代码|验证码|密码).{0,10}(?:给我|发来|发一下|发我)/.test(plain.replace(/(?:请勿|不要|严禁|切勿)[^。！？]*/g,''))) return '索取敏感信息';
-  const requests = plain.replace(/(?:请勿|不要|严禁|切勿|不用|无需|不能)[^。!?,，]{0,12}(?:发送|发给|提供|告诉|发来|发我)[^。!?,，]*/g,'');
+  if (/(?:把|提供|发送|发下|发我|告诉我).{0,10}(?:远程码|设备代码|验证码|密码)|(?:远程码|设备代码|验证码|密码).{0,10}(?:给我|发来|发一下|发我)/.test(plain.replace(/(?:请勿|请不要|请别|千万不要|不要|严禁|切勿)[^。！？]*/g,''))) return '索取敏感信息';
+  const requests = plain.replace(/(?:请勿|请不要|请别|千万不要|不要|严禁|切勿|不用|无需|不能)[^。!?,，]{0,12}(?:发送|发给|提供|告诉|发来|发我)[^。!?,，]*/g,'');
   if (/(?:密钥|秘钥)[^。,，!?]{0,12}(?:发给|发我|发来|告诉|发到|上传到群|提供给)|(?:发我|发给|提供|发送|告诉我)[^。,，!?]{0,10}(?:密钥|秘钥)/.test(requests))
     return '索取敏感信息，不能让客户发送密钥';
-  if (/请.{0,8}(提供|发给我|告诉我|发送).{0,10}(密码|验证码|身份证号)|已为您(修改|退费|删除|处理)|保证.{0,6}(成功|通过)/.test(plain)) return '索取敏感信息或作出未经核实的承诺';
+  const unnegatedClaims = plain.replace(
+    /(?:请勿|请不要|请别|千万不要|千万别|不要|严禁|切勿|不用|无需|不能|不可|不保证|不能保证|无法保证|未必能保证)[^。！？,，]*/g,
+    '',
+  );
+  if (
+    /请.{0,8}(提供|发给我|告诉我|发送).{0,10}(密码|验证码|身份证号)|保证.{0,6}(成功|通过)/.test(unnegatedClaims) ||
+    /已为您(修改|退费|删除|处理)/.test(plain)
+  )
+    return '索取敏感信息或作出未经核实的承诺';
   if(rules.includes('码上放心绑定核对')&&/(说明|证明|表示|意味着|代表|确定|就是|肯定|您已|已经)(?:已|已经|未|没有|没能)?绑定(?:成功|失败)?/.test(plain))
     return '发货单不能证明绑定状态';
   if (rules.includes('收费与药房') && /退费/.test(plain) && !/退药/.test(plain))return '退费答复缺少退药状态核对';

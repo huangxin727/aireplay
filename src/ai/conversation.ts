@@ -1,4 +1,5 @@
 import { labMeaning } from './turnBoundary.js';
+import { billingSummary } from '../domain/billingProgress.js';
 import {traceTaskChanged,traceSummary} from '../domain/traceProgress.js';
 import {confirmsThenSwitches} from './resolutionFeedback.js';
 import {leavesPrompt,revisedOperation} from './targetedQuestions.js';
@@ -124,8 +125,8 @@ export function customerFacts(text: string): Partial<SessionDiagnosisState> {
 
     if (/如果|假如|是不是|能不能|可能|吗|[?？]|并非|不是|别人的/.test(trimmed)) continue;
     const status = !/未显示|没显示|不显示|没有显示/.test(trimmed) &&
-      trimmed.match(/(?:单据|入库单|状态|显示)(?:上|显示|为|的是|是|：|\s)*(已完成|已审核|未审核|已入库)/)?.[1];
-    if (status === '已完成' || status === '已审核' || status === '未审核' || status === '已入库') facts.orderStatus = status;
+      trimmed.match(/(?:单据|入库单|状态|显示)(?:上|显示|为|的是|是|：|\s)*(已完成|已审核|未审核|已入库|待入库)/)?.[1];
+    if (status === '已完成' || status === '已审核' || status === '未审核' || status === '已入库' || status === '待入库') facts.orderStatus = status;
     const role = trimmed.match(/(?:我(?:这边|现在)?(?:用的?)?是|当前是|用的是|登录的是|^(?:是)?)(店员|管理员|医生)(?:账号|帐号|账户|号)?(?=$|[，,。！!、\s]|登录|操作|权限|的)/)?.[1];
     if (role === '店员' || role === '管理员' || role === '医生') facts.account = role;
     if (openedNow) facts.orderOpened = true;
@@ -153,6 +154,7 @@ export function customerFacts(text: string): Partial<SessionDiagnosisState> {
 export function taskSummary(state?: SessionDiagnosisState) {
   if (!state) return '';
   return [
+    billingSummary(state.billing),
     traceSummary(state.trace),
     state.goal && '目标关键词：'+state.goal,
     state.terminal && '终端：'+state.terminal,

@@ -430,6 +430,7 @@ export const VERIFIED_CLINIC_UI_TERMS: ReadonlySet<string> = (() => {
     '操作指引', '验证码登录', '密码登录', '预警周期', '多个处方打印一张',
     '在库', '已出库', '去绑定', '省内异地刷卡退费', '执行详情', '医保（统筹）', '医保（个账）',
     '药品', '物资', '商品', '加工', '代加工',
+    '码上放心设置', 'POCT设置', 'POCT设备绑定', '销售发药', '出库设置', 'Excel导入', '药师帮订单导入',
     ...MOBILE_RN_QUICK_ENTRIES,
   ]);
   for (const node of ALL_EXTRACTED_MENU_NODES) {

@@ -167,6 +167,13 @@ export function orderReplyFacts(text: string, prior?: string) {
   if (prior?.includes('右侧有没有【修改】按钮') && /^(没有|没有这个按钮|没找到|看不到|没看到|找不到)$/.test(short)) {
     facts.editButton = '未显示';
   }
+  if (prior && /(?:已经|已|是否已?)入库了?(?:吗|么|没有)|有入库吗/.test(prior) && !/退药|退费|收费/.test(prior)) {
+    if (/^(?:没有|还没|还没有|未入库|没入库|没有入库|还没入库)$/.test(short)) {
+      facts.orderStatus = '待入库';
+    } else if (/^(?:是的?|对的?|入库了|已入库|已经入库了?)$/.test(short) && !/没|未/.test(prior)) {
+      facts.orderStatus = '已入库';
+    }
+  }
   return facts;
 }
 
@@ -203,9 +210,32 @@ export function isAnswerContinuation(current: string, previousUser: string): boo
   const moduleKeywords = ['药师帮', '码上放心', '医保', '挂号', '排班', '打印', '盘点', '报损', '次卡', '发票', '密码', '微诊所'];
   for (const kw of moduleKeywords) {
     if (kw === '打印' && /只有查看和打印/.test(clean)) continue;
+    if (kw === '码上放心' && /追[溯朔索塑遡数]码|溯源码|采码|自验证率|发货单/.test(previousUser)) continue;
     if (clean.includes(kw) && !previousUser.includes(kw)) return false;
   }
   return true;
+}
+
+const COUPLED_MODULE_GROUPS: readonly ReadonlySet<string>[] = [
+  new Set(['库存管理', '医保与追溯码']),
+  new Set(['问诊', '收费与药房', '医保与追溯码']),
+];
+
+function areCompatibleModules(prevMod?: string, nextMod?: string): boolean {
+  if (!prevMod || !nextMod || prevMod === nextMod) return true;
+  return COUPLED_MODULE_GROUPS.some((g) => g.has(prevMod) && g.has(nextMod));
+}
+
+const WORKFLOW_FAMILIES: readonly RegExp[] = [
+  /^(?:R(?:02|07|08|11|12|13|14|19|20|22|24|26|27|28|29|30|32|33|34|37|38|41|45|48|49|50|54|56|57|58|59|60|62|64|66|67|68|69|71|72|73|75|78|79|81|82|83|84|86|87|88|89|90|91|92|93|94|95|96|97|98|99|100|101|102)|入库追溯码|已售追溯补采|药房发药采码|追溯排查|采购入库纠错|新到货入库|临时盘点|可售库存占用|码上放心绑定核对|零售扫码|手机出库追溯码)$/,
+  /^(?:R(?:03|04|05|06|07|09|10|21|23|31|36|37|39|40|42|49|51|52|55|57|61|63|65|70|74|76|77|80|85|87|95|97)|收费与药房|部分退费|药房发药采码|已售追溯补采|零售扫码)$/,
+  /^(?:R(?:15|16|18|35|43|46|51|85)|打印.*)$/,
+];
+
+function areCompatibleWorkflows(prevWf?: string, nextWf?: string): boolean {
+  if (!prevWf || !nextWf || prevWf === nextWf) return true;
+  if (prevWf === 'R01' || nextWf === 'R01') return true;
+  return WORKFLOW_FAMILIES.some((re) => re.test(prevWf) && re.test(nextWf));
 }
 
 export interface PreGatesInput {
@@ -844,7 +874,20 @@ export function prepareTurnContext(params: {
         (reminder ||
           Object.keys(facts).length > 0 ||
           isAnswerContinuation(params.userText, [previous?.content, prevDiagnosis?.goal].join(' ')))));
-  const activeDiagnosis = mergeDiagnosis(prevDiagnosis, { ...extractDiagnosisPatch(diagText), ...facts });
+  const liveTrace =
+    !topicReset && !pendingList.length && !images?.length && !expectedImages
+      ? traceFacts(prevDiagnosis?.trace, diagText, prevDiagnosis?.workflowId)
+      : prevDiagnosis?.trace;
+  const liveBilling =
+    !topicReset && !pendingList.length && !images?.length && !expectedImages
+      ? billingFacts(prevDiagnosis?.billing, diagText)?.state
+      : prevDiagnosis?.billing;
+  const activeDiagnosis = mergeDiagnosis(prevDiagnosis, {
+    ...extractDiagnosisPatch(diagText),
+    ...facts,
+    trace: liveTrace,
+    billing: liveBilling,
+  });
   const frustrationHistory: ChatMessage[] = clearHistoryForTopicReset
     ? []
     : messages.filter((m, i) => {
@@ -859,7 +902,9 @@ export function prepareTurnContext(params: {
         prevVisual.errorText ||
         prevVisual.popupErrorText ||
         prevVisual.disabledOrMissingControls?.length ||
-        prevVisual.formAnomaly),
+        prevVisual.formAnomaly ||
+        prevVisual.trace ||
+        prevVisual.bill),
   );
   return {
     messages,
@@ -955,7 +1000,7 @@ export function commitExchangeToStore(params: {
     ...extractDiagnosisPatch(current, reliableImage),
     ...orderReplyFacts(
       current,
-      !speakerSwitched && !hadImage && !vision && !revision && before?.workflowId === '采购入库纠错' && !startsNewTask(messages, userText, now)
+      !speakerSwitched && !hadImage && !vision && !revision && messages.at(-1)?.role === 'assistant' && !startsNewTask(messages, userText, now)
         ? messages.at(-1)?.content
         : undefined,
     ),
@@ -990,7 +1035,15 @@ export function commitExchangeToStore(params: {
   const prior = store.getDiagnosisState?.(sessionId);
   const progress = sentProgress(assistantText);
   const workflowId = meta?.workflowIds?.length === 1 ? meta.workflowIds[0] : undefined;
-  const changed = (prior?.module && patch.module && prior.module !== patch.module) || (workflowId && prior?.workflowId && workflowId !== prior.workflowId);
+  const preservedEnv =
+    !speakerSwitched && prior
+      ? {
+          ...(prior.terminal && !patch.terminal ? { terminal: prior.terminal } : {}),
+          ...(prior.account && !patch.account ? { account: prior.account } : {}),
+        }
+      : {};
+  const changed =
+    !areCompatibleModules(prior?.module, patch.module) || !areCompatibleWorkflows(prior?.workflowId, workflowId);
   if (changed) store.clearDiagnosisState?.(sessionId);
   const base = changed ? undefined : prior;
   const nextPending = meta?.pendingTopics !== undefined ? (meta.pendingTopics.length ? meta.pendingTopics.slice(0, 3) : undefined) : undefined;
@@ -1007,7 +1060,9 @@ export function commitExchangeToStore(params: {
       vision.disabledOrMissingControls?.length ||
       vision.formAnomaly ||
       vision.state ||
-      vision.visibleActions?.length)
+      vision.visibleActions?.length ||
+      vision.trace ||
+      vision.bill)
   ) {
     const entry: VisualEvidence = {
       turn: (base?.turn ?? 0) + 1,
@@ -1022,6 +1077,8 @@ export function commitExchangeToStore(params: {
       disabledOrMissingControls: vision.disabledOrMissingControls?.length ? vision.disabledOrMissingControls : undefined,
       formAnomaly: vision.formAnomaly || undefined,
       visibleActions: vision.visibleActions?.length ? vision.visibleActions : undefined,
+      ...(vision.trace ? { trace: vision.trace } : {}),
+      ...(vision.bill ? { bill: vision.bill } : {}),
       stepTransition: vision.stepTransition,
       issueType: vision.issueType,
       at: now,
@@ -1035,14 +1092,19 @@ export function commitExchangeToStore(params: {
   const collectedFields = collectFlow
     ? collectProgress(collectFlow, userText, hadImage, !speakerSwitched && before?.collectHandoffId === resolvedCollectHandoffId ? before?.collectedFields : []).fields
     : undefined;
-  const trace = nextPending || collectFlow || vision?.conflict || vision?.stepTransition === 'unrelated' ? undefined : traceFacts(prior?.trace, current, workflowId);
+  const trace = nextPending || collectFlow || vision?.conflict || vision?.stepTransition === 'unrelated' ? undefined : traceFacts(base?.trace, current, workflowId);
+  const nonBillingOnlyWorkflow = Boolean(
+    workflowId && /^(?:采购入库纠错|新到货入库|临时盘点|入库追溯码|GSP验收)$/.test(workflowId),
+  );
   const billing =
-    !nextPending && !collectFlow && !vision?.conflict && vision?.stepTransition !== 'unrelated' && (workflowId === billingFlow || askedSlot === 'refundItem' || askedSlot === 'executionTarget')
-      ? billingFacts(prior?.billing, current, billingScreen(vision))?.state
+    !nextPending && !collectFlow && !nonBillingOnlyWorkflow && !vision?.conflict && vision?.stepTransition !== 'unrelated'
+      ? billingFacts(base?.billing, current, billingScreen(reliableImage))?.state
       : undefined;
+  const effectiveWorkflowId = workflowId ?? (base?.workflowId && !shouldResetTask ? base.workflowId : undefined);
   const committed = store.mergeDiagnosisState?.(
     sessionId,
     {
+      ...preservedEnv,
       billing,
       trace,
       collectedFields,
@@ -1057,7 +1119,7 @@ export function commitExchangeToStore(params: {
       goal: base?.goal ?? goalTerms(current),
       pendingTopics: nextPending,
       ...(nextTrail ? { visualTrail: nextTrail } : {}),
-      ...(workflowId ? { workflowId } : {}),
+      ...(effectiveWorkflowId ? { workflowId: effectiveWorkflowId } : {}),
       ...(current.trim() ? { lastQuestion: collectFlow ? collectFlow.title : current.trim().slice(0, 120) } : {}),
       lastReply: assistantText.trim().slice(0, 240),
     },

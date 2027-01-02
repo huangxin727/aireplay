@@ -9,7 +9,7 @@ const fields = {
   collection: ['应采已采一致','应采已采不一致','未录入'],
   editable: ['可编辑','不可编辑'],
 } as const;
-export type TraceEvidence = { [K in keyof typeof fields]?: typeof fields[K][number] };
+export type TraceEvidence = { -readonly [K in keyof typeof fields]?: typeof fields[K][number] };
 const keys=Object.keys(fields) as (keyof TraceEvidence)[];
 export const traceSchema=keys.map(k=>k+' '+fields[k].join('/')).join('，');
 export function parseTraceEvidence(raw:unknown):TraceEvidence|undefined {
@@ -19,9 +19,17 @@ export function parseTraceEvidence(raw:unknown):TraceEvidence|undefined {
   if (!valid.length) return;
   return Object.fromEntries(valid.map(k=>[k,data[k]]));
 }
+function compatiblePendingUpload(x?: TraceEvidence['upload'], y?: TraceEvidence['upload']) {
+  return (x === '处理中' || x === '未获最终结果') && (y === '处理中' || y === '未获最终结果');
+}
 export function mergeTraceEvidence(a?:TraceEvidence,b?:TraceEvidence) {
   if (!a || !b) return {trace:b??a,conflict:false};
-  // 两次读图不能把不同页面或不同业务的回执套到当前单。
-  const conflict=keys.some(k=>a[k] && b[k] && a[k]!==b[k]);
-  return {trace:conflict?undefined:{...a,...b},conflict};
+  // 两次读图不能把不同页面或不同业务的回执套到当前单；“处理中”与“未获最终结果”同属 R79 待定回执，不判冲突。
+  const conflict=keys.some(k=>a[k] && b[k] && a[k]!==b[k] && !(k==='upload' && compatiblePendingUpload(a.upload,b.upload)));
+  if (conflict) return {trace:undefined,conflict:true};
+  const merged: TraceEvidence = {...a,...b};
+  if (compatiblePendingUpload(a.upload,b.upload)) {
+    merged.upload = a.upload === '未获最终结果' || b.upload === '未获最终结果' ? '未获最终结果' : '处理中';
+  }
+  return {trace:merged,conflict:false};
 }

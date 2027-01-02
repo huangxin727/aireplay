@@ -156,6 +156,22 @@ test('answerCheck.ts：剥离菜单/按钮尾部泛词避免误杀，并归一�
     true,
     '中英文逗号差异不应导致 quote 核验假拒',
   );
+  assert.equal(
+    reviewResponse(
+      JSON.stringify({ ok: true, source: '1', quote: '…进入库存下的采购入库，打开对应单据点击修改…' }),
+      sources,
+    ).ok,
+    true,
+    '字符串序号与首尾截断省略号不应导致内联引证假阴性抖动',
+  );
+  assert.equal(
+    reviewResponse(
+      JSON.stringify({ ok: true, source: 1, quote: '进入库存下的采购入库…直接删除重录' }),
+      sources,
+    ).ok,
+    false,
+    '中间带省略号的跨段拼接引文仍必须严格拒绝',
+  );
 
   // 否定风险提醒（不可撤销 / 没法撤销 / 没办法撤销 / 不能删除）应放行，正向无依据建议（点击撤销按钮）仍严格拦截
   const lossSources = ['进入库存管理选择报损出库，填好报损数量提交后仅扣减本次报损数量，不影响剩余库存正常销售。'];
@@ -239,7 +255,7 @@ test('AiReplyGenerator 云端参数升级 + generateNaturalClarification 与 pol
     { content: '两个问题分别去打印设置和采购入库操作就行啦。' },
   ];
 
-  // 1. 验证主生成 temperature=0.25、max_tokens=550，且续问自动剥离“老师您好”和 Markdown **
+  // 1. 验证主生成默认 temperature=0（确定性输出防抖动）、max_tokens=550，且续问自动剥离“老师您好”和 Markdown **
   const verified = await gen.generateVerifiedReply({
     sessionId: 's1',
     uid: 'u1',
@@ -251,7 +267,7 @@ test('AiReplyGenerator 云端参数升级 + generateNaturalClarification 与 pol
   assert.equal(verified.verifiedSource, 0);
   assert.doesNotMatch(verified.replyText, /^老师您好|\*\*/);
   assert.equal(capturedPayloads[0].model, 'qwen3.8-max');
-  assert.equal(capturedPayloads[0].temperature, 0.25);
+  assert.equal(capturedPayloads[0].temperature, 0);
   assert.equal(capturedPayloads[0].max_tokens, 550);
 
   // 2. generateNaturalClarification 走 routerModelName (qwen3.8-flash) 并去重续问称呼

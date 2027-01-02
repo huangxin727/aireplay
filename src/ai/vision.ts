@@ -444,7 +444,7 @@ export class OpenAiVisionAnalyzer implements VisionAnalyzer {
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userContent },
         ],
-        temperature: 0.1,
+        temperature: 0,
         ...(maxTokens ? { max_tokens: maxTokens } : {}),
         ...extraBodyForVision(this.config.baseUrl, this.config.model),
       },
@@ -588,9 +588,20 @@ export function formatImageSummary(v: VisionAnalysis): string {
 
 function visibleTrace(raw:unknown,state:string,errorText:string,pageTitle?:string) {
   const parsed = parseTraceEvidence(raw);
-  if (!parsed) return;
-  const evidence = {...parsed};
-  if (/未验证|验证率|比例.{0,18}达标|合规率/.test(state) && !/上传成功|上传失败|处理中|最终处理结果/.test(state + errorText)) delete evidence.upload;
+  const evidence: TraceEvidence = parsed ? {...parsed} : {};
+  const cleanTitle = (pageTitle ?? '').trim();
+  if (!evidence.view && /^码上放心(?:对接)?设置$/.test(cleanTitle)) {
+    evidence.view = '绑定设置';
+  }
+  if (!evidence.receipt && /发货单已完成导入[，,\s]*暂未提交入库/.test(state)) {
+    evidence.receipt = '待入库';
+  }
+  if (
+    /(?:入库|出库)?(?:比例|自?验证率|扫码率|采集率)|未验证|合规率|提醒函?/.test(cleanTitle + ' ' + state) &&
+    !/上传成功|上传失败|处理中|最终处理结果/.test(state + errorText)
+  ) {
+    delete evidence.upload;
+  }
   if (/勾选|开关/.test(state) && !/已绑定|未绑定/.test(state)) delete evidence.binding;
   // 避免日期、批次、整零数量或相邻两行被误配成应采和已采。
   if (evidence.collection?.startsWith('应采')) {
@@ -648,15 +659,23 @@ export function parseVision(raw: string, count = 1): VisionAnalysis {
   const stepTransition = stepTransitions.find((t) => t === data.stepTransition);
   const hasErrorPopup = typeof data.hasErrorPopup === 'boolean' ? data.hasErrorPopup : undefined;
   const state = field('state',100);
+  const summary = field('summary',180);
   const trace = visibleTrace(data.trace,state,errorText,pageTitle);
   const bill = parseBill(data.bill);
+  const rawTerminal = terminals.find(t=>t===data.terminal) ?? '未知';
+  const terminal =
+    rawTerminal === '手机' &&
+    /进入【库存】[-→]【采购入库】打开单据后补充|前往网页端.{0,8}任务中心.{0,12}客户端/.test(errorText) &&
+    !/手机|移动端|app|小程序/i.test((pageTitle ?? '') + ' ' + summary)
+      ? '未知'
+      : rawTerminal;
   return {
     ...(trace ? {trace} : {}),
     ...(bill ? {bill} : {}),
     issueType,
     page: matchedPage,
     ...(pageTitle ? { pageTitle } : {}),
-    terminal: terminals.find(t=>t===data.terminal) ?? '未知',
+    terminal,
     ...(hasErrorPopup !== undefined ? { hasErrorPopup } : {}),
     // 录屏常先描述选中行，再写处方状态，40 字容易把“已退费”或后面的例外截断。
     state, focus: field('focus',40),
@@ -669,7 +688,7 @@ export function parseVision(raw: string, count = 1): VisionAnalysis {
     ...(stepTransition ? { stepTransition } : {}),
     module: field('module',30) || '未知',
     errorText,
-    summary: field('summary',180),
+    summary,
     reason: field('reason'),
   };
 }

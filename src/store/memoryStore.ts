@@ -1,4 +1,6 @@
+import { parseBill, type BillEvidence } from '../domain/billEvidence.js';
 import { cleanBillingProgress, type BillingProgress } from '../domain/billingProgress.js';
+import { parseTraceEvidence, type TraceEvidence } from '../domain/traceEvidence.js';
 import { cleanTraceProgress, type TraceProgress } from '../domain/traceProgress.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -48,6 +50,10 @@ export interface VisualEvidence {
   /** 表单异常/标红必填项/字段校验异常描述 */
   formAnomaly?: string;
   visibleActions?: string[];
+  /** 受控枚举追溯状态快照（不含完整码、企业名或单号） */
+  trace?: TraceEvidence;
+  /** 受控枚举收费单状态快照（不含姓名、金额或单号） */
+  bill?: BillEvidence;
   stepTransition?: 'same_page' | 'next_step' | 'switched_page' | 'unrelated';
   issueType?: 'user_operation' | 'system_bug' | 'need_more_info' | 'unknown';
   at: number;
@@ -269,6 +275,8 @@ function sanitizeVisualTrail(
     const visibleActions = Array.isArray(item.visibleActions)
       ? item.visibleActions.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 8)
       : undefined;
+    const trace = parseTraceEvidence(item.trace);
+    const bill = parseBill(item.bill);
     const entry: VisualEvidence = {
       turn: item.turn,
       at: item.at,
@@ -285,6 +293,8 @@ function sanitizeVisualTrail(
       ...(disabledOrMissingControls?.length ? { disabledOrMissingControls } : {}),
       ...(formAnomaly ? { formAnomaly } : {}),
       ...(visibleActions?.length ? { visibleActions } : {}),
+      ...(trace ? { trace } : {}),
+      ...(bill ? { bill } : {}),
       ...(item.stepTransition ? { stepTransition: item.stepTransition } : {}),
       ...(item.issueType ? { issueType: item.issueType } : {}),
     };
@@ -304,7 +314,7 @@ export interface SessionDiagnosisState {
   goal?: string;
   account?: '店员' | '管理员' | '医生';
   orderOpened?: boolean;
-  orderStatus?: '已完成' | '已审核' | '未审核' | '已入库';
+  orderStatus?: '已完成' | '已审核' | '未审核' | '已入库' | '待入库';
   docType?: DiagnosisDocType;
   actionGoal?: DiagnosisActionGoal;
   billStatus?: DiagnosisBillStatus;
@@ -440,7 +450,7 @@ export function cleanBrief(b:TaskBrief):TaskBrief {
       terminal:pick(f.terminal,['电脑','手机','网页']),
       account:pick(f.account,['管理员','店员','医生']),
       orderOpened:f.orderOpened===true || undefined,
-      orderStatus:pick(f.orderStatus,['已完成','已审核','未审核','已入库']),
+      orderStatus:pick(f.orderStatus,['已完成','已审核','未审核','已入库','待入库']),
       editButton:pick(f.editButton,['未显示','灰色','可见']),
       preview:pick(f.preview,['可见','未显示']),
       docType:pick(f.docType,SAFE_DOC_TYPES), actionGoal:pick(f.actionGoal,SAFE_ACTION_GOALS),

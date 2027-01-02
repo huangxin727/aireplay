@@ -17,6 +17,7 @@ import {
   workflowHit,
   type Workflow,
 } from '../domain/workflows.js';
+import { billingFacts } from '../domain/billingProgress.js';
 import { refundImpact, traceFacts } from '../domain/traceProgress.js';
 import { reviewKey } from '../kb/corrections.js';
 import { exactQuestion, rankCandidates } from '../kb/rerank.js';
@@ -54,6 +55,7 @@ import {
   billingFlow,
   billingOperation,
   billingRecovery,
+  billingScreen,
   billingStep,
 } from './billingSupport.js';
 import { analyzeClinicTurn, checkOperationContext, extractDiagnosisPatch } from './clinicIntent.js';
@@ -1712,7 +1714,19 @@ export async function runDomainFastPaths(
     ...extractDiagnosisPatch(ctx.diagText, vision),
     ...facts,
   };
-  const activeDiagnosis = mergeDiagnosis(prevDiagnosis, diagPatch);
+  const liveTrace =
+    !topicReset && !pendingList.length && !vision?.conflict && vision?.stepTransition !== 'unrelated'
+      ? traceFacts(prevDiagnosis?.trace, ctx.diagText, prevDiagnosis?.workflowId)
+      : prevDiagnosis?.trace;
+  const liveBilling =
+    !topicReset && !pendingList.length && !vision?.conflict && vision?.stepTransition !== 'unrelated'
+      ? billingFacts(prevDiagnosis?.billing, ctx.diagText, billingScreen(vision))?.state
+      : prevDiagnosis?.billing;
+  const activeDiagnosis = mergeDiagnosis(prevDiagnosis, {
+    ...diagPatch,
+    trace: liveTrace,
+    billing: liveBilling,
+  });
   ctx.setActiveDiagnosis(activeDiagnosis);
   if (!deferState && Object.keys(diagPatch).length) store.mergeDiagnosisState?.(sessionId, diagPatch);
 
@@ -2386,11 +2400,18 @@ export async function buildRagContextAndDraft(
       ].join('\n'),
     );
   }
-  if (ctx.prevDiagnosis?.trace && !vision?.conflict && vision?.stepTransition !== 'unrelated') {
-    contextParts.push(
-      taskSummary({ ...ctx.prevDiagnosis, trace: traceFacts(ctx.prevDiagnosis.trace, ctx.inputUserText) }) +
-        '。已确认的步骤不要重复指导，未确认的不能当作已执行。客户自述和截图不是后台核实记录。',
-    );
+  if (!ctx.topicReset && !ctx.speakerSwitched && !vision?.conflict && vision?.stepTransition !== 'unrelated') {
+    const confirmedState = [
+      taskSummary(activeDiagnosis),
+      ctx.history.length > 0 ? briefProgress(ctx.getCurrentProgress()) : '',
+    ]
+      .filter(Boolean)
+      .join('，');
+    if (confirmedState && (ctx.history.length > 0 || activeDiagnosis.trace || activeDiagnosis.billing)) {
+      contextParts.push(
+        `【当前会话已确认业务状态（仅限已核实事实）】${confirmedState}。请严格沿用已确认终端与单据阶段，已确认的步骤或条件不要重复追问，未确认的步骤绝不能当作客户已执行；客户自述和截图不是后台核实记录。`,
+      );
+    }
   }
   if (fieldGuide) contextParts.push('【已核实的电脑端控件】' + fieldGuide.observed);
   const guidance = businessContext(businessIds);
@@ -3268,8 +3289,13 @@ export async function generateAndVerifyReply(
   const priorAnswer = canContinue && !draft && ctx.lastStaff?.role === 'assistant' &&
     !['再说一遍','重发','再发','重新说','重复一下','怎么操作','详细说','没看懂'].some(term => ctx.inputUserText.includes(term))
     ? ctx.lastStaff.content : '';
+  const activeDiag = ctx.getActiveDiagnosis();
+  const effectiveQuestionForCheck =
+    canContinue && activeDiag.orderStatus === '待入库' && !/入库/.test(ctx.inputUserText)
+      ? `${ctx.inputUserText}（当前单据状态：尚未入库）`
+      : ctx.inputUserText;
   const checkDraft = (text:string) => verifyCurrentPageClaim(text,pageEvidence) ??
-    checkAnswer(text,sources,reviewIds,ctx.inputUserText) ??
+    checkAnswer(text,sources,reviewIds,effectiveQuestionForCheck) ??
     customerGoalConflict(ctx.inputUserText,customerTurns,text) ??
     (priorAnswer && repeatsInstructions(priorAnswer, text)
       ? '原样重复了上轮大部分操作。只回应新信息，给一个尚未说明的下一步，缺少条件时只问一个关键问题。'
@@ -3278,13 +3304,24 @@ export async function generateAndVerifyReply(
   const corrected = !!problem;
   if (problem && config.ai.mode === 'llm' && hits.length > 0 && !/回复为空|内部标记|敏感信息/.test(problem)) {
     try {
+      const specificFixHint = problem.includes('开关前提')
+        ? '必须在说明自动上传/同步的句子中明确写出“需开启对应自动上传开关（销售单还需已收费且已采码）”，不得直接断言绑定或扫码就会自动上传。'
+        : problem.includes('操作缺少正式资料依据')
+          ? '请直接删去参考资料正文中未出现的写操作词（如盘点、退货、删除、报损等），只保留资料正文明确支持的核对或操作步骤。'
+          : problem.includes('菜单或按钮缺少资料依据')
+            ? '请去掉参考资料正文中未出现的【】或「」括号名称，仅对资料正文明确出现的真实菜单或按钮使用括号。'
+            : problem.includes('链接占位符')
+              ? '严禁输出 [链接] 等虚构占位符或承诺远程协助，只输出参考资料正文已有的真实文本。'
+              : problem.includes('尚未入库的单据')
+                ? '客户前文已确认该单尚未入库，严禁指导点击采购入库单的【退货】（退货会扣减已有库存）；如资料未覆盖待入库明细剔除步骤，请直接输出 ' + HANDOFF_MARKER + '。'
+                : '';
       const retryContext = [
         knowledgeContext,
-        `【纠偏要求】你上一版回复未通过质检，原因：${problem}。请严格依据上述参考资料重新生成简洁准确的回复，禁止编造资料外操作或违反业务边界；如资料确实无法支持，请只输出 ${HANDOFF_MARKER}。`,
+        `【纠偏要求】你上一版回复未通过质检，原因：${problem}。${specificFixHint}请严格依据上述参考资料重新生成简洁准确的回复，禁止编造资料外操作或违反业务边界；如资料确实无法支持，请只输出 ${HANDOFF_MARKER}。`,
       ]
         .filter(Boolean)
         .join('\n\n');
-      const retried = await replyGenerator.generateReply({
+      const retryInput = {
         sessionId,
         uid,
         userText: effectiveUserText,
@@ -3292,8 +3329,23 @@ export async function generateAndVerifyReply(
         currentSpeaker,
         knowledgeContext: retryContext,
         imageDataUrls: passImages,
-      });
-      if (retried.includes(HANDOFF_MARKER)) {
+      };
+      let retriedText: string;
+      let retriedVerifiedSource: number | undefined;
+      if (config.ai.inlineVerify && replyGenerator.generateVerifiedReply) {
+        const verifiedRetry = await replyGenerator.generateVerifiedReply({
+          ...retryInput,
+          sources,
+          constraints: constraints.map((r) => r.boundary),
+        });
+        retriedText = verifiedRetry.replyText;
+        if (verifiedRetry.verifiedSource !== undefined && hits[verifiedRetry.verifiedSource]) {
+          retriedVerifiedSource = verifiedRetry.verifiedSource;
+        }
+      } else {
+        retriedText = await replyGenerator.generateReply(retryInput);
+      }
+      if (retriedText.includes(HANDOFF_MARKER)) {
         return {
           decision: await clarify.askScreenshotOrHandoff(
             vision ? `模块:${vision.module}，纠偏后判定需人工核查` : '纠偏后判定超出知识库范围',
@@ -3302,8 +3354,8 @@ export async function generateAndVerifyReply(
           ),
         };
       }
-      replyText = retried;
-      inlineVerifiedSource = undefined;
+      replyText = retriedText;
+      inlineVerifiedSource = retriedVerifiedSource;
       problem = checkDraft(replyText);
     } catch {
       // 纠偏请求异常时保持原校验结果并转人工
@@ -3354,7 +3406,7 @@ export async function generateAndVerifyReply(
       if (!hits[review.source]) return { decision: await reject('复核来源无效') };
       supportingIndex = review.source;
       if (sources.length === 1 || highImpact) {
-        const unsupported = checkAnswer(replyText, [sources[supportingIndex]], reviewIds, ctx.inputUserText);
+        const unsupported = checkAnswer(replyText, [sources[supportingIndex]], reviewIds, effectiveQuestionForCheck);
         if (unsupported && (highImpact || workflowRulesCount <= 1)) return { decision: await reject(unsupported) };
       }
     } catch {

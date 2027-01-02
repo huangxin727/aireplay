@@ -591,6 +591,7 @@ export class AiReplyGenerator implements ReplyGenerator {
     const currentUserText = formatUserContentWithSpeaker(input.userText, input.currentSpeaker);
     const hasImages = Boolean(input.imageDataUrls?.length && supportsMultimodalModel(this.config.model));
     const userMsg = this.buildUserMessage(currentUserText, input.imageDataUrls);
+    const temperature = this.config.temperature ?? 0;
     try {
       return await this.complete(stage, {
         model: this.config.model,
@@ -599,7 +600,7 @@ export class AiReplyGenerator implements ReplyGenerator {
           ...historyMsgs,
           userMsg,
         ],
-        temperature: 0.25,
+        temperature,
         max_tokens: 550,
         ...extraBodyForModel(this.config.baseUrl, this.config.model),
       });
@@ -612,7 +613,7 @@ export class AiReplyGenerator implements ReplyGenerator {
             ...historyMsgs,
             { role: 'user', content: currentUserText },
           ],
-          temperature: 0.25,
+          temperature,
           max_tokens: 550,
           ...extraBodyForModel(this.config.baseUrl, this.config.model),
         });
@@ -928,7 +929,7 @@ export class AiReplyGenerator implements ReplyGenerator {
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
         ],
-        temperature: 0.2,
+        temperature: this.config.temperature ?? 0,
         max_tokens: 280,
         ...extraBodyForModel(this.config.baseUrl, this.config.model),
       });
@@ -963,7 +964,7 @@ export class AiReplyGenerator implements ReplyGenerator {
         '自然追问',
         {
           model: routerModel,
-          temperature: 0.25,
+          temperature: this.config.temperature ?? 0,
           max_tokens: 180,
           ...extraBodyForModel(this.config.baseUrl, routerModel),
           messages: [
@@ -1050,7 +1051,7 @@ export class AiReplyGenerator implements ReplyGenerator {
         '多题润色',
         {
           model: routerModel,
-          temperature: 0.2,
+          temperature: this.config.temperature ?? 0,
           max_tokens: 500,
           ...extraBodyForModel(this.config.baseUrl, routerModel),
           messages: [

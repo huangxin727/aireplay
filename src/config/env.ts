@@ -25,6 +25,8 @@ export interface AppConfig {
     verifyModel?: string;
     /** 路由/目录直选/改写轻量模型（默认 LLM_ROUTER_MODEL || LLM_VERIFY_MODEL || qwen3.8-flash） */
     routerModel: string;
+    /** 生成解码温度（默认 0 以保证相同问题与相同依据的回复一致性） */
+    temperature?: number;
     timeoutMs: number;
     systemPrompt: string;
     /** 是否启用单次结构化生成+引证 */
@@ -242,6 +244,7 @@ export function loadConfig(): AppConfig {
         (env('LLM_ROUTER_MODEL') ?? '').trim() ||
         (env('LLM_VERIFY_MODEL') ?? '').trim() ||
         'qwen3.8-flash',
+      temperature: Math.max(0, Math.min(1, parseFloatSafe(env('LLM_TEMPERATURE'), 0))),
       timeoutMs: parseIntSafe(env('LLM_TIMEOUT_MS'), 25000),
       systemPrompt:
         !env('LLM_SYSTEM_PROMPT') || LEGACY_SYSTEM_PROMPT_EXACTS.has(env('LLM_SYSTEM_PROMPT')!.trim())

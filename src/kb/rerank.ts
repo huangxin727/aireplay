@@ -41,7 +41,7 @@ export function rankCandidates(text:string, hits:KnowledgeHit[], limit:number): 
   const requested=devices.filter(t=>q.includes(t));
   const pairs=[...new Set(Array.from(q.slice(1),(_,i)=>q.slice(i,i+2)))];
   const coverage=(s:string)=>pairs.filter(t=>s.includes(t)).length/Math.max(1,pairs.length);
-  const ranked=hits.map(hit=>{
+  const ranked=hits.map((hit, index)=>{
     const title=clean(question(hit));
     const body=clean(hit.item.answer || hit.item.content);
     const full=title+body;
@@ -55,10 +55,10 @@ export function rankCandidates(text:string, hits:KnowledgeHit[], limit:number): 
     const rank=hit.score*0.40 + coverage(title)*0.20 + coverage(body)*0.08 + overlap*0.32 - mismatch + focus - narrow
       + (matchesConfirmedTopic(hit.item.id,text)?0.20:0)
       + (device && full.includes(device)?0.16:0) + (exactQuestion(text,hit)?1:0);
-    return {hit,rank,conflict,key:(hit.item.answer || hit.item.content).replace(/\s+/g,'')};
+    return {hit,index,rank,conflict,key:(hit.item.answer || hit.item.content).replace(/\s+/g,'')};
   });
   const seen=new Set<string>();
-  return ranked.filter(r=>!r.conflict).sort((a,b)=>b.rank-a.rank)
+  return ranked.filter(r=>!r.conflict).sort((a,b)=>b.rank-a.rank || a.index-b.index)
     .filter(({key})=>{if(seen.has(key))return false;seen.add(key);return true;})
     .slice(0,limit).map(r=>r.hit);
 }

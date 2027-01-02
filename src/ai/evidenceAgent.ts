@@ -65,8 +65,19 @@ function distinctChapters(query: string, hits: KnowledgeHit[], seen: Set<string>
   const candidates = [...byTitle].map(([title,hit])=>({
     title, hit, scoped:matchesConfirmedTopic(hit.item.id,query), coverage:terms.filter(term=>title.includes(term)).length,
   }));
-  return candidates.sort((a,b)=>Number(b.scoped)-Number(a.scoped) || b.coverage-a.coverage || b.hit.score-a.hit.score)
-    .slice(0,4).map(({title,hit})=>{seen.add(title);return hit;});
+  return candidates
+    .sort(
+      (a, b) =>
+        Number(b.scoped) - Number(a.scoped) ||
+        b.coverage - a.coverage ||
+        b.hit.score - a.hit.score ||
+        (a.hit.item.id < b.hit.item.id ? -1 : a.hit.item.id > b.hit.item.id ? 1 : 0),
+    )
+    .slice(0, 4)
+    .map(({ title, hit }) => {
+      seen.add(title);
+      return hit;
+    });
 }
 
 /** 构建已确认业务规则（R）与本地公开速查表（T）的统一候选目录，供 evidenceAgent 与目录路由降级共享 */

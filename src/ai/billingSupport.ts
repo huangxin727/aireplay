@@ -631,6 +631,11 @@ export function billingStep(text: string, session?: SessionDiagnosisState, v?: V
       return guide(priceTotal,'limit','price');
   }
   if (
+    /收款人|导出/.test(t) ||
+    (prev && /收费看板/.test(t) && !/退费[^，,。；;！!]*?(?:信息|记录|明细|流水)|查.*退费商品/.test(t))
+  )
+    return;
+  if (
     prev &&
     !/患者|顾客|门店|卖出|零售|费|发药|退款|退药|还款|退了|没发|发了|开了|仅退|执行|药房|议价|单据|原单|已收|待收|已退|药品|药已|没药|没有药|收完|下一步|怎么操作|怎么改|哪里|哪儿|怎么进|在哪|灰色|点不了|没反应|怎么弄|部分|优惠|以后收|不收|补交|设置|不行|没找到|找不到|没有|没有反应|还是|^(是|否|有|没)$/.test(
       t,

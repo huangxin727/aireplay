@@ -2012,6 +2012,193 @@ test('R28 R60 R67 R75 R81 只承接相关问题，退货与已验证不可推断
  assert.equal(confirmedGuidance({text:'扫描追溯码售出',previous:'还要网站出库吗'})?.id,'R81');
 });
 
+test('R01 R05 R07 R79 多轮跨子规则与关联模块持续跟踪业务状态，看图同义待定回执与确定性锚点不漂移', async () => {
+  // 1. 看图稳定性：二阶段“处理中”与“未获最终结果”兼容不误判 conflict；对接设置、未提交发货单、提醒函比例及桌面面包屑确定性归一
+  const stage1Pending = parseVision(JSON.stringify({ state: '发药出库：处理中', trace: { business: '销售发药', upload: '处理中' } }));
+  const stage2Pending = parseVision(JSON.stringify({ state: '发药出库：暂未获取最终处理结果', trace: { business: '销售发药', upload: '未获最终结果' } }));
+  const mergedPending = mergeVisionStageResults(stage1Pending, stage2Pending);
+  assert.equal(mergedPending.conflict, false);
+  assert.equal(mergedPending.trace?.upload, '未获最终结果');
+
+  const settingVision = parseVision(JSON.stringify({ pageTitle: '码上放心对接设置', state: '销售发药已勾选' }));
+  assert.equal(settingVision.trace?.view, '绑定设置');
+
+  const draftImportVision = parseVision(JSON.stringify({ state: '发货单已完成导入，暂未提交入库' }));
+  assert.equal(draftImportVision.trace?.receipt, '待入库');
+
+  const ratioReminderVision = parseVision(
+    JSON.stringify({
+      pageTitle: '码上放心提醒函',
+      state: '出库比例6.6%(要求≥30.0%)未达标',
+      trace: { upload: '未获最终结果' },
+    }),
+  );
+  assert.equal(ratioReminderVision.trace, undefined);
+
+  const pcBreadcrumbPopup = parseVision(
+    JSON.stringify({
+      terminal: '手机',
+      errorText: '追溯码请在关联入库单中补充。进入【库存】-【采购入库】打开单据后补充。',
+      summary: '弹窗提示关联入库单补充',
+    }),
+  );
+  assert.equal(pcBreadcrumbPopup.terminal, '未知');
+
+  // 2. 多轮业务状态持续跟踪：R01 澄清 -> R07/R82 推进及跨关联模块（库存管理 <-> 医保与追溯码）不丢失终端、视觉枚举与收费/追溯进度，且注入云端生成上下文
+  const config = loadConfig();
+  config.ai.mode = 'llm';
+  config.ai.inlineVerify = true;
+  Object.assign(config.kb, { enabled: true, dir: '', strictMode: false });
+  const store = new InMemorySessionStore();
+  let lastRagContext = '';
+  const bot = new ReplyOrchestrator({
+    config,
+    store,
+    kbRetriever: new KnowledgeBaseRetriever([
+      {
+        id: 'doc-refund-modes',
+        source: '光谱云诊标准常见回复库(图文版).docx > 退费退药有哪两种方式？请分别描述操作步骤。',
+        isFaq: false,
+        question: '退费退药有哪两种方式？请分别描述操作步骤。',
+        content:
+          '退费退药有哪两种方式？请分别描述操作步骤。\n退费同时进行退药会自动同步退药；未勾选时先到药房退药再退费，已执行的诊疗项目需先撤销执行。',
+      },
+      {
+        id: 'doc-refund',
+        source: '手册',
+        isFaq: false,
+        question: '收费看板按收款人筛选明细说明',
+        content: '在收费页面的收费看板中可按收款人与日期筛选收费明细记录。',
+      },
+    ]),
+    replyGenerator: {
+      async generateReply({ knowledgeContext }) {
+        lastRagContext = knowledgeContext ?? '';
+        return '请先在【药房】办理退药，再回【收费】原单退费。';
+      },
+      async generateVerifiedReply({ knowledgeContext }) {
+        lastRagContext = knowledgeContext ?? '';
+        return {
+          replyText: '请先在【药房】办理退药，再回【收费】原单退费。',
+          verifiedSource: 0,
+        };
+      },
+      async verifyReply() {
+        return { ok: true, source: 0 };
+      },
+    },
+  });
+
+  // 第1轮：客户在电脑端发图询问漏扫追溯码（记录 terminal=电脑、trace 枚举、workflow=R07）
+  const firstVision = parseVision(
+    JSON.stringify({
+      module: '库存管理',
+      page: '收费单',
+      terminal: '电脑',
+      state: '已收费未填追溯码',
+      trace: { view: '追溯码采集', collection: '未录入' },
+      bill: { payment: '已收', empty: false, paidListVisible: true, rows: [{ kind: '药品', refund: '未见标记', medicine: '未知' }] },
+    }),
+  );
+  bot.recordExchange(
+    's-track',
+    '我在电脑端这个收费了没填追溯码怎么弄',
+    '入库和销售要分别核对本单已采明细，已带出的不重扫。已收费还不能确定是否发药，先别退费重开。这笔药已发药出库，还是待发药？',
+    undefined,
+    true,
+    firstVision,
+    { workflowIds: ['R07'], clarification: true, askedSlot: 'actionGoal' },
+  );
+
+  // 第2轮：客户回答“已经发药了”（模块在文本上偏向收费与药房，仍属同一笔业务推进，不能清空 terminal/visualTrail/trace/billing）
+  bot.recordExchange(
+    's-track',
+    '已经发药了，原盒还在手上',
+    '先确认原单已发药且确实漏采，原盒码与实物一致。需要补采时，在原单完成退费和退药，再点【重新收费】采集原盒码。',
+    undefined,
+    false,
+    undefined,
+    { workflowIds: ['R07'] },
+  );
+
+  const diagAfterTurn2 = store.getDiagnosisState('s-track');
+  assert.equal(diagAfterTurn2?.terminal, '电脑', '跨关联子步骤推进不得清空已确认终端');
+  assert.equal(diagAfterTurn2?.trace?.task, 'sale', '短答确认已发药后应推进 trace.task 为 sale');
+  assert.equal(diagAfterTurn2?.trace?.issued, true);
+  assert.equal(diagAfterTurn2?.trace?.original, true);
+  assert.equal(diagAfterTurn2?.visualTrail?.at(-1)?.trace?.view, '追溯码采集', '隔轮视觉轨迹应保留受控 trace 枚举');
+  assert.equal(diagAfterTurn2?.visualTrail?.at(-1)?.bill?.payment, '已收', '隔轮视觉轨迹应保留受控 bill 枚举');
+
+  // 第3轮A：一般对话轮（无显式 workflowId）也能持续累积并保留 billing 结构化状态
+  bot.recordExchange('s-billing', '电脑端已收费且已发药的单子想退费', '请先核对退药状态。');
+  const savedBilling = store.getDiagnosisState('s-billing');
+  assert.equal(savedBilling?.terminal, '电脑');
+  assert.equal(savedBilling?.billing?.payment, 'paid');
+  assert.equal(savedBilling?.billing?.medicine, 'issued');
+
+  // 第3轮B：落入云端 RAG 生成的续问收到完整【当前会话已确认业务状态】锚点（终端+收款状态+发药状态+退费同时退药事实）
+  await bot.decide({
+    sessionId: 's-billing',
+    uid: 'u-billing',
+    userText: '仅退费未勾选同时退药，那在收费看板能按收款人筛选记录吗',
+    deferState: true,
+  });
+  assert.match(lastRagContext, /【当前会话已确认业务状态（仅限已核实事实）】/);
+  assert.match(lastRagContext, /终端：电脑/);
+  assert.match(lastRagContext, /收款状态=已收费.*发药状态=已发药.*退费同时退药=未开启/);
+
+  // 第4轮：多轮短答“已经入库了吗？ -> 没有”自动持久化 orderStatus=待入库，并拦截待入库单按已完成入库单点击【退货】（R75）
+  bot.recordExchange('s-inbound', '发货单导入有一个药不是我们的怎么单独退货', '已经入库了吗？');
+  bot.recordExchange('s-inbound', '没有', '提供图片看看');
+  assert.equal(store.getDiagnosisState('s-inbound')?.orderStatus, '待入库');
+  assert.equal(
+    checkAnswer(
+      '您直接在【库存】→【采购入库】打开单据，点【退货】勾选该药即可。',
+      ['电脑端在【库存】→【采购入库】打开原单点【退货】。'],
+      [],
+      '公司让给退回去（当前单据状态：尚未入库）',
+    ),
+    '尚未入库的单据不能按已完成入库单点击退货扣减库存',
+  );
+
+  // 第5轮：R08/R96/R99 checkAnswer 精准区分安全劝阻与真实索密、同条多句开关前提与无条件承诺、真实设置页签与链接占位符
+  assert.equal(
+    checkAnswer(
+      '请不要在群里发送证件、密码或验证码，注意信息安全。',
+      ['首次入驻码上放心平台不要在群里发证件、手机号或验证码。'],
+      [],
+      '还没有入驻码上放心',
+    ),
+    undefined,
+  );
+  assert.equal(
+    checkAnswer('请提供一下您的密码和验证码。', ['码上放心绑定说明'], [], '绑定不了'),
+    '索取敏感信息',
+  );
+  assert.equal(
+    checkAnswer(
+      '绑定好码上放心后，系统默认开启“销售发药”自动上传开关。在这个开关开启的前提下，出入库记录会自动同步；销售单同时满足已收费且已采码，也会自动上传。',
+      ['绑定码上放心后默认开启销售发药开关，已收费且已采码的销售单会自动上传。'],
+      [],
+      '对接码上放心后追溯码怎么上传',
+    ),
+    undefined,
+  );
+  assert.equal(
+    checkAnswer(
+      '进入【管理】→【诊所设置】→【码上放心设置】，确认【销售发药】已勾选。',
+      ['在诊所设置查看销售发药开关。'],
+      [],
+      '上传后网页有记录吗',
+    ),
+    undefined,
+  );
+  assert.equal(
+    checkAnswer('操作视频参考：[链接]', ['入库操作说明'], [], '怎么入库'),
+    '包含未提供的服务或链接占位符',
+  );
+});
+
 test('R01 R07 R60 R79 局部截图按目标核实，不能从查询条件推断上传状态',()=>{
  const q=parseVision(JSON.stringify({pageTitle:'本企业出库自验证结果',state:'查询条件为出库单据',trace:{upload:'未获最终结果'}}));
  assert.equal(q.trace?.upload,undefined);

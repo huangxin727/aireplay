@@ -60,6 +60,19 @@ export function formatVisualEvidenceSummary(v: VisualEvidence): string {
       ? `${v.pageTitle}(${v.page})`
       : (v.pageTitle ?? v.page ?? '');
   const errDesc = v.popupErrorText || v.errorText;
+  const billDesc = v.bill
+    ? [
+        v.bill.payment && v.bill.payment !== '未知' ? `单据=${v.bill.payment}` : '',
+        v.bill.rows.length
+          ? `明细=${v.bill.rows
+              .slice(0, 4)
+              .map((r) => `${r.kind}:${r.medicine}/${r.refund}`)
+              .join(';')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(',')
+    : '';
   return [
     displayPage ? `页面:${displayPage}` : '',
     v.module && v.module !== '未知' ? `模块:${v.module}` : '',
@@ -69,6 +82,8 @@ export function formatVisualEvidenceSummary(v: VisualEvidence): string {
     v.disabledOrMissingControls?.length ? `灰置/缺失控件:${v.disabledOrMissingControls.join('、')}` : '',
     v.formAnomaly ? `表单异常:${v.formAnomaly}` : '',
     v.visibleActions?.length ? `可见按钮:${v.visibleActions.join('、')}` : '',
+    v.trace ? `追溯字段:${Object.values(v.trace).join('、')}` : '',
+    billDesc ? `收费枚举:${billDesc}` : '',
   ]
     .filter(Boolean)
     .join(' | ');

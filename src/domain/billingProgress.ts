@@ -32,6 +32,42 @@ export function cleanBillingProgress(value?: BillingProgress): BillingProgress |
   return out;
 }
 
+export function billingSummary(value?: BillingProgress): string {
+  if (!value) return '';
+  const taskLabels: Record<BillingProgress['task'], string> = {
+    kind: '区分退货与退费',
+    refund: '退费核对',
+    return: '药房退药',
+    price: '收费改价/议价',
+    reprice: '收齐后退费重收议价',
+    balance: '应收实收差额核对',
+    debt: '欠费还款核对',
+    dispense: '收费发药衔接',
+    change: '已收费改处方核对',
+    records: '查询退费流水',
+  };
+  const paymentLabels: Record<NonNullable<BillingProgress['payment']>, string> = {
+    paid: '已收费',
+    unpaid: '待收（未收费）',
+    partial: '部分收费',
+    owed: '已欠费',
+    refunded: '已退费',
+  };
+  const medicineLabels: Record<NonNullable<BillingProgress['medicine']>, string> = {
+    issued: '已发药',
+    pending: '待发药（未发药）',
+    returned: '已退药',
+    none: '无药品项',
+  };
+  const facts = [
+    value.payment ? `收款状态=${paymentLabels[value.payment]}` : '',
+    value.medicine ? `发药状态=${medicineLabels[value.medicine]}` : '',
+    value.executed !== undefined ? `项目已执行=${value.executed ? '是' : '否'}` : '',
+    value.simultaneous !== undefined ? `退费同时退药=${value.simultaneous ? '已开启' : '未开启'}` : '',
+  ].filter(Boolean);
+  return `收费任务：${taskLabels[value.task]}${facts.length ? `。已确认事实：${facts.join('、')}` : ''}`;
+}
+
 const partial = /部分收费|部分收款|部分已收|已收部分|收了(?:一)?部分|只收了部分|只收了部分费用/;
 const priceIntent =
   /议价|调价|改价|优惠|打折|少收|改.{0,4}(?:金额|价格|实收)|实收.{0,6}(?:改|填|输)|剩下.*不收/;
@@ -131,7 +167,7 @@ export function billingFacts(previous: BillingProgress | undefined, text: string
   let task = prev?.task;
   if (prev?.task === 'kind' && /患者|顾客|门店|卖出|零售/.test(t)) task = 'refund';
   else if (t.includes('退货') && t.includes('退款') && !/码|库存|采购|设备|机器|试剂/.test(t)) task = 'kind';
-  else if (/退费.*(?:信息|记录|明细|流水)|查.*退费商品/.test(t)) task = 'records';
+  else if (/退费[^，,。；;！!]*?(?:信息|记录|明细|流水)|查.*退费商品/.test(t)) task = 'records';
   else if (/应收.*实收|实收.*应收|还显示要收|剩下.*不收/.test(t)) task = 'balance';
   else if (
     /议价|整体调价|收费.{0,8}(?:收错|改价)|收完费.{0,8}修改/.test(t) ||

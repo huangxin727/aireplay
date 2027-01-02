@@ -23,13 +23,20 @@ export interface KnowledgeHit {
 /** 兼容契约别名（供云端目录直选路由与编排器复用） */
 export type KbSearchHit = KnowledgeHit;
 
-// 多份资料得分触顶时，精确 FAQ 优先，其次为满足场景条件的已确认卡，其他保持原序。
-function compareHits(query:string) {
+// 多份资料得分触顶时，精确 FAQ 优先，其次为满足场景条件的已确认卡，其他保持原序（跨平台确定性稳定排序）。
+function compareHits(query:string, docOrder?: ReadonlyMap<KnowledgeItem, number>) {
   const priority = ({item}:KnowledgeHit) => {
     if (item.isFaq && item.question?.trim().toLowerCase()===query) return 2;
     return matchesConfirmedTopic(item.id,query) ? 1 : 0;
   };
-  return (a:KnowledgeHit,b:KnowledgeHit) => b.score-a.score || priority(b)-priority(a);
+  return (a:KnowledgeHit,b:KnowledgeHit) => {
+    const diff = b.score-a.score || priority(b)-priority(a);
+    if (diff) return diff;
+    const idxA = docOrder?.get(a.item);
+    const idxB = docOrder?.get(b.item);
+    if (idxA !== undefined && idxB !== undefined && idxA !== idxB) return idxA - idxB;
+    return a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0;
+  };
 }
 
 const STOP_CHARS = new Set([
@@ -130,6 +137,7 @@ interface IndexedDoc {
 export class KnowledgeBaseRetriever {
   private readonly docs: IndexedDoc[] = [];
   private readonly docById = new Map<string, IndexedDoc>();
+  private readonly docOrder = new Map<KnowledgeItem, number>();
   private readonly df = new Map<string, number>();
   private readonly avgDocLen: number;
   private embedder?: EmbeddingProvider;
@@ -228,6 +236,7 @@ export class KnowledgeBaseRetriever {
         tf,
         length: tokens.length || 1,
       };
+      this.docOrder.set(item, this.docs.length);
       this.docs.push(indexed);
       this.docById.set(item.id, indexed);
     }
@@ -592,7 +601,7 @@ export class KnowledgeBaseRetriever {
       }
     }
 
-    scored.sort(compareHits(corrected.trim().toLowerCase()));
+    scored.sort(compareHits(corrected.trim().toLowerCase(), this.docOrder));
     return scored.slice(0, topK);
   }
 
@@ -624,7 +633,7 @@ export class KnowledgeBaseRetriever {
 
     const normQuery = corrected.trim().toLowerCase();
     return Array.from(merged.values())
-      .sort(compareHits(normQuery))
+      .sort(compareHits(normQuery, this.docOrder))
       .slice(0, topK);
   }
 
@@ -716,7 +725,7 @@ export class KnowledgeBaseRetriever {
       }
     }
 
-    scored.sort(compareHits(normalizedQuery));
+    scored.sort(compareHits(normalizedQuery, this.docOrder));
     return scored;
   }
 }
